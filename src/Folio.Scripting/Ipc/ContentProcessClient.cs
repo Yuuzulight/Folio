@@ -727,7 +727,7 @@ public sealed class ContentProcessClient : IAsyncDisposable
             {
                 await Task.Delay(250, cancellationToken).ConfigureAwait(false);
                 if (cancellationToken.IsCancellationRequested || _process.HasExited) break;
-                await _session.SendAsync(ContentMessageKind.Heartbeat, new { }, cancellationToken).ConfigureAwait(false);
+                await _session.SendAsync(ContentMessageKind.Heartbeat, new JsonObject(), cancellationToken).ConfigureAwait(false);
                 if (!_supervisor.CheckHeartbeat()) break;
                 long workingSet;
                 try { workingSet = _process.WorkingSet64; }
