@@ -31,6 +31,8 @@ internal sealed record JavaScriptLiteralExpression(string Text, JavaScriptTokenK
     }
 }
 internal sealed record JavaScriptTemplateExpression(string Text) : JavaScriptExpression;
+// The argument list of a tagged template call, tag`a${x}b`: the call passes (strings, ...substitutions).
+internal sealed record JavaScriptTaggedTemplateArguments(string Text) : JavaScriptExpression;
 internal sealed record JavaScriptRegexExpression(string Text) : JavaScriptExpression;
 internal sealed record JavaScriptIdentifierExpression(string Name) : JavaScriptExpression;
 internal sealed record JavaScriptAwaitExpression(JavaScriptExpression Operand) : JavaScriptExpression;
@@ -132,7 +134,7 @@ internal sealed class DerivedValue<T> where T : class
     public override bool Equals(object? other) => other is DerivedValue<T>;
     public override int GetHashCode() => 0;
 }
-internal sealed record JavaScriptClassMethod(string Name, bool Getter, bool Setter, bool Static, JavaScriptFunctionExpression Function);
+internal sealed record JavaScriptClassMethod(string Name, bool Getter, bool Setter, bool Static, JavaScriptFunctionExpression Function, JavaScriptExpression? ComputedKey = null);
 internal sealed record JavaScriptClassExpression(string? Name, string? Parent, IReadOnlyList<JavaScriptClassMethod> Methods) : JavaScriptExpression;
 
 internal abstract record JavaScriptStatement;
