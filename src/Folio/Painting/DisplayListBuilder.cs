@@ -1485,9 +1485,8 @@ internal static class DisplayListBuilder
 
         /// <summary>
         /// An image in its content box, sized and placed by object-fit and object-position
-        /// (https://www.w3.org/TR/css-images-3/#the-object-fit) and clipped to the content box.
+        /// (https://www.w3.org/TR/css-images-3/#the-object-fit) and clipped to the curve of the content edge.
         /// </summary>
-        // ponytail: padding percentages resolve against the box's own width, as for backgrounds.
         private void PaintImage(PaintBox box)
         {
             var replaced = (ReplacedBox)box.Box;
@@ -1506,9 +1505,7 @@ internal static class DisplayListBuilder
                 (image, naturalSize) = (bitmap, (bitmap.Width, bitmap.Height));
             if (style.Inherited.Visibility != Visibility.Visible || image is null || naturalSize is not { } natural)
                 return;
-            var (border, spacing, w) = (style.Border, style.Spacing, box.Fragment.Width);
-            var content = box.Rect.Inset(border.TopWidth + spacing.PaddingTop.Resolve(w), border.RightWidth + spacing.PaddingRight.Resolve(w),
-                border.BottomWidth + spacing.PaddingBottom.Resolve(w), border.LeftWidth + spacing.PaddingLeft.Resolve(w));
+            var content = ContentEdge(box).Rect;
             if (content.Width <= 0 || content.Height <= 0)
                 return;
 
@@ -1520,9 +1517,8 @@ internal static class DisplayListBuilder
             var replaced = (ReplacedBox)box.Box;
             var style = replaced.Style;
             if (style.Inherited.Visibility != Visibility.Visible) return;
-            var (border, spacing, w) = (style.Border, style.Spacing, box.Fragment.Width);
-            var content = box.Rect.Inset(border.TopWidth + spacing.PaddingTop.Resolve(w), border.RightWidth + spacing.PaddingRight.Resolve(w),
-                border.BottomWidth + spacing.PaddingBottom.Resolve(w), border.LeftWidth + spacing.PaddingLeft.Resolve(w));
+            var contentEdge = ContentEdge(box);
+            var content = contentEdge.Rect;
             if (content.Width <= 0 || content.Height <= 0 || natural.Width <= 0 || natural.Height <= 0)
                 return;
 
@@ -1543,11 +1539,12 @@ internal static class DisplayListBuilder
 
             SetClip(box.Clip);
             var overflows = destination.X < content.X || destination.Y < content.Y || destination.Right > content.Right || destination.Bottom > content.Bottom;
-            if (overflows)
-                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, new RoundedRect(content, default)));
+            var clips = overflows || !contentEdge.Radii.IsZero;
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, contentEdge));
             var sampling = style.Inherited.ImageRendering is ImageRendering.Pixelated or ImageRendering.CrispEdges ? ImageSampling.Pixelated : ImageSampling.Smooth;
             list.Items.Add(new DisplayItem(DisplayItemKind.Image, new RoundedRect(destination, default), Image: image, Sampling: sampling));
-            if (overflows)
+            if (clips)
                 list.Items.Add(new DisplayItem(DisplayItemKind.Pop));
 
             if (IsBoxSelected(box))
@@ -1557,16 +1554,36 @@ internal static class DisplayListBuilder
             }
         }
 
+        /// <summary>
+        /// The content box with the curve of its edge: the border radii less the border and padding on each side
+        /// (https://www.w3.org/TR/css-backgrounds-3/#corner-shaping). Replaced content is trimmed to it
+        /// (https://www.w3.org/TR/css-backgrounds-3/#corner-clipping).
+        /// </summary>
+        // ponytail: padding percentages resolve against the box's own width, as for backgrounds.
+        private static RoundedRect ContentEdge(PaintBox box)
+        {
+            var (border, spacing, w) = (box.Box.Style.Border, box.Box.Style.Spacing, box.Fragment.Width);
+            return BorderBox(box).Inset(border.TopWidth + spacing.PaddingTop.Resolve(w), border.RightWidth + spacing.PaddingRight.Resolve(w),
+                border.BottomWidth + spacing.PaddingBottom.Resolve(w), border.LeftWidth + spacing.PaddingLeft.Resolve(w));
+        }
+
         // An outermost svg element's drawing, its user space starting at the content box's top-left corner.
         // ponytail: padding percentages resolve against the box's own width, as for images.
         private void PaintSvg(PaintBox box, Svg.SvgContainerNode svg)
         {
             var (border, spacing, w) = (box.Box.Style.Border, box.Box.Style.Spacing, box.Fragment.Width);
+            var contentEdge = ContentEdge(box);
             SetClip(box.Clip);
+            // An SVG image or poster is replaced content, trimmed to the curve of the content edge as a raster image is.
+            var clips = box.Box is ReplacedBox { Kind: ReplacedKind.Image or ReplacedKind.Media } && !contentEdge.Radii.IsZero;
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, contentEdge));
             // The drawing starts on a whole device pixel, as other replaced content does, so its strokes and edges fall
             // on the same pixels as in the reference.
             SvgPainter.Paint(svg, new Vector2(box.Snap(box.X + border.LeftWidth + spacing.PaddingLeft.Resolve(w)),
                 box.Snap(box.Y + border.TopWidth + spacing.PaddingTop.Resolve(w))), list.Items);
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.Pop));
 
             if (IsBoxSelected(box))
             {

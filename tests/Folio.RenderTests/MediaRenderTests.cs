@@ -81,6 +81,38 @@ public sealed class MediaRenderTests
         Assert.Null(GoldenSuite.Repo.Check("media/video-poster", actual));
     }
 
+    // https://www.w3.org/TR/css-backgrounds-3/#corner-clipping: a video's frame or poster is trimmed to the curve of its
+    // content edge (the radii less the 5px border and 8px padding, per corner). The reference clips an unrounded video
+    // with a box of those inner radii that hides its overflow. The media panel's tint fills the video's whole border box
+    // (over its border), so the border is transparent and the reference's frame carries the same tint. The reference's
+    // video paints that tint once more under its frame, which moves antialiased edge pixels by a level or two; an
+    // unclipped corner differs by far more.
+    [Theory]
+    [InlineData("fill", true)]
+    [InlineData("cover", true)]
+    [InlineData("fill", false)]
+    public void VideoContentIsClippedToTheCurveOfItsContentEdge(string fit, bool frame)
+    {
+        const string Frame = "border:5px solid transparent;padding:8px;border-radius:50px 20px 36px 13px / 40px 30px 60px 20px";
+        var actual = RenderVideo($"<video style='display:block;width:240px;height:120px;object-fit:{fit};{Frame}'></video>", frame);
+        var expected = RenderVideo($"<div style='width:240px;height:120px;background:rgba(0,0,0,0.08);{Frame}'><div style='width:240px;height:120px;overflow:hidden;"
+            + $"border-radius:37px 7px 23px 0 / 27px 17px 47px 7px'><video style='display:block;width:240px;height:120px;object-fit:{fit}'></video></div></div>", frame);
+        var result = ImageComparer.Compare(expected, actual, new Tolerance(2, 0));
+        if (!result.Passed)
+            RenderOutput.Write(Path.Combine(RenderOutput.Root, "media", $"video-border-radius-{fit}-{(frame ? "frame" : "poster")}"), actual, expected, result.Diff);
+        Assert.True(result.Passed, $"{result.DifferingPixels} pixels differ");
+    }
+
+    private static PixelBuffer RenderVideo(string body, bool frame)
+    {
+        using var document = Document.Parse($"<body style='margin:0;background:#20242a'>{body}</body>",
+            new FolioOptions { Fonts = TestRenderer.Options.Fonts, Capabilities = new FeatureCapabilities { Media = true } });
+        var video = document.Node.Descendants.OfType<ElementNode>().Single(e => e.LocalName == "video");
+        video.MediaPresentation = frame ? new RenderFrameMedia() : new RenderPosterMedia();
+        using var rendered = HeadlessRenderer.Render(document, new RenderRequest(300, 180));
+        return new PixelBuffer(rendered.Width, rendered.Height, rendered.Pixels.ToArray());
+    }
+
     private static SKColor Pixel(RenderResult result, int x, int y)
     {
         var p = result.Pixels.Slice((y * result.Width + x) * 4, 4);
