@@ -91,7 +91,8 @@ body{background:#05061A;color:#F2F2FF;font:28px/1.45 "Source Sans 3",sans-serif;
 .vig{position:absolute;left:0;top:0;width:1920px;height:1080px;background:radial-gradient(ellipse at 50% 45%,rgba(5,6,26,0) 45%,rgba(2,2,12,.75) 100%)}
 .chrome{position:absolute;left:0;top:0;width:1920px;height:1080px}
 .brand{position:absolute;left:96px;top:56px;display:flex;align-items:center;gap:14px;font-size:24px;font-weight:700;letter-spacing:.01em}
-.brand img{width:36px;height:36px;border-radius:10px;box-shadow:0 0 0 1px rgba(255,255,255,.18)}
+.brand .bi{width:36px;height:36px;border-radius:10px;overflow:hidden;box-shadow:0 0 0 1px rgba(255,255,255,.18)}
+.brand .bi img{display:block;width:36px;height:36px}
 .brand .v{font:400 16px "Source Code Pro",monospace;color:#8C8FC8;border:1px solid rgba(140,143,200,.35);border-radius:999px;padding:2px 10px;margin-left:4px}
 .idx{position:absolute;right:96px;top:62px;font:400 17px "Source Code Pro",monospace;color:#8C8FC8;letter-spacing:.12em}
 .idx b{color:#F2F2FF;font-weight:400}
@@ -148,7 +149,7 @@ def chrome(g, total, index, count_, label, alpha):
     if alpha <= 0.001:
         return ""
     return (f'<div class="chrome" style="opacity:{f(alpha)}">'
-            f'<div class="brand"><img src="{LOGO}">Folio<span class="v">1.0</span></div>'
+            f'<div class="brand"><span class="bi"><img src="{LOGO}"></span>Folio<span class="v">1.0</span></div>'
             f'<div class="idx"><b>{index:02d}</b> / {count_:02d} &nbsp;·&nbsp; {html.escape(label.upper())}</div>'
             f'<div class="prog"><i style="width:{f(220 * g / total, 1)}px"></i></div>'
             f'<div class="stamp"><span class="d" style="opacity:{f(.55 + .45 * math.sin(g * 4))}"></span>Every frame rendered by Folio</div>'
@@ -167,7 +168,8 @@ def s_intro(t, d):
     line_w = seg(t, 1.5, 1.4) * 520
     css = """
     .center{position:absolute;left:0;top:0;width:1920px;height:1080px;display:flex;flex-direction:column;align-items:center;justify-content:center}
-    .logo{width:300px;height:300px;border-radius:72px;box-shadow:0 40px 120px rgba(73,70,229,.55),0 0 0 1px rgba(255,255,255,.2)}
+    .logo{width:300px;height:300px;border-radius:72px;overflow:hidden;box-shadow:0 40px 120px rgba(73,70,229,.55),0 0 0 1px rgba(255,255,255,.2)}
+    .logo img{display:block;width:300px;height:300px}
     .halo{position:absolute;left:810px;width:300px;height:300px;border-radius:50%;border:1px solid rgba(169,165,255,.5)}
     .word{font:700 168px/1 "Source Serif 4",serif;letter-spacing:-.03em;margin-top:52px}
     .rule{height:1px;background:linear-gradient(90deg,rgba(169,165,255,0),#A9A5FF,rgba(169,165,255,0));margin:34px 0 28px}
@@ -182,7 +184,7 @@ def s_intro(t, d):
             halos += (f'<div class="halo" style="top:{f(240 - 150 * (s - 1), 1)}px;left:{f(810 - 150 * (s - 1), 1)}px;'
                       f'width:{f(300 * s, 1)}px;height:{f(300 * s, 1)}px;opacity:{f((1 - q) * .7)}"></div>')
     body = f"""{halos}<div class="center">
-      <img class="logo" src="{LOGO}" style="opacity:{f(lp)};transform:scale({f(scale)});filter:blur({f(blur, 2)}px)">
+      <div class="logo" style="opacity:{f(lp)};transform:scale({f(scale)});filter:blur({f(blur, 2)}px)"><img src="{LOGO}"></div>
       <div class="word">{words("Folio", t, 0.85, 0.08, 1.1)}</div>
       <div class="rule" style="width:{f(line_w, 1)}px"></div>
       <div class="tag" style="{fade_up(tag_p)}">A lightweight HTML &amp; CSS rendering engine for .NET</div>
@@ -645,7 +647,8 @@ def s_perf(t, d):
 def s_outro(t, d):
     css = """
     .center{position:absolute;left:0;top:0;width:1920px;height:1080px;display:flex;flex-direction:column;align-items:center;justify-content:center}
-    .logo{width:168px;height:168px;border-radius:42px;box-shadow:0 30px 90px rgba(73,70,229,.55),0 0 0 1px rgba(255,255,255,.2)}
+    .logo{width:168px;height:168px;border-radius:42px;overflow:hidden;box-shadow:0 30px 90px rgba(73,70,229,.55),0 0 0 1px rgba(255,255,255,.2)}
+    .logo img{display:block;width:168px;height:168px}
     .word{font:700 120px/1 "Source Serif 4",serif;letter-spacing:-.03em;margin-top:40px}
     .tag{font-size:34px;color:#C9C8F0;margin-top:22px}
     .url{margin-top:52px;font:400 26px "Source Code Pro",monospace;color:#F2F2FF;padding:16px 30px;border-radius:999px;border:1px solid rgba(169,165,255,.4);background:rgba(108,108,255,.12)}
@@ -653,7 +656,7 @@ def s_outro(t, d):
     """
     lp = seg(t, .1, 1.3)
     body = f"""<div class="center">
-      <img class="logo" src="{LOGO}" style="opacity:{f(lp)};transform:scale({f(lerp(.85, 1, lp))});filter:blur({f((1 - lp) * 16, 2)}px)">
+      <div class="logo" style="opacity:{f(lp)};transform:scale({f(lerp(.85, 1, lp))});filter:blur({f((1 - lp) * 16, 2)}px)"><img src="{LOGO}"></div>
       <div class="word">{words("Folio 1.0", t, .45, .1, 1.0)}</div>
       <div class="tag" style="{fade_up(seg(t, 1.0, 1))}">Render the web, without the browser.</div>
       <div class="url" style="{fade_up(seg(t, 1.35, 1), 20, 6)}">github.com/Yuuzulight/Folio</div>
