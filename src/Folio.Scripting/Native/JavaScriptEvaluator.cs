@@ -957,6 +957,23 @@ internal sealed partial class JavaScriptEvaluator
                 _ => throw new NotSupportedException($"Unsupported binary operator '{binary.Operator}'."),
             };
         }
+        if (binary.Op is JavaScriptBinaryOp.LessThan or JavaScriptBinaryOp.GreaterThan or JavaScriptBinaryOp.LessEqual or JavaScriptBinaryOp.GreaterEqual)
+        {
+            // IsLessThan (7.2.13): two strings (after ToPrimitive with hint number) compare by UTF-16 code units.
+            left = ToPrimitive(left, PrimitiveHint.Number);
+            right = ToPrimitive(right, PrimitiveHint.Number);
+            if (left is string leftText && right is string rightText)
+            {
+                var order = string.CompareOrdinal(leftText, rightText);
+                return Box(binary.Op switch
+                {
+                    JavaScriptBinaryOp.LessThan => order < 0,
+                    JavaScriptBinaryOp.GreaterThan => order > 0,
+                    JavaScriptBinaryOp.LessEqual => order <= 0,
+                    _ => order >= 0,
+                });
+            }
+        }
         if (binary.Op == JavaScriptBinaryOp.Add && (!IsPrimitive(left) || !IsPrimitive(right)))
         {
             // The + operator converts objects with no hint (valueOf before toString) before choosing concatenation.
@@ -2892,7 +2909,7 @@ internal sealed partial class JavaScriptEvaluator
     }
 
     internal static bool Truth(object? value) => value switch { null or UndefinedValue => false, bool boolean => boolean, double number => number != 0 && !double.IsNaN(number), BigInteger integer => !integer.IsZero, string text => text.Length != 0, _ => true };
-    private static double Number(object? value) => value switch { null => 0, UndefinedValue => double.NaN, bool boolean => boolean ? 1 : 0, double number => number, int integer => integer, string text when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number, _ when !IsPrimitive(value) => Number(ToPrimitive(value, PrimitiveHint.Number)), _ => double.NaN };
+    private static double Number(object? value) => value switch { null => 0, UndefinedValue => double.NaN, bool boolean => boolean ? 1 : 0, double number => number, int integer => integer, string text => JavaScriptNumber.FromString(text), _ when !IsPrimitive(value) => Number(ToPrimitive(value, PrimitiveHint.Number)), _ => double.NaN };
     private static int ToInt32(double value) => unchecked((int)value);
 
     private static bool? JavaScriptNullishEquals(object? left, object? right)
@@ -2904,7 +2921,7 @@ internal sealed partial class JavaScriptEvaluator
         return null;
     }
 
-    internal static string StringValue(object? value) => value switch { string text => text, null => "null", UndefinedValue => "undefined", bool boolean => boolean ? "true" : "false", double number => number.ToString("G15", CultureInfo.InvariantCulture), _ when !IsPrimitive(value) => StringValue(ToPrimitive(value, PrimitiveHint.String)), _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty };
+    internal static string StringValue(object? value) => value switch { string text => text, null => "null", UndefinedValue => "undefined", bool boolean => boolean ? "true" : "false", double number => JavaScriptNumber.ToString(number), _ when !IsPrimitive(value) => StringValue(ToPrimitive(value, PrimitiveHint.String)), _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty };
 
     private static string ExpandReplacement(string replacement, string match, int index, string source)
     {

@@ -1581,7 +1581,7 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         double number => number,
         BigInteger number => (double)number,
         int number => number,
-        string text when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number,
+        string text => JavaScriptNumber.FromString(text),
         _ when !JavaScriptEvaluator.IsPrimitive(value) => NumberValue(JavaScriptEvaluator.ToPrimitive(value, JavaScriptEvaluator.PrimitiveHint.Number)),
         _ => double.NaN,
     };
@@ -1660,7 +1660,7 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         JavaScriptEvaluator.UndefinedValue => "undefined",
         bool boolean => boolean ? "true" : "false",
         BigInteger number => number.ToString(CultureInfo.InvariantCulture),
-        double number => number.ToString("G15", CultureInfo.InvariantCulture),
+        double number => JavaScriptNumber.ToString(number),
         string text => text,
         _ when !JavaScriptEvaluator.IsPrimitive(value) => JavaScriptEvaluator.StringValue(value),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,

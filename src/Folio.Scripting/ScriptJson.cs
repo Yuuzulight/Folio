@@ -69,6 +69,9 @@ internal static class ScriptJson
             case double n when javascript && n == 0: writer.WriteNumberValue(0); return;
             case float n when javascript && !float.IsFinite(n): writer.WriteNullValue(); return;
             case double n when javascript && !double.IsFinite(n): writer.WriteNullValue(); return;
+            // JSON.stringify writes a finite number as Number::toString does (1e+21, 1e-7, 0.30000000000000004).
+            case float n when javascript: writer.WriteRawValue(JavaScriptNumber.ToString(n)); return;
+            case double n when javascript: writer.WriteRawValue(JavaScriptNumber.ToString(n)); return;
             case float n: writer.WriteNumberValue(n); return;
             case double n: writer.WriteNumberValue(n); return;
             case byte[] bytes: writer.WriteBase64StringValue(bytes); return;
