@@ -35,12 +35,12 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
         (function() {
             var elements = [];
             var textParts = [];
-            var totalControls = 0;
             var truncated = false;
             var maxControls = 500;
             var next = Number(window.__folioRefCounter || 0);
             var prefix = window.__folioRefPrefix || 'folio-e';
             var frameCounter = 0;
+            var visibility = new Map();
             function styleFor(doc, el) {
                 try {
                     var view = doc && doc.defaultView;
@@ -51,12 +51,24 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 }
             }
             function isVisible(doc, el) {
+                var visited = [];
+                var visible = true;
                 for (var node = el; node; node = node.parentElement) {
-                    if (node.hasAttribute && (node.hasAttribute('hidden') || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true')) return false;
+                    var cached = visibility.get(node);
+                    if (cached !== undefined) { visible = cached; break; }
+                    visited.push(node);
+                    if (node.hasAttribute && (node.hasAttribute('hidden') || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true')) {
+                        visible = false;
+                        break;
+                    }
                     var style = styleFor(doc, node);
-                    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false;
+                    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
+                        visible = false;
+                        break;
+                    }
                 }
-                return true;
+                for (var i = 0; i < visited.length; i++) visibility.set(visited[i], visible);
+                return visible;
             }
             function collectText(doc) {
                 if (!doc) return '';
@@ -81,12 +93,11 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 if (!doc || depth > 5) return;
                 var txt = collectText(doc).trim();
                 if (txt) textParts.push(txt);
-                var controls = doc.querySelectorAll('a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="combobox"],[role="textbox"],[role="option"],[role="menuitem"],[role="tab"],[contenteditable="true"]');
+                var controls = truncated ? [] : doc.querySelectorAll('a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="combobox"],[role="textbox"],[role="option"],[role="menuitem"],[role="tab"],[contenteditable="true"]');
                 for (var i = 0; i < controls.length; i++) {
                     var el = controls[i];
                     if (!isVisible(doc, el)) continue;
-                    totalControls++;
-                    if (elements.length >= maxControls) { truncated = true; continue; }
+                    if (elements.length >= maxControls) { truncated = true; break; }
                     var reference = el.getAttribute('data-folio-ref');
                     if (!reference || reference.indexOf(prefix) === -1) {
                         reference = (frameId > 0 ? ('f' + frameId + 'e-') : '') + prefix + (++next);
@@ -163,7 +174,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 url: document.location && document.location.href ? document.location.href : 'about:blank',
                 title: document.title || '',
                 elements: elements,
-                truncated: truncated || totalControls > maxControls,
+                truncated: truncated,
                 text: bodyText.slice(0, maxText),
                 textTruncated: bodyText.length > maxText
             });

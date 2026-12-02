@@ -77,6 +77,44 @@ public sealed class HeadlessContentBrokerLifetimeTests
     }
 
     [Fact]
+    public async Task SnapshotCapsVisibleControlsAndRecomputesVisibilityAfterChanges()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var broker = StartBroker(Environment.ProcessId);
+        try
+        {
+            var buttons = string.Concat(Enumerable.Range(1, 501).Select(i => $"<button>Item {i}</button>"));
+            using var loaded = await ExchangeAsync(broker, 1, new
+            {
+                op = "load",
+                html = $"<div id='group' hidden><button>Hidden control</button></div>{buttons}",
+            });
+            Assert.True(loaded.RootElement.GetProperty("ok").GetBoolean(), loaded.RootElement.GetRawText());
+
+            using var before = await ExchangeAsync(broker, 2, new { op = "snapshot" });
+            Assert.True(before.RootElement.GetProperty("ok").GetBoolean(), before.RootElement.GetRawText());
+            var snapshot = before.RootElement.GetProperty("snapshot");
+            var elements = snapshot.GetProperty("elements");
+            Assert.True(snapshot.GetProperty("truncated").GetBoolean());
+            Assert.Equal(500, elements.GetArrayLength());
+            Assert.Equal("Item 1", elements[0].GetProperty("name").GetString());
+            Assert.Equal("Item 500", elements[499].GetProperty("name").GetString());
+
+            using var changed = await ExchangeAsync(broker, 3, new
+            {
+                op = "evaluate",
+                expression = "document.getElementById('group').removeAttribute('hidden')",
+            });
+            Assert.True(changed.RootElement.GetProperty("ok").GetBoolean(), changed.RootElement.GetRawText());
+            using var after = await ExchangeAsync(broker, 4, new { op = "snapshot" });
+            var visible = after.RootElement.GetProperty("snapshot").GetProperty("elements");
+            Assert.Equal("Hidden control", visible[0].GetProperty("name").GetString());
+            Assert.Equal(elements[0].GetProperty("reference").GetString(), visible[1].GetProperty("reference").GetString());
+        }
+        finally { KillTreeIfRunning(broker); }
+    }
+
+    [Fact]
     public async Task BrokerExitsWhenParentExitsWhileWaitingForInput()
     {
         if (!OperatingSystem.IsWindows()) return;
