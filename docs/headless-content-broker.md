@@ -11,6 +11,7 @@ Supported operations:
 - `hello` reports protocol version, engine identity, and the sandbox/network boundary.
 - `load` takes inline `html` and an optional `urlLabel` (`about:blank` or a `fixture:` label). It returns the current script result, rendered display-item count, diagnostics, worker sequence, and any shared canvas-frame information.
 - `navigate` takes an HTTPS `url` covered by a configured allow-origin policy, fetches its top-level document through Folio's host resource broker, and loads it at the final URL after allowed redirects. Failures use `policy_refused`, `navigation_failed`, or `timeout` error codes.
+- A refused subresource stays blocked. When the top-level document loads successfully, its warnings are returned as diagnostics and emitted as console events when streaming is enabled.
 - `evaluate` evaluates an expression in the current document and returns the same render result.
 - `snapshot` returns the Arcana page snapshot shape. Element references remain stable for the page process lifetime and are not reused when a document is replaced.
 - `screenshot` evaluates a no-op against the current document, validates the latest host-owned RGBA frame and its sequence, then returns that real frame as PNG bytes in `data` (base64), with `mimeType`, `width`, `height`, and `sequence` metadata. The response is derived from the content worker frame; it is not a placeholder or a second renderer.

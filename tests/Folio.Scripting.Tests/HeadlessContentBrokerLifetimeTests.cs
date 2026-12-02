@@ -68,6 +68,48 @@ public sealed class HeadlessContentBrokerLifetimeTests
     }
 
     [Fact]
+    public async Task DocumentWarningsDoNotFailNavigationOrSubsequentActions()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (listener, origin) = ChromeRtcMediaProbe.StartListener();
+        using var server = listener;
+        using var broker = StartBroker(Environment.ProcessId, allowLoopback: true);
+        try
+        {
+            var pending = ExchangeAsync(broker, 1, new { op = "navigate", url = origin + "index" });
+            var request = await server.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            byte[] body = System.Text.Encoding.UTF8.GetBytes("""
+                <!doctype html><script src="https://blocked-subresource.invalid/unlisted.js"></script>
+                <button onclick="this.textContent='Pressed'">Press</button>
+                <input type="password" value="hidden-value">
+                """);
+            request.Response.ContentType = "text/html";
+            request.Response.ContentLength64 = body.Length;
+            await request.Response.OutputStream.WriteAsync(body.AsMemory(), TestContext.Current.CancellationToken);
+            request.Response.Close();
+
+            using var result = await pending;
+            Assert.True(result.RootElement.GetProperty("ok").GetBoolean(), result.RootElement.GetRawText());
+            Assert.Contains(result.RootElement.GetProperty("diagnostics").EnumerateArray(),
+                entry => entry.GetString()?.Contains("Blocked by content resource policy", StringComparison.Ordinal) == true);
+            using var before = await ExchangeAsync(broker, 2, new { op = "snapshot" });
+            var elements = before.RootElement.GetProperty("snapshot").GetProperty("elements");
+            var reference = elements[0].GetProperty("reference").GetString();
+            Assert.Equal("", elements[1].GetProperty("name").GetString());
+            Assert.Equal("[redacted]", elements[1].GetProperty("value").GetString());
+            using var clicked = await ExchangeAsync(broker, 3, new { op = "click", reference });
+            Assert.True(clicked.RootElement.GetProperty("ok").GetBoolean(), clicked.RootElement.GetRawText());
+            using var after = await ExchangeAsync(broker, 4, new { op = "snapshot" });
+            Assert.Equal("Pressed", after.RootElement.GetProperty("snapshot").GetProperty("elements")[0].GetProperty("name").GetString());
+
+            using var stale = await ExchangeAsync(broker, 5, new { op = "click", reference = "missing" });
+            Assert.False(stale.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Contains("Stale element reference", stale.RootElement.GetProperty("error").GetProperty("message").GetString());
+        }
+        finally { KillTreeIfRunning(broker); }
+    }
+
+    [Fact]
     public async Task BrokerSnapshotObservesDomMutationAndScreenshotContainsRenderedPng()
     {
         if (!OperatingSystem.IsWindows()) return;

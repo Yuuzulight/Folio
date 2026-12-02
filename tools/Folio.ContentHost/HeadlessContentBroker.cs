@@ -106,15 +106,15 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                     }
                     var tag = (el.tagName || '').toLowerCase();
                     var inputType = tag === 'input' ? String(el.type || el.getAttribute('type') || 'text').toLowerCase() : null;
+                    var isPassword = (tag === 'input' && inputType === 'password') || el.getAttribute('autocomplete') === 'current-password' || el.getAttribute('autocomplete') === 'new-password';
+                    var sensitive = isPassword || !!(el.closest && el.closest('[data-sensitive="true"]')) || null;
                     var name = labelText(doc, el) || el.getAttribute('placeholder') ||
-                        (tag === 'input' ? (el.getAttribute('title') || el.value || '') : (el.textContent || ''));
+                        (tag === 'input' ? (el.getAttribute('title') || (!sensitive && el.value) || '') : (el.textContent || ''));
                     var inferredInputRole = inputType === 'checkbox' ? 'checkbox'
                         : (inputType === 'radio' ? 'radio'
                         : (inputType === 'number' ? 'spinbutton'
                         : (inputType === 'submit' || inputType === 'button' || inputType === 'reset' ? 'button' : 'input')));
                     var role = el.getAttribute('role') || ({ a: 'link', button: 'button', textarea: 'textbox', select: 'combobox', option: 'option', input: inferredInputRole }[tag] || 'textbox');
-                    var isPassword = (tag === 'input' && inputType === 'password') || el.getAttribute('autocomplete') === 'current-password' || el.getAttribute('autocomplete') === 'new-password';
-                    var sensitive = isPassword || !!(el.closest && el.closest('[data-sensitive="true"]')) || null;
                     var val = null;
                     if (tag === 'input' && inputType !== 'checkbox' && inputType !== 'radio') {
                         var rawVal = String(el.value || '');
@@ -414,11 +414,9 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 ["url"] = _urlLabel,
                 ["capabilities"] = CreateCapabilitiesObject()
             }, ContentMessageKind.Frame, cancellationToken).ConfigureAwait(false);
-            if (FindPolicyRefusal(frame.Payload) is { } loadRefusal)
-                throw new BrokerRequestException("policy_refused", loadRefusal);
             var navReply = await FollowPendingNavigationAsync(id, hasId, cancellationToken).ConfigureAwait(false);
             if (navReply is not null) return navReply;
-            return await FrameResponseAsync(id, hasId, frame, cancellationToken).ConfigureAwait(false);
+            return await FrameResponseAsync(id, hasId, frame, cancellationToken, reportDocumentDiagnostics: true).ConfigureAwait(false);
         }
         if (operation.Equals("evaluate", StringComparison.OrdinalIgnoreCase))
         {
@@ -779,11 +777,6 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
         var sequence = GetWorkerSequence(frame.Payload);
         if (sequence <= _lastWorkerSequence) throw new BrokerRequestException("engine_error", "Folio returned a stale content-process response.");
         _lastWorkerSequence = sequence;
-        if (frame.Payload.TryGetProperty("diagnostics", out var diags) && diags.ValueKind == JsonValueKind.Array && diags.GetArrayLength() > 0)
-        {
-            var err = diags[0].GetString();
-            if (!string.IsNullOrWhiteSpace(err)) throw new BrokerRequestException("action_failed", err);
-        }
         var raw = RequiredPayloadString(frame.Payload, "value");
         using var doc = JsonDocument.Parse(raw);
         if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() < 2)
@@ -798,11 +791,6 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
         var sequence = GetWorkerSequence(frame.Payload);
         if (sequence <= _lastWorkerSequence) throw new BrokerRequestException("engine_error", "Folio returned a stale content-process response.");
         _lastWorkerSequence = sequence;
-        if (frame.Payload.TryGetProperty("diagnostics", out var diags) && diags.ValueKind == JsonValueKind.Array && diags.GetArrayLength() > 0)
-        {
-            var err = diags[0].GetString();
-            if (!string.IsNullOrWhiteSpace(err)) throw new BrokerRequestException("action_failed", err);
-        }
     }
 
     internal static string NormalizeFramesetHtml(string html)
@@ -1184,9 +1172,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
             ["url"] = _urlLabel,
             ["capabilities"] = CreateCapabilitiesObject()
         }, ContentMessageKind.Frame, cancellationToken).ConfigureAwait(false);
-        if (FindPolicyRefusal(frame.Payload) is { } refusal)
-            throw new BrokerRequestException("policy_refused", refusal);
-        return await FrameResponseAsync(id, hasId, frame, cancellationToken).ConfigureAwait(false);
+        return await FrameResponseAsync(id, hasId, frame, cancellationToken, reportDocumentDiagnostics: true).ConfigureAwait(false);
     }
 
     private static async Task<byte[]> ReadBoundedBytesAsync(HttpContent content, long limit, CancellationToken cancellationToken)
@@ -1313,28 +1299,6 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private static bool IsUnderPrefix(string path, string prefix)
         => path.StartsWith(prefix, StringComparison.Ordinal) && (prefix.EndsWith('/') || path.Length == prefix.Length || path[prefix.Length] == '/');
 
-    private static bool IsPolicyRefusal(string error)
-        => error.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("Blocked by content resource policy", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("Only HTTPS", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("credentials", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("pinned hash", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("integrity", StringComparison.OrdinalIgnoreCase) ||
-           error.Contains("version", StringComparison.OrdinalIgnoreCase);
-
-    private static string? FindPolicyRefusal(JsonElement payload)
-    {
-        if (!payload.TryGetProperty("diagnostics", out var diagnostics) || diagnostics.ValueKind != JsonValueKind.Array)
-            return null;
-        foreach (var item in diagnostics.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.String) continue;
-            var message = item.GetString();
-            if (!string.IsNullOrWhiteSpace(message) && IsPolicyRefusal(message)) return message;
-        }
-        return null;
-    }
-
     private void EnsureLoaded()
     {
         if (_client is null) throw new BrokerRequestException("invalid_state", "Load a document before requesting page data.");
@@ -1425,7 +1389,8 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private void OnScriptStopped(object? sender, ContentProcessStoppedEventArgs eventArgs)
         => _pendingReply?.TrySetException(new BrokerRequestException("content_process_stopped", eventArgs.Reason));
 
-    private Task<object> FrameResponseAsync(JsonElement id, bool hasId, ContentMessage frame, CancellationToken cancellationToken)
+    private Task<object> FrameResponseAsync(JsonElement id, bool hasId, ContentMessage frame, CancellationToken cancellationToken,
+        bool reportDocumentDiagnostics = false)
     {
         var sequence = GetWorkerSequence(frame.Payload);
         if (sequence <= _lastWorkerSequence) throw new BrokerRequestException("engine_error", "Folio returned a stale content-process response.");
@@ -1435,6 +1400,10 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
         var canvasCommands = frame.Payload.TryGetProperty("canvasCommands", out var canvasValue) && canvasValue.TryGetInt32(out var commandCount) ? commandCount : 0;
         var diagnostics = frame.Payload.TryGetProperty("diagnostics", out var diagnosticsValue) && diagnosticsValue.ValueKind == JsonValueKind.Array
             ? diagnosticsValue.EnumerateArray().Select(item => item.GetString() ?? "").ToArray() : [];
+        // Correlated worker failures arrive as Diagnostic messages. A Frame carries the
+        // document's accumulated warnings, including refused subresources.
+        if (reportDocumentDiagnostics)
+            foreach (var diagnostic in diagnostics) EmitConsoleEvent("warning", diagnostic);
         var canvasFrame = CaptureCanvasFrame(frame.Payload)?.Frame;
         return Task.FromResult<object>(new BrokerFrameResponse(IdOrNull(id, hasId), true, _urlLabel, value,
             displayItems, canvasCommands, diagnostics, sequence, displayItems > 0, canvasFrame));
