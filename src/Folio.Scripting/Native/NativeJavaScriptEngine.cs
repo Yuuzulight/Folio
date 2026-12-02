@@ -485,28 +485,41 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         _bindings["WeakSet"] = weakSetConstructor;
         var setPrototype = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["add"] = new NativeReceiverFunction((receiver, args) => receiver is NativeSet set && args.Count > 0 ? set.Add(args[0]) : receiver),
-            ["has"] = new NativeReceiverFunction((receiver, args) => receiver is NativeSet set && set.Has(args.Count > 0 ? args[0] : null)),
-            ["delete"] = new NativeReceiverFunction((receiver, args) => receiver is NativeSet set && set.Delete(args.Count > 0 ? args[0] : null)),
-            ["forEach"] = new NativeReceiverFunction((receiver, args) => { if (receiver is NativeSet set) { if (args.Count == 0 || !IsCallable(args[0])) throw WebIdlException.TypeError("Set callback must be callable."); set.ForEach(args[0]!); } return JavaScriptEvaluator.UndefinedValue.Instance; }),
+            ["add"] = new NativeReceiverFunction((receiver, args) => { if (Backing(receiver) is NativeSet set && args.Count > 0) set.Add(args[0]); return receiver; }),
+            ["has"] = new NativeReceiverFunction((receiver, args) => Backing(receiver) is NativeSet set && set.Has(args.Count > 0 ? args[0] : null)),
+            ["delete"] = new NativeReceiverFunction((receiver, args) => Backing(receiver) is NativeSet set && set.Delete(args.Count > 0 ? args[0] : null)),
+            ["forEach"] = new NativeReceiverFunction((receiver, args) => { if (Backing(receiver) is NativeSet set) { if (args.Count == 0 || !IsCallable(args[0])) throw WebIdlException.TypeError("Set callback must be callable."); set.ForEach(args[0]!); } return JavaScriptEvaluator.UndefinedValue.Instance; }),
+            ["clear"] = ForwardToBacking<NativeSet>("Set", "clear"),
+            ["values"] = ForwardToBacking<NativeSet>("Set", "values"),
+            ["keys"] = ForwardToBacking<NativeSet>("Set", "keys"),
+            ["entries"] = ForwardToBacking<NativeSet>("Set", "entries"),
+            ["Symbol.iterator"] = ForwardToBacking<NativeSet>("Set", "Symbol.iterator"),
+            ["size"] = BackingSize<NativeSet>(),
         };
-        var setConstructor = new NativeFunction(args => new NativeSet(args.Count > 0 ? args[0] : null));
+        var setConstructor = new NativeFunction(args => new NativeSet(args.Count > 0 ? args[0] : null)) { ConstructsBacking = true };
         setConstructor.SetProperty("prototype", setPrototype);
         _bindings["Set"] = setConstructor;
         var mapPrototype = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["set"] = new NativeReceiverFunction((receiver, args) => receiver is NativeMap map && args.Count > 1 && args[0] is { } key ? map.Set(key, args[1]) : receiver),
-            ["get"] = new NativeReceiverFunction((receiver, args) => receiver is NativeMap map && args.Count > 0 && args[0] is { } key ? map.Get(key) : JavaScriptEvaluator.UndefinedValue.Instance),
-            ["has"] = new NativeReceiverFunction((receiver, args) => receiver is NativeMap map && args.Count > 0 && args[0] is { } key && map.Has(key)),
-            ["delete"] = new NativeReceiverFunction((receiver, args) => receiver is NativeMap map && args.Count > 0 && args[0] is { } key && map.Delete(key)),
-            ["forEach"] = new NativeReceiverFunction((receiver, args) => { if (receiver is NativeMap map) { if (args.Count == 0 || !IsCallable(args[0])) throw WebIdlException.TypeError("Map callback must be callable."); map.ForEach(args[0]!); } return JavaScriptEvaluator.UndefinedValue.Instance; }),
+            ["set"] = new NativeReceiverFunction((receiver, args) => { if (Backing(receiver) is NativeMap map && args.Count > 1 && args[0] is { } key) map.Set(key, args[1]); return receiver; }),
+            ["get"] = new NativeReceiverFunction((receiver, args) => Backing(receiver) is NativeMap map && args.Count > 0 && args[0] is { } key ? map.Get(key) : JavaScriptEvaluator.UndefinedValue.Instance),
+            ["has"] = new NativeReceiverFunction((receiver, args) => Backing(receiver) is NativeMap map && args.Count > 0 && args[0] is { } key && map.Has(key)),
+            ["delete"] = new NativeReceiverFunction((receiver, args) => Backing(receiver) is NativeMap map && args.Count > 0 && args[0] is { } key && map.Delete(key)),
+            ["forEach"] = new NativeReceiverFunction((receiver, args) => { if (Backing(receiver) is NativeMap map) { if (args.Count == 0 || !IsCallable(args[0])) throw WebIdlException.TypeError("Map callback must be callable."); map.ForEach(args[0]!); } return JavaScriptEvaluator.UndefinedValue.Instance; }),
+            ["clear"] = ForwardToBacking<NativeMap>("Map", "clear"),
+            ["values"] = ForwardToBacking<NativeMap>("Map", "values"),
+            ["keys"] = ForwardToBacking<NativeMap>("Map", "keys"),
+            ["entries"] = ForwardToBacking<NativeMap>("Map", "entries"),
+            ["Symbol.iterator"] = ForwardToBacking<NativeMap>("Map", "Symbol.iterator"),
+            ["size"] = BackingSize<NativeMap>(),
         };
-        var mapConstructor = new NativeFunction(args => new NativeMap(args.Count > 0 ? args[0] : null));
+        var mapConstructor = new NativeFunction(args => new NativeMap(args.Count > 0 ? args[0] : null)) { ConstructsBacking = true };
         mapConstructor.SetProperty("prototype", mapPrototype);
         _bindings["Map"] = mapConstructor;
         var symbolConstructor = new NativeFunction(args => $"Symbol:{(args.Count > 0 ? args[0] : "undefined")}");
         symbolConstructor.SetProperty("iterator", "Symbol.iterator");
         symbolConstructor.SetProperty("toStringTag", "Symbol.toStringTag");
+        symbolConstructor.SetProperty("toPrimitive", "Symbol.toPrimitive");
         symbolConstructor.SetProperty("for", (Func<IReadOnlyList<object?>, object?>)(args => $"Symbol.for:{(args.Count > 0 ? args[0] : "undefined")}"));
         _bindings["Symbol"] = symbolConstructor;
         var promiseConstructor = new NativeFunction(args =>
@@ -801,6 +814,14 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         items = []; return false;
     }
     public bool CoerceBoolean(ScriptValue value) => JavaScriptEvaluator.Truth(ToObject(value));
+    // Host bindings (setAttribute, style properties, ...) convert objects through ToPrimitive like script code does;
+    // primitives keep the WebIDL formatting.
+    public string CoerceString(ScriptValue value) => ToObject(value) is var raw && JavaScriptEvaluator.IsPrimitive(raw)
+        ? WebIdlConversions.ToDOMString(value)
+        : WebIdlConversions.ToDOMString(ToScriptValue(JavaScriptEvaluator.ToPrimitive(raw, JavaScriptEvaluator.PrimitiveHint.String)));
+    public double CoerceNumber(ScriptValue value) => ToObject(value) is var raw && JavaScriptEvaluator.IsPrimitive(raw)
+        ? WebIdlConversions.ToUnrestrictedDouble(value)
+        : WebIdlConversions.ToUnrestrictedDouble(ToScriptValue(JavaScriptEvaluator.ToPrimitive(raw, JavaScriptEvaluator.PrimitiveHint.Number)));
 
     public bool TryReadSequence(ScriptValue value, Action<ScriptValue> append)
     {
@@ -1561,6 +1582,7 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         BigInteger number => (double)number,
         int number => number,
         string text when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number,
+        _ when !JavaScriptEvaluator.IsPrimitive(value) => NumberValue(JavaScriptEvaluator.ToPrimitive(value, JavaScriptEvaluator.PrimitiveHint.Number)),
         _ => double.NaN,
     };
     private static BigInteger ToBigInt(object? value) => value switch
@@ -1639,6 +1661,8 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
         bool boolean => boolean ? "true" : "false",
         BigInteger number => number.ToString(CultureInfo.InvariantCulture),
         double number => number.ToString("G15", CultureInfo.InvariantCulture),
+        string text => text,
+        _ when !JavaScriptEvaluator.IsPrimitive(value) => JavaScriptEvaluator.StringValue(value),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
     };
 
@@ -1652,11 +1676,33 @@ public sealed class NativeJavaScriptEngine : IScriptEngine, IScriptEngineFactory
     internal sealed class NativeFunction(Func<IReadOnlyList<object?>, object?> callback) : INativeCallable
     {
         private readonly Dictionary<string, object?> _properties = new(StringComparer.Ordinal);
+        // Map and Set: a class that extends this constructor gets the native object it returns as its instances' backing.
+        internal bool ConstructsBacking { get; init; }
         public object? Invoke(IReadOnlyList<object?> args) => callback(args);
         public void SetProperty(string name, object? value) => _properties[name] = value;
         public bool TryGetProperty(string name, out object? value) => _properties.TryGetValue(name, out value);
         public IEnumerable<string> GetPropertyNames() => _properties.Keys;
     }
+
+    // Where a subclass instance of Map or Set keeps its native Map/Set; the built-in prototype methods work on it.
+    internal const string BuiltinBackingKey = "__folio_builtin";
+    internal static object? Backing(object? receiver) =>
+        receiver is IReadOnlyDictionary<string, object?> instance && instance.TryGetValue(BuiltinBackingKey, out var backing) ? backing : receiver;
+
+    private static NativeReceiverFunction ForwardToBacking<T>(string type, string name) where T : class => new((receiver, args) =>
+        Backing(receiver) switch
+        {
+            NativeMap map when typeof(T) == typeof(NativeMap) && map.TryGetProperty(name, out var method) => InvokeCallable(method, args),
+            NativeSet set when typeof(T) == typeof(NativeSet) && set.TryGetProperty(name, out var method) => InvokeCallable(method, args),
+            _ => throw WebIdlException.TypeError($"{type}.prototype.{name} called on an incompatible receiver."),
+        });
+
+    private static NativePropertyAccessor BackingSize<T>() where T : class => new(receiver => Backing(receiver) switch
+    {
+        NativeMap map when typeof(T) == typeof(NativeMap) && map.TryGetProperty("size", out var size) => size,
+        NativeSet set when typeof(T) == typeof(NativeSet) && set.TryGetProperty("size", out var size) => size,
+        _ => throw WebIdlException.TypeError("size called on an incompatible receiver."),
+    }, null);
 
     internal static bool IsCallable(object? value) => value is Func<IReadOnlyList<object?>, object?> or INativeCallable;
     internal static object? InvokeCallable(object? value, IReadOnlyList<object?> args) => value switch

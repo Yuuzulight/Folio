@@ -7,7 +7,7 @@ using System.Numerics;
 namespace Folio.Scripting.Native;
 
 /// <summary>Bounded evaluator for the expression AST; the full VM will replace this staged implementation.</summary>
-internal sealed class JavaScriptEvaluator
+internal sealed partial class JavaScriptEvaluator
 {
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IList<object?>, Dictionary<string, object?>> ArrayProperties = new();
 
@@ -76,6 +76,7 @@ internal sealed class JavaScriptEvaluator
         {
             JavaScriptLiteralExpression literal => Literal(literal),
             JavaScriptTemplateExpression template => Template(template.Text),
+            JavaScriptTaggedTemplateArguments tagged => Template(tagged.Text),
             JavaScriptRegexExpression regex => RegexValue.Create(regex.Text),
             JavaScriptIdentifierExpression identifier => Lookup(identifier.Name),
             JavaScriptAwaitExpression awaited => UnwrapAwait(Evaluate(awaited.Operand)),
@@ -146,6 +147,29 @@ internal sealed class JavaScriptEvaluator
         return result.ToString();
     }
 
+    // tag`M${x},${y}` calls tag(["M", ",", ""], x, y); the strings array carries `raw` (the lexer has already decoded
+    // escapes, so raw matches the cooked strings).
+    private object?[] TaggedTemplateArguments(string text)
+    {
+        var parts = TemplatePartsCache.GetOrAdd(text, text.Length, ParseTemplateParts);
+        var strings = new List<object?>();
+        var substitutions = new List<object?>();
+        var literal = string.Empty;
+        foreach (var part in parts)
+        {
+            if (part.Literal is { } lit) literal += lit;
+            else if (part.Statements is { } statements)
+            {
+                strings.Add(literal);
+                literal = string.Empty;
+                substitutions.Add(Execute(statements));
+            }
+        }
+        strings.Add(literal);
+        SetArrayProperty(strings, "raw", strings.ToList());
+        return [strings, .. substitutions];
+    }
+
     private object? EvaluateArray(JavaScriptArrayExpression array)
     {
         var result = new List<object?>();
@@ -157,7 +181,7 @@ internal sealed class JavaScriptEvaluator
                 continue;
             }
 
-            var value = Evaluate(spread.Operand);
+            var value = NativeJavaScriptEngine.Backing(Evaluate(spread.Operand));
             if (value is NativeJavaScriptEngine.NativeSet set) result.AddRange(set.Values());
             else if (value is NativeJavaScriptEngine.NativeMap map) result.AddRange(map.Entries());
             else if (value is string text) result.AddRange(text.EnumerateRunes().Select(rune => (object?)rune.ToString()));
@@ -396,6 +420,14 @@ internal sealed class JavaScriptEvaluator
             case JavaScriptVariableStatement variable:
             {
                 var declarationBindings = variable.Lexical ? _bindings : _varBindings ?? _bindings;
+                // `var x;` only declares: it must not reset a value the (hoisted) binding already holds, as in minified
+                // `if (!(n = re.exec(s))) throw ...; var n; return n[1];`.
+                if (!variable.Lexical && variable.Initializer is null && variable.BindingDefaults is null
+                    && !variable.Name.StartsWith('[') && !variable.Name.StartsWith('{'))
+                {
+                    if (!declarationBindings.ContainsKey(variable.Name)) declarationBindings[variable.Name] = UndefinedOrNull();
+                    break;
+                }
                 var value = variable.Initializer is null ? UndefinedOrNull() : Evaluate(variable.Initializer);
                 if (variable.BindingDefaults is { } bindingDefaults)
                 {
@@ -593,6 +625,14 @@ internal sealed class JavaScriptEvaluator
     private void ExecuteForEach(JavaScriptForEachStatement each, ref object? lastResult)
     {
         var source = Evaluate(each.Iterable);
+        // for-of over a Map or Set (or an instance of a subclass of one) walks its entries or values.
+        if (!each.Keys)
+            source = NativeJavaScriptEngine.Backing(source) switch
+            {
+                NativeJavaScriptEngine.NativeMap map => map.Entries(),
+                NativeJavaScriptEngine.NativeSet set => set.Values(),
+                _ => source,
+            };
         var items = each.Keys && source is IReadOnlyDictionary<string, object?> dictionary
             ? dictionary.Keys.Cast<object?>().ToList()
             : source is NativeJavaScriptEngine.NativeArrayIterator iterator ? (IEnumerable<object?>)iterator
@@ -917,6 +957,12 @@ internal sealed class JavaScriptEvaluator
                 _ => throw new NotSupportedException($"Unsupported binary operator '{binary.Operator}'."),
             };
         }
+        if (binary.Op == JavaScriptBinaryOp.Add && (!IsPrimitive(left) || !IsPrimitive(right)))
+        {
+            // The + operator converts objects with no hint (valueOf before toString) before choosing concatenation.
+            left = ToPrimitive(left, PrimitiveHint.Default);
+            right = ToPrimitive(right, PrimitiveHint.Default);
+        }
         if (binary.Op == JavaScriptBinaryOp.Add && (left is string || right is string)) return StringValue(left) + StringValue(right);
         var l = Number(left); var r = Number(right);
         return binary.Op switch
@@ -985,6 +1031,43 @@ internal sealed class JavaScriptEvaluator
         }
     }
 
+    // `[a, b] = value`, `[a = 1, ...rest] = value`, `[x.y, [z]] = value` (minifiers emit swaps such as `[e, u] = [u, e]`).
+    private void AssignArrayPattern(JavaScriptArrayExpression pattern, object? source)
+    {
+        var items = NativeJavaScriptEngine.Backing(source) switch
+        {
+            null or UndefinedValue => throw WebIdlException.TypeError("Cannot destructure null or undefined."),
+            string text => text.EnumerateRunes().Select(rune => (object?)rune.ToString()).ToList(),
+            NativeJavaScriptEngine.NativeSet set => set.Values(),
+            NativeJavaScriptEngine.NativeMap map => map.Entries(),
+            IEnumerable<object?> sequence => sequence.ToList(),
+            _ => throw WebIdlException.TypeError("The value is not iterable."),
+        };
+        for (var i = 0; i < pattern.Elements.Count; i++)
+        {
+            var target = pattern.Elements[i];
+            object? value;
+            if (target is JavaScriptSpreadExpression rest)
+            {
+                if (i != pattern.Elements.Count - 1)
+                    throw new InvalidDataException("The array rest assignment must be the last element.");
+                value = items.Skip(i).ToList();
+                target = rest.Operand;
+            }
+            else
+            {
+                value = i < items.Count ? items[i] : UndefinedValue.Instance;
+                if (target is JavaScriptBinaryExpression { Op: JavaScriptBinaryOp.Assign } initializer)
+                {
+                    if (value is UndefinedValue) value = Evaluate(initializer.Right);
+                    target = initializer.Left;
+                }
+            }
+            if (target is JavaScriptObjectExpression nested) AssignObjectPattern(nested, value);
+            else AssignValue(target, value);
+        }
+    }
+
     private void AssignValue(JavaScriptExpression target, object? assigned)
     {
         // The target is evaluated once (a chain of `when` guards used to evaluate it again for every case it did not match).
@@ -992,6 +1075,9 @@ internal sealed class JavaScriptEvaluator
         {
             case JavaScriptIdentifierExpression identifier:
                 Assign(identifier.Name, assigned);
+                return;
+            case JavaScriptArrayExpression arrayPattern:
+                AssignArrayPattern(arrayPattern, assigned);
                 return;
             case JavaScriptMemberExpression member:
             {
@@ -1121,6 +1207,11 @@ internal sealed class JavaScriptEvaluator
         if (operation is "<<" or ">>")
             return operation == "<<" ? (double)(ToInt32(Number(left)) << (ToInt32(Number(right)) & 31)) : (double)(ToInt32(Number(left)) >> (ToInt32(Number(right)) & 31));
         if (operation == ">>>") return (double)((uint)ToInt32(Number(left)) >> (ToInt32(Number(right)) & 31));
+        if (operation == "+" && (!IsPrimitive(left) || !IsPrimitive(right)))
+        {
+            left = ToPrimitive(left, PrimitiveHint.Default);
+            right = ToPrimitive(right, PrimitiveHint.Default);
+        }
         if (operation == "+" && (left is string || right is string))
             return StringValue(left) + StringValue(right);
         var l = Number(left); var r = Number(right);
@@ -1166,6 +1257,15 @@ internal sealed class JavaScriptEvaluator
             && (ReferenceEquals(marker, constructor)
                 || (marker is string markerName && TryGetCallableName(constructor, out var markerConstructorName)
                     && string.Equals(markerName, StringValue(markerConstructorName), StringComparison.Ordinal)))) return true;
+        if (value is IReadOnlyDictionary<string, object?> instance && TryGetPrototype(constructor, out var prototype))
+        {
+            var current = instance.TryGetValue("__proto__", out var first) ? first as IReadOnlyDictionary<string, object?> : null;
+            for (var depth = 0; current is not null && depth < MaxPrototypeDepth; depth++)
+            {
+                if (ReferenceEquals(current, prototype)) return true;
+                current = current.TryGetValue("__proto__", out var next) ? next as IReadOnlyDictionary<string, object?> : null;
+            }
+        }
         return false;
     }
 
@@ -1190,11 +1290,13 @@ internal sealed class JavaScriptEvaluator
         {
             receiver = Evaluate(memberCallee.Target);
             target = MemberValue(receiver, memberCallee.Name);
+            if (receiver is SuperReference superMember) receiver = superMember.This;
         }
         else if (call.Callee is JavaScriptIndexExpression indexCallee)
         {
             receiver = Evaluate(indexCallee.Target);
             target = IndexValue(receiver, Evaluate(indexCallee.Index));
+            if (receiver is SuperReference superIndex) receiver = superIndex.This;
         }
         else
         {
@@ -1211,6 +1313,10 @@ internal sealed class JavaScriptEvaluator
         if (argCount == 0)
         {
             arguments = Array.Empty<object?>();
+        }
+        else if (argCount == 1 && call.Arguments[0] is JavaScriptTaggedTemplateArguments tagged)
+        {
+            arguments = TaggedTemplateArguments(tagged.Text);
         }
         else
         {
@@ -1230,6 +1336,7 @@ internal sealed class JavaScriptEvaluator
                 {
                     var arg = call.Arguments[i];
                     var val = Evaluate(arg is JavaScriptSpreadExpression sp ? sp.Operand : arg);
+                    if (arg is JavaScriptSpreadExpression) val = NativeJavaScriptEngine.Backing(val);
                     if (arg is JavaScriptSpreadExpression && val is string spreadText) expanded.AddRange(spreadText.EnumerateRunes().Select(rune => (object?)rune.ToString()));
                     else if (arg is JavaScriptSpreadExpression && val is NativeJavaScriptEngine.NativeSet spreadSet) expanded.AddRange(spreadSet.Values());
                     else if (arg is JavaScriptSpreadExpression && val is NativeJavaScriptEngine.NativeMap spreadMap) expanded.AddRange(spreadMap.Entries());
@@ -1719,7 +1826,7 @@ internal sealed class JavaScriptEvaluator
                     try
                     {
                         var match = Execute(StringValue(args[0]));
-                        return match is not null ? match.Groups.Cast<Group>().Select(group => (object?)group.Value).ToList() : null;
+                        return match is not null ? match.Groups.Cast<Group>().Select(GroupValue).ToList() : null;
                     }
                     catch (RegexMatchTimeoutException) { return null; }
                 }),
@@ -1748,7 +1855,7 @@ internal sealed class JavaScriptEvaluator
                 if (Flags.Contains('g'))
                     return _regex.Matches(input).Cast<Match>().Select(match => (object?)match.Value).ToList();
                 var match = _regex.Match(input);
-                return match.Success ? match.Groups.Cast<Group>().Select(group => (object?)group.Value).ToList() : null;
+                return match.Success ? match.Groups.Cast<Group>().Select(GroupValue).ToList() : null;
             }
             catch (RegexMatchTimeoutException) { return null; }
         }
@@ -1758,7 +1865,7 @@ internal sealed class JavaScriptEvaluator
             {
                 return _regex.Matches(input)
                     .Cast<Match>()
-                    .Select(match => (object?)match.Groups.Cast<Group>().Select(group => (object?)group.Value).ToList())
+                    .Select(match => (object?)match.Groups.Cast<Group>().Select(GroupValue).ToList())
                     .ToList();
             }
             catch (RegexMatchTimeoutException) { return []; }
@@ -2608,8 +2715,12 @@ internal sealed class JavaScriptEvaluator
 
     private NativeJavaScriptEngine.NativeFunction Class(JavaScriptClassExpression @class)
     {
-        var constructor = @class.Methods.FirstOrDefault(method => method.Name == "constructor" && !method.Static)?.Function;
-        var methods = @class.Methods.Where(method => method.Name != "constructor" && !method.Static).ToList();
+        // Computed member names (`[Symbol.toPrimitive]() {}`) are evaluated once, when the class is defined.
+        var allMethods = @class.Methods.Select(method => method.ComputedKey is { } key
+            ? method with { Name = StringValue(Evaluate(key)), ComputedKey = null }
+            : method).ToList();
+        var constructor = allMethods.FirstOrDefault(method => method.Name == "constructor" && !method.Static)?.Function;
+        var methods = allMethods.Where(method => method.Name != "constructor" && !method.Static).ToList();
         var prototype = new Dictionary<string, object?>(StringComparer.Ordinal);
         var type = new NativeJavaScriptEngine.NativeFunction(arguments =>
         {
@@ -2617,10 +2728,10 @@ internal sealed class JavaScriptEvaluator
             instance["__proto__"] = prototype;
             foreach (var method in methods)
             {
-                if (!method.Getter && !method.Setter) instance[method.Name] = (Func<IReadOnlyList<object?>, object?>)(args => ExecuteClassMethod(method.Function, instance, args));
+                if (!method.Getter && !method.Setter) instance[method.Name] = (Func<IReadOnlyList<object?>, object?>)(args => ExecuteClassMethod(method.Function, instance, args, home: prototype));
             }
             if (constructor is not null)
-                _ = ExecuteClassMethod(constructor, instance, arguments, @class.Parent);
+                _ = ExecuteClassMethod(constructor, instance, arguments, @class.Parent, prototype);
             else if (@class.Parent is not null)
                 // JavaScript supplies an implicit super(...arguments) when a derived
                 // class omits its own constructor. Preserve that initialization for
@@ -2629,7 +2740,7 @@ internal sealed class JavaScriptEvaluator
                 InitializeInheritedConstructor(@class.Parent, instance, arguments);
             foreach (var method in methods.Where(method => method.Getter))
                 instance[method.Name] = new NativeJavaScriptEngine.NativePropertyAccessor(
-                    receiver => ExecuteClassMethod(method.Function, receiver ?? instance, []),
+                    receiver => ExecuteClassMethod(method.Function, receiver ?? instance, [], home: prototype),
                     null);
             return instance;
         });
@@ -2639,51 +2750,62 @@ internal sealed class JavaScriptEvaluator
         type.SetProperty("name", @class.Name ?? "class");
         type.SetProperty("prototype", prototype);
         prototype["constructor"] = type;
-        if (@class.Parent is not null && _bindings.TryGetValue(@class.Parent, out var parentType) && parentType is NativeJavaScriptEngine.NativeFunction parentCtor && parentCtor.TryGetProperty("prototype", out var parentPrototype))
+        // The parent is usually declared in an enclosing scope (a module function, or a global such as Map), not this one.
+        if (@class.Parent is not null && TryLookup(@class.Parent, out var parentType) && TryGetPrototype(parentType, out var parentPrototype))
             prototype["__proto__"] = parentPrototype;
         foreach (var method in methods)
             if (!method.Getter && !method.Setter)
                 prototype[method.Name] = new NativeJavaScriptEngine.NativeReceiverFunction((receiver, args) =>
-                    ExecuteClassMethod(method.Function, receiver ?? new Dictionary<string, object?>(), args));
+                    ExecuteClassMethod(method.Function, receiver ?? new Dictionary<string, object?>(), args, home: prototype));
         if (constructor is not null) type.SetProperty("__classConstructor", constructor);
         if (@class.Parent is not null) type.SetProperty("__classParent", @class.Parent);
         foreach (var method in methods.Where(method => method.Getter))
             prototype[method.Name] = new NativeJavaScriptEngine.NativePropertyAccessor(
-                receiver => ExecuteClassMethod(method.Function, receiver ?? new Dictionary<string, object?>(), []),
+                receiver => ExecuteClassMethod(method.Function, receiver ?? new Dictionary<string, object?>(), [], home: prototype),
                 null);
-        foreach (var method in @class.Methods.Where(method => method.Static && !method.Getter && !method.Setter))
+        foreach (var method in allMethods.Where(method => method.Static && !method.Getter && !method.Setter))
             type.SetProperty(method.Name, (Func<IReadOnlyList<object?>, object?>)(args => ExecuteClassMethod(method.Function, new Dictionary<string, object?> { ["__constructor"] = @class.Name ?? "class" }, args)));
-        foreach (var method in @class.Methods.Where(method => method.Static && method.Getter))
+        foreach (var method in allMethods.Where(method => method.Static && method.Getter))
             type.SetProperty(method.Name, ExecuteClassMethod(method.Function, new Dictionary<string, object?> { ["__constructor"] = @class.Name ?? "class" }, []));
         return type;
     }
 
+    // Runs the parent part of construction: the parent class's constructor (which sees its own parent as `super`),
+    // the implicit constructor of a constructor-free parent, or, for a built-in such as Map or Set, the native object
+    // that the instance's inherited Map/Set methods then work on.
     private void InitializeInheritedConstructor(string parentName, object instance, IReadOnlyList<object?> arguments)
     {
-        if (!_bindings.TryGetValue(parentName, out var parent)
+        if (!TryLookup(parentName, out var parent)
             || parent is not NativeJavaScriptEngine.NativeFunction constructor)
             return;
+        var grandParentName = constructor.TryGetProperty("__classParent", out var grandParent) ? grandParent as string : null;
         if (constructor.TryGetProperty("__classConstructor", out var body) && body is JavaScriptFunctionExpression function)
         {
-            _ = ExecuteClassMethod(function, instance, arguments, parentName);
+            var home = constructor.TryGetProperty("prototype", out var parentPrototype) ? parentPrototype as IReadOnlyDictionary<string, object?> : null;
+            _ = ExecuteClassMethod(function, instance, arguments, grandParentName, home);
             return;
         }
-        if (constructor.TryGetProperty("__classParent", out var grandParent) && grandParent is string grandParentName)
+        if (grandParentName is not null)
+        {
             InitializeInheritedConstructor(grandParentName, instance, arguments);
+            return;
+        }
+        if (constructor.ConstructsBacking && instance is IDictionary<string, object?> target)
+            target[NativeJavaScriptEngine.BuiltinBackingKey] = constructor.Invoke(arguments);
     }
 
-    private object? ExecuteClassMethod(JavaScriptFunctionExpression function, object instance, IReadOnlyList<object?> arguments, string? parentName = null)
+    // `parentName` is the class whose constructor `super(...)` runs (constructors only); `home` is the prototype the
+    // method was defined on, whose own prototype `super.name` reads from.
+    private object? ExecuteClassMethod(JavaScriptFunctionExpression function, object instance, IReadOnlyList<object?> arguments, string? parentName = null, IReadOnlyDictionary<string, object?>? home = null)
     {
         using var callScope = NativeExecutionBudget.EnterCall();
         var local = new Dictionary<string, object?>(function.Parameters.Count + 4, StringComparer.Ordinal)
         {
             ["this"] = instance,
-            ["super"] = (Func<IReadOnlyList<object?>, object?>)(args =>
+            ["super"] = new SuperReference(instance, home, args =>
             {
-                if (parentName is null || !_bindings.TryGetValue(parentName, out var parent) || parent is not NativeJavaScriptEngine.NativeFunction parentCtor || !parentCtor.TryGetProperty("__classConstructor", out var parentFunction) || parentFunction is not JavaScriptFunctionExpression parentBody)
-                    return null;
-                var inheritedParent = parentCtor.TryGetProperty("__classParent", out var inherited) ? inherited as string : null;
-                return ExecuteClassMethod(parentBody, instance, args, inheritedParent);
+                if (parentName is not null) InitializeInheritedConstructor(parentName, instance, args);
+                return instance;
             }),
             ["arguments"] = arguments.ToList(),
         };
@@ -2770,7 +2892,7 @@ internal sealed class JavaScriptEvaluator
     }
 
     internal static bool Truth(object? value) => value switch { null or UndefinedValue => false, bool boolean => boolean, double number => number != 0 && !double.IsNaN(number), BigInteger integer => !integer.IsZero, string text => text.Length != 0, _ => true };
-    private static double Number(object? value) => value switch { null => 0, UndefinedValue => double.NaN, bool boolean => boolean ? 1 : 0, double number => number, int integer => integer, string text when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number, _ => double.NaN };
+    private static double Number(object? value) => value switch { null => 0, UndefinedValue => double.NaN, bool boolean => boolean ? 1 : 0, double number => number, int integer => integer, string text when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) => number, _ when !IsPrimitive(value) => Number(ToPrimitive(value, PrimitiveHint.Number)), _ => double.NaN };
     private static int ToInt32(double value) => unchecked((int)value);
 
     private static bool? JavaScriptNullishEquals(object? left, object? right)
@@ -2782,7 +2904,7 @@ internal sealed class JavaScriptEvaluator
         return null;
     }
 
-    internal static string StringValue(object? value) => value switch { null => "null", UndefinedValue => "undefined", bool boolean => boolean ? "true" : "false", double number => number.ToString("G15", CultureInfo.InvariantCulture), _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty };
+    internal static string StringValue(object? value) => value switch { string text => text, null => "null", UndefinedValue => "undefined", bool boolean => boolean ? "true" : "false", double number => number.ToString("G15", CultureInfo.InvariantCulture), _ when !IsPrimitive(value) => StringValue(ToPrimitive(value, PrimitiveHint.String)), _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty };
 
     private static string ExpandReplacement(string replacement, string match, int index, string source)
     {
@@ -2862,6 +2984,9 @@ internal sealed class JavaScriptEvaluator
     private static readonly string[] AsciiCharStrings = Enumerable.Range(0, 128).Select(c => ((char)c).ToString()).ToArray();
     private static string CharString(char c) => c < 128 ? AsciiCharStrings[c] : c.ToString();
 
+    // A capture group that did not participate in the match is undefined in JavaScript, not the empty string.
+    private static object? GroupValue(Group group) => group.Success ? group.Value : UndefinedValue.Instance;
+
     private static object?[] ReplacementCallbackArgs(RegexValue regex, System.Text.RegularExpressions.Match match, string source)
     {
         var namedGroups = regex.NamedGroups(match);
@@ -2871,7 +2996,7 @@ internal sealed class JavaScriptEvaluator
         }
         var args = new object?[match.Groups.Count + 2 + (namedGroups is null ? 0 : 1)];
         args[0] = match.Value;
-        for (var group = 1; group < match.Groups.Count; group++) args[group] = match.Groups[group].Value;
+        for (var group = 1; group < match.Groups.Count; group++) args[group] = GroupValue(match.Groups[group]);
         args[^2] = (double)match.Index;
         args[^1] = source;
         if (namedGroups is not null) args[^1] = namedGroups;
