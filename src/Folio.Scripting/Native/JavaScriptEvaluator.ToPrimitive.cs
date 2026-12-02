@@ -122,7 +122,8 @@ internal sealed partial class JavaScriptEvaluator
             case NativeJavaScriptEngine.INativeHostObject host:
                 if (host.TryGetValue(name, out value)) { value = NativeJavaScriptEngine.ReadProperty(value); return true; }
                 return host.TryGetPrototypeValue(name, out value);
-            case IReadOnlyDictionary<string, object?> properties:
+            case IReadOnlyDictionary<string, object?> own:
+                IReadOnlyDictionary<string, object?>? properties = own;
                 for (var depth = 0; properties is not null && depth < MaxPrototypeDepth; depth++)
                 {
                     if (properties.TryGetValue(name, out value))
