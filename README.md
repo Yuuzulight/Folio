@@ -25,6 +25,10 @@
   <sub>A page rendered by Folio itself on its own script engine: styled text and a table, a chart drawn by Folio's chart bridge, and a flowchart drawn by Folio's diagram renderer. Regenerate it with <code>dotnet run --project tests/Folio.RenderTests -c Release -- hero docs/assets/folio-hero.html docs/assets/folio-hero.png 1200</code>.</sub>
 </p>
 
+## Demo reel
+
+[Download the Folio demo reel](https://github.com/Yuuzulight/Folio/releases/download/v1.0.0/folio-reel.mp4) (67 seconds, 1080p MP4). Folio rendered every frame.
+
 ## What Folio is
 
 Folio renders and runs HTML pages (reports, tables, charts, small interactive pages) inside your application's own window, or straight to an image, without embedding a web view. It started as the rendering engine for [Mana](https://github.com/Yuuzulight/Mana) and is a standalone library that any .NET application can use.

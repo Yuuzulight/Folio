@@ -36,7 +36,8 @@ public sealed class CanvasDisplayListTests
 
         var labels = displayList.Items.Where(item => item.Kind == DisplayItemKind.Label).ToArray();
         Assert.Equal(["Video unavailable: not allowed", "Frame unavailable: not allowed"], labels.Select(item => item.Text));
-        Assert.Equal([(120f, 28f), (84f, 28f)], labels.Select(item => (item.Shape.Rect.Width, item.Shape.Rect.Height)));
+        // The failure strip spans the padding box: the iframe's 2px default border stays outside it.
+        Assert.Equal([(120f, 28f), (80f, 28f)], labels.Select(item => (item.Shape.Rect.Width, item.Shape.Rect.Height)));
     }
 
     [Fact]

@@ -30,6 +30,52 @@ public sealed class NativeLibraryProbeTests
         Assert.Equal("#2563eb", document.GetElementById("plot")!.Children[0].GetAttribute("fill"));
     }
 
+    private static NativeJavaScriptEngine D3Engine()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../..", "tests", "conformance-cache", "files"));
+        var engine = new NativeJavaScriptEngine();
+        engine.Evaluate(File.ReadAllText(Path.Combine(root, "d3.min.js")), "d3.min.js");
+        return engine;
+    }
+
+    [Fact]
+    public void NativeD3ArcReturnsAnSvgPathString()
+    {
+        // d3-shape builds a d3-path Path and returns `buffer + ""`, which must call Path.prototype.toString.
+        using var engine = D3Engine();
+        // Expected strings are what the same d3 build produces in a browser engine (checked against Jint).
+        var path = engine.Evaluate("String(d3.arc().innerRadius(10).outerRadius(50).startAngle(0).endAngle(1)())").AsString();
+        Assert.Equal("M0,-50A50,50,0,0,1,42.074,-27.015L8.415,-5.403A10,10,0,0,0,0,-10Z", path);
+        Assert.Equal("string", engine.Evaluate("typeof d3.arc().innerRadius(10).outerRadius(50).startAngle(0).endAngle(1)()").AsString());
+        Assert.Equal("M0,0L10,10", engine.Evaluate("d3.line()([[0, 0], [10, 10]])").AsString());
+    }
+
+    [Fact]
+    public void NativeD3ColorInterpolationStringifiesColors()
+    {
+        using var engine = D3Engine();
+        Assert.Equal("rgb(91, 91, 240)", engine.Evaluate("d3.scaleLinear().range(['#5B5BF0', '#7FD4FF'])(0)").AsString());
+        Assert.Equal("rgb(127, 212, 255)", engine.Evaluate("d3.scaleLinear().range(['#5B5BF0', '#7FD4FF'])(1)").AsString());
+        Assert.Equal("rgb(91, 91, 240)", engine.Evaluate("String(d3.color('#5B5BF0'))").AsString());
+        Assert.Equal("#5b5bf0", engine.Evaluate("d3.color('#5B5BF0').formatHex()").AsString());
+    }
+
+    [Fact]
+    public void NativeD3FormatGroupsThousands()
+    {
+        using var engine = D3Engine();
+        Assert.Equal("22,740", engine.Evaluate("d3.format(',')(22740)").AsString());
+        Assert.Equal("1,234.57", engine.Evaluate("d3.format(',.2f')(1234.567)").AsString());
+    }
+
+    [Fact]
+    public void NativeD3ScaleBandUsesInternMap()
+    {
+        using var engine = D3Engine();
+        Assert.Equal("0,40,80", engine.Evaluate("var x = d3.scaleBand().domain(['a','b','c']).range([0,120]); [x('a'), x('b'), x('c')].join()").AsString());
+        Assert.Equal(40, engine.Evaluate("d3.scaleBand().domain(['a','b','c']).range([0,120]).bandwidth()").AsNumber());
+    }
+
     [Fact]
     public void NativeChartBridgeDrawsIntoAFolioCanvas()
     {

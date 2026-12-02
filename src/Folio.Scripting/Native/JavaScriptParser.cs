@@ -378,7 +378,7 @@ internal sealed class JavaScriptParser
         {
             if (_current.Kind == JavaScriptTokenKind.Template)
             {
-                var template = new JavaScriptTemplateExpression(_current.Text);
+                var template = new JavaScriptTaggedTemplateArguments(_current.Text);
                 Take();
                 expression = Node(new JavaScriptCallExpression(expression, [template]));
                 continue;
@@ -730,18 +730,19 @@ internal sealed class JavaScriptParser
                 Take();
             }
             string methodName;
+            JavaScriptExpression? computedKey = null;
             if (Match("["))
             {
-                var computed = ParseBinary(0);
+                computedKey = ParseBinary(0);
                 Expect("]");
-                methodName = computed.ToString() ?? "computed";
+                methodName = "computed";
             }
             else
             {
                 if (_current.Kind != JavaScriptTokenKind.Identifier) throw Error("Expected a class method name");
                 methodName = _current.Text; Take();
             }
-            methods.Add(new JavaScriptClassMethod(methodName, getter, setter, isStatic, ParseFunctionTail(generator)));
+            methods.Add(new JavaScriptClassMethod(methodName, getter, setter, isStatic, ParseFunctionTail(generator), computedKey));
         }
         return Node(new JavaScriptClassExpression(name, parent, methods));
     }
