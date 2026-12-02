@@ -41,6 +41,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
             var prefix = window.__folioRefPrefix || 'folio-e';
             var frameCounter = 0;
             var visibility = new Map();
+            var newReferences = [];
             function styleFor(doc, el) {
                 try {
                     var view = doc && doc.defaultView;
@@ -101,7 +102,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                     var reference = el.getAttribute('data-folio-ref');
                     if (!reference || reference.indexOf(prefix) === -1) {
                         reference = (frameId > 0 ? ('f' + frameId + 'e-') : '') + prefix + (++next);
-                        el.setAttribute('data-folio-ref', reference);
+                        newReferences.push({ element: el, reference: reference });
                     }
                     var tag = (el.tagName || '').toLowerCase();
                     var inputType = tag === 'input' ? String(el.type || el.getAttribute('type') || 'text').toLowerCase() : null;
@@ -167,6 +168,9 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 }
             }
             visitDocument(document, 0, 0, 0, 0);
+            // Finish style and geometry reads before writing attributes that dirty layout.
+            for (var i = 0; i < newReferences.length; i++)
+                newReferences[i].element.setAttribute('data-folio-ref', newReferences[i].reference);
             window.__folioRefCounter = next;
             var bodyText = textParts.join('\n');
             var maxText = 12000;
