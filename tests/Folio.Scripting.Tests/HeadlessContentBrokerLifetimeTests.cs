@@ -40,6 +40,34 @@ public sealed class HeadlessContentBrokerLifetimeTests
     }
 
     [Fact]
+    public async Task JsonNavigationRendersResponseAsInertText()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (listener, origin) = ChromeRtcMediaProbe.StartListener();
+        using var server = listener;
+        using var broker = StartBroker(Environment.ProcessId, allowLoopback: true);
+        try
+        {
+            var pending = ExchangeAsync(broker, 1, new { op = "navigate", url = origin + "data" });
+            var request = await server.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            byte[] body = System.Text.Encoding.UTF8.GetBytes("""{"label":"<button>JSON markup</button>"}""");
+            request.Response.ContentType = "application/json; charset=utf-8";
+            request.Response.ContentLength64 = body.Length;
+            await request.Response.OutputStream.WriteAsync(body.AsMemory(), TestContext.Current.CancellationToken);
+            request.Response.Close();
+
+            using var result = await pending;
+            Assert.True(result.RootElement.GetProperty("ok").GetBoolean(), result.RootElement.GetRawText());
+            using var snapshot = await ExchangeAsync(broker, 2, new { op = "snapshot" });
+            var payload = snapshot.RootElement.GetProperty("snapshot");
+            Assert.Equal(origin + "data", payload.GetProperty("url").GetString());
+            Assert.Contains("<button>JSON markup</button>", payload.GetProperty("text").GetString());
+            Assert.Empty(payload.GetProperty("elements").EnumerateArray());
+        }
+        finally { KillTreeIfRunning(broker); }
+    }
+
+    [Fact]
     public async Task BrokerSnapshotObservesDomMutationAndScreenshotContainsRenderedPng()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -170,7 +198,7 @@ public sealed class HeadlessContentBrokerLifetimeTests
         return Process.Start(start) ?? throw new InvalidOperationException("Unable to start parent process fixture.");
     }
 
-    private static Process StartBroker(int parentPid, IEnumerable<string>? allowedOrigins = null)
+    private static Process StartBroker(int parentPid, IEnumerable<string>? allowedOrigins = null, bool allowLoopback = false)
     {
         var host = Path.ChangeExtension(ContentHostTestPaths.Resolve(), ".exe");
         if (!File.Exists(host)) throw new FileNotFoundException("Content host executable was not built.", host);
@@ -184,6 +212,7 @@ public sealed class HeadlessContentBrokerLifetimeTests
         };
         start.ArgumentList.Add("--broker");
         start.ArgumentList.Add($"--arcana-parent-pid={parentPid}");
+        if (allowLoopback) start.ArgumentList.Add("--allow-private-network");
         foreach (var origin in allowedOrigins ?? []) start.ArgumentList.Add($"--allow-origin={origin}");
         return Process.Start(start) ?? throw new InvalidOperationException("Unable to start Folio headless broker.");
     }

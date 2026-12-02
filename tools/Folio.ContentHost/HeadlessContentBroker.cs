@@ -1150,7 +1150,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                     responseMediaType = resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
                     if (!resp.IsSuccessStatusCode && responseMediaType is not ("text/html" or "application/xhtml+xml"))
                         throw new BrokerRequestException("navigation_failed", $"The server answered {statusCode}.");
-                    if (responseMediaType is not (null or "text/html" or "application/xhtml+xml" or "text/plain" or "application/xml" or "text/xml"))
+                    if (responseMediaType is not (null or "text/html" or "application/xhtml+xml" or "text/plain" or "application/xml" or "text/xml" or "application/json"))
                         throw new BrokerRequestException("navigation_failed", $"Unsupported document content type: {responseMediaType}.");
 
                     responseBytes = await ReadBoundedBytesAsync(resp.Content, MaxTopLevelBytes, cancellationToken).ConfigureAwait(false);
@@ -1172,7 +1172,10 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
         _urlLabel = currentUri.AbsoluteUri;
         _lastWorkerSequence = 0;
         _referenceCounter = 0;
-        var html = NormalizeFramesetHtml(Encoding.UTF8.GetString(responseBytes));
+        var text = Encoding.UTF8.GetString(responseBytes);
+        var html = responseMediaType == "application/json"
+            ? $"<!doctype html><meta charset=\"utf-8\"><pre>{WebUtility.HtmlEncode(text)}</pre>"
+            : NormalizeFramesetHtml(text);
         var initializeReferences = $"window.__folioRefPrefix='{_referencePrefix}';window.__folioRefCounter=0";
         var frame = await ExchangeAsync(ContentMessageKind.Load, new JsonObject
         {
