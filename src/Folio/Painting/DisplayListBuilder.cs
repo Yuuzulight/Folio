@@ -648,13 +648,12 @@ internal static class DisplayListBuilder
                     : new CssColor(0.92f, 0.92f, 0.92f, 1);
             if (replaced.Kind == ReplacedKind.Media && replaced.Node is Dom.ElementNode { LocalName: "video", MediaPresentation: { Poster: null, Controls: true } })
                 background = new CssColor(0.2f, 0.2f, 0.2f, 1);
-            var frameBorder = box.Box.Style.Border;
-            list.Items.Add(new DisplayItem(DisplayItemKind.Fill, BorderBox(box), background));
-            if (box.Box is ReplacedBox { Kind: ReplacedKind.Frame })
-                list.Items.Add(new DisplayItem(DisplayItemKind.Border, BorderBox(box), Border: frameBorder));
+            // The panel stands in for the element's content: it fills inside the border and leaves the border as styled.
+            var panel = PaddingEdge(box);
+            list.Items.Add(new DisplayItem(DisplayItemKind.Fill, panel, background));
             if (replaced.Kind is not (ReplacedKind.Media or ReplacedKind.Frame))
             {
-                list.Items.Add(new DisplayItem(DisplayItemKind.Label, BorderBox(box), color, Text: "Embedded content unavailable"));
+                list.Items.Add(new DisplayItem(DisplayItemKind.Label, panel, color, Text: "Embedded content unavailable"));
                 return;
             }
 
@@ -664,8 +663,7 @@ internal static class DisplayListBuilder
                 var frame = element.FramePresentation;
                 if (frame?.DisplayList is DisplayList child && child.Items.Count > 0)
                 {
-                    var frameRect = BorderBox(box).Inset(frameBorder.TopWidth, frameBorder.RightWidth,
-                        frameBorder.BottomWidth, frameBorder.LeftWidth);
+                    var frameRect = panel;
                     list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, frameRect));
                     list.Items.Add(new DisplayItem(DisplayItemKind.PushTransform, Transform: Matrix3x2.CreateTranslation(frameRect.Rect.X, frameRect.Rect.Y)));
                     list.Items.AddRange(child.Items);
@@ -677,7 +675,7 @@ internal static class DisplayListBuilder
                 }
                 if (frame?.FallbackText is { Length: > 0 } text)
                 {
-                    list.Items.Add(new DisplayItem(DisplayItemKind.Label, BorderBox(box), color, Text: text));
+                    list.Items.Add(new DisplayItem(DisplayItemKind.Label, panel, color, Text: text));
                     return;
                 }
                 // A successfully loaded, empty document is allowed to paint no content.
@@ -703,15 +701,15 @@ internal static class DisplayListBuilder
             if (media.ActiveCues.Count > 0 && element.LocalName == "video")
             {
                 var cue = string.Join("\n", media.ActiveCues.Select(c => c.Text));
-                var cueRect = new RectF(box.Rect.X + 8, box.Rect.Y + box.Rect.Height * .65f, Math.Max(0, box.Rect.Width - 16), box.Rect.Height * .25f);
+                var cueRect = new RectF(panel.Rect.X + 8, panel.Rect.Y + panel.Rect.Height * .65f, Math.Max(0, panel.Rect.Width - 16), panel.Rect.Height * .25f);
                 list.Items.Add(new DisplayItem(DisplayItemKind.Label, new RoundedRect(cueRect, default), new CssColor(1, 1, 1, 1), Text: cue));
             }
 
             if (!media.Controls)
                 return;
 
-            var controlsHeight = Math.Clamp(box.Rect.Height * .22f, 28, 48);
-            var controlsRect = new RectF(box.Rect.X, box.Rect.Bottom - controlsHeight, box.Rect.Width, controlsHeight);
+            var controlsHeight = Math.Clamp(panel.Rect.Height * .22f, 28, 48);
+            var controlsRect = new RectF(panel.Rect.X, panel.Rect.Bottom - controlsHeight, panel.Rect.Width, controlsHeight);
             list.Items.Add(new DisplayItem(DisplayItemKind.Fill, new RoundedRect(controlsRect, default), new CssColor(0, 0, 0, .78f)));
             var play = media.Paused ? "▶" : "Ⅱ";
             var mute = media.Muted || media.Volume <= 0 ? "🔇" : "🔊";
@@ -733,7 +731,8 @@ internal static class DisplayListBuilder
         private void PaintFailure(PaintBox box, FeatureFallback failure, Action? poster = null)
         {
             SetClip(box.Clip);
-            var area = BorderBox(box);
+            // Like the media panel, the failure panel fills inside the border.
+            var area = PaddingEdge(box);
             var dark = box.Box.Node?.OwnerDocument.PrefersDarkColorScheme == true;
             var background = dark ? new CssColor(.13f, .15f, .18f, 1) : new CssColor(.93f, .94f, .96f, 1);
             var foreground = dark ? new CssColor(.94f, .95f, .97f, 1) : new CssColor(.12f, .14f, .18f, 1);
@@ -1485,9 +1484,8 @@ internal static class DisplayListBuilder
 
         /// <summary>
         /// An image in its content box, sized and placed by object-fit and object-position
-        /// (https://www.w3.org/TR/css-images-3/#the-object-fit) and clipped to the content box.
+        /// (https://www.w3.org/TR/css-images-3/#the-object-fit) and clipped to the curve of the content edge.
         /// </summary>
-        // ponytail: padding percentages resolve against the box's own width, as for backgrounds.
         private void PaintImage(PaintBox box)
         {
             var replaced = (ReplacedBox)box.Box;
@@ -1506,9 +1504,7 @@ internal static class DisplayListBuilder
                 (image, naturalSize) = (bitmap, (bitmap.Width, bitmap.Height));
             if (style.Inherited.Visibility != Visibility.Visible || image is null || naturalSize is not { } natural)
                 return;
-            var (border, spacing, w) = (style.Border, style.Spacing, box.Fragment.Width);
-            var content = box.Rect.Inset(border.TopWidth + spacing.PaddingTop.Resolve(w), border.RightWidth + spacing.PaddingRight.Resolve(w),
-                border.BottomWidth + spacing.PaddingBottom.Resolve(w), border.LeftWidth + spacing.PaddingLeft.Resolve(w));
+            var content = ContentEdge(box).Rect;
             if (content.Width <= 0 || content.Height <= 0)
                 return;
 
@@ -1520,9 +1516,8 @@ internal static class DisplayListBuilder
             var replaced = (ReplacedBox)box.Box;
             var style = replaced.Style;
             if (style.Inherited.Visibility != Visibility.Visible) return;
-            var (border, spacing, w) = (style.Border, style.Spacing, box.Fragment.Width);
-            var content = box.Rect.Inset(border.TopWidth + spacing.PaddingTop.Resolve(w), border.RightWidth + spacing.PaddingRight.Resolve(w),
-                border.BottomWidth + spacing.PaddingBottom.Resolve(w), border.LeftWidth + spacing.PaddingLeft.Resolve(w));
+            var contentEdge = ContentEdge(box);
+            var content = contentEdge.Rect;
             if (content.Width <= 0 || content.Height <= 0 || natural.Width <= 0 || natural.Height <= 0)
                 return;
 
@@ -1543,11 +1538,12 @@ internal static class DisplayListBuilder
 
             SetClip(box.Clip);
             var overflows = destination.X < content.X || destination.Y < content.Y || destination.Right > content.Right || destination.Bottom > content.Bottom;
-            if (overflows)
-                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, new RoundedRect(content, default)));
+            var clips = overflows || !contentEdge.Radii.IsZero;
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, contentEdge));
             var sampling = style.Inherited.ImageRendering is ImageRendering.Pixelated or ImageRendering.CrispEdges ? ImageSampling.Pixelated : ImageSampling.Smooth;
             list.Items.Add(new DisplayItem(DisplayItemKind.Image, new RoundedRect(destination, default), Image: image, Sampling: sampling));
-            if (overflows)
+            if (clips)
                 list.Items.Add(new DisplayItem(DisplayItemKind.Pop));
 
             if (IsBoxSelected(box))
@@ -1557,16 +1553,43 @@ internal static class DisplayListBuilder
             }
         }
 
+        /// <summary>
+        /// The content box with the curve of its edge: the border radii less the border and padding on each side
+        /// (https://www.w3.org/TR/css-backgrounds-3/#corner-shaping). Replaced content is trimmed to it
+        /// (https://www.w3.org/TR/css-backgrounds-3/#corner-clipping).
+        /// </summary>
+        // ponytail: padding percentages resolve against the box's own width, as for backgrounds.
+        private static RoundedRect ContentEdge(PaintBox box)
+        {
+            var (spacing, w) = (box.Box.Style.Spacing, box.Fragment.Width);
+            return PaddingEdge(box).Inset(spacing.PaddingTop.Resolve(w), spacing.PaddingRight.Resolve(w),
+                spacing.PaddingBottom.Resolve(w), spacing.PaddingLeft.Resolve(w));
+        }
+
+        /// <summary>The padding box with the curve of its edge: the border radii less the border on each side.</summary>
+        private static RoundedRect PaddingEdge(PaintBox box)
+        {
+            var border = box.Box.Style.Border;
+            return BorderBox(box).Inset(border.TopWidth, border.RightWidth, border.BottomWidth, border.LeftWidth);
+        }
+
         // An outermost svg element's drawing, its user space starting at the content box's top-left corner.
         // ponytail: padding percentages resolve against the box's own width, as for images.
         private void PaintSvg(PaintBox box, Svg.SvgContainerNode svg)
         {
             var (border, spacing, w) = (box.Box.Style.Border, box.Box.Style.Spacing, box.Fragment.Width);
+            var contentEdge = ContentEdge(box);
             SetClip(box.Clip);
+            // An SVG image or poster is replaced content, trimmed to the curve of the content edge as a raster image is.
+            var clips = box.Box is ReplacedBox { Kind: ReplacedKind.Image or ReplacedKind.Media } && !contentEdge.Radii.IsZero;
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.PushClip, contentEdge));
             // The drawing starts on a whole device pixel, as other replaced content does, so its strokes and edges fall
             // on the same pixels as in the reference.
             SvgPainter.Paint(svg, new Vector2(box.Snap(box.X + border.LeftWidth + spacing.PaddingLeft.Resolve(w)),
                 box.Snap(box.Y + border.TopWidth + spacing.PaddingTop.Resolve(w))), list.Items);
+            if (clips)
+                list.Items.Add(new DisplayItem(DisplayItemKind.Pop));
 
             if (IsBoxSelected(box))
             {

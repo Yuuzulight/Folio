@@ -103,6 +103,23 @@ public sealed class FeatureFallbackRenderTests
         Assert.NotEqual(Pixel(result, 80, 70), scheme == ColorScheme.Dark ? new SKColor(33, 38, 46) : new SKColor(237, 240, 245));
     }
 
+    // The failure panel stands in for the video's content: it fills inside the border and leaves the border as styled.
+    [Fact]
+    public void TheFailurePanelLeavesTheBorderAsStyled()
+    {
+        using var document = CreateDocument("<video id='v' disabled controls style='width:160px;height:90px;border:4px solid #c00'></video>", ColorScheme.Light);
+        var video = document.Node.Descendants.OfType<ElementNode>().Single(e => e.LocalName == "video");
+        video.MediaPresentation = new FakeMedia(new(FallbackFeature.Video, FallbackReason.HostDenied));
+
+        using var result = HeadlessRenderer.Render(document, new RenderRequest(200, 120));
+        var border = new SKColor(204, 0, 0);
+        Assert.Equal(border, Pixel(result, 1, 50));
+        Assert.Equal(border, Pixel(result, 166, 50));
+        Assert.Equal(border, Pixel(result, 84, 96));
+        // The poster still shows inside the border.
+        Assert.Equal(new SKColor(35, 125, 205), Pixel(result, 84, 80));
+    }
+
     [Theory]
     [InlineData("png", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")]
     [InlineData("svg", "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='90'%3E%3Crect width='160' height='90' fill='%23237dcd'/%3E%3C/svg%3E")]

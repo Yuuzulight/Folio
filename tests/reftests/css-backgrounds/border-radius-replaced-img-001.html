@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>border-radius clips an image to the curve of its content edge</title>
+<link rel="help" href="https://www.w3.org/TR/css-backgrounds-3/#corner-clipping">
+<meta name="assert" content="The content of a replaced element is trimmed to the content edge curve: the radii minus the border and padding, per corner, for raster and SVG images and for object-fit content that overflows.">
+<style>
+  body { margin: 0; background: #123; }
+  img { display: block; margin: 8px; image-rendering: pixelated; }
+</style>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8DwHwwZGP6DAQBJyAn3FGMynQAAAABJRU5ErkJggg==" alt="" style="width: 100px; height: 100px; border-radius: 30px">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8DwHwwZGP6DAQBJyAn3FGMynQAAAABJRU5ErkJggg==" alt="" style="width: 120px; height: 80px; border: 6px solid #08f; padding: 10px; border-radius: 40px 20px 60px 10px / 30px 50px 20px 40px">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8DwHwwZGP6DAQBJyAn3FGMynQAAAABJRU5ErkJggg==" alt="" style="width: 120px; height: 60px; object-fit: cover; border-radius: 50%">
+<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Crect width='80' height='80' fill='%23c30'/%3E%3Ccircle cx='40' cy='40' r='20' fill='%23fc0'/%3E%3C/svg%3E" alt="" style="width: 80px; height: 80px; border-radius: 20px">
