@@ -153,11 +153,11 @@ public sealed class HeadlessContentBrokerLifetimeTests
         using var broker = StartBroker(Environment.ProcessId);
         try
         {
-            var buttons = string.Concat(Enumerable.Range(1, 501).Select(i => $"<button>Item {i}</button>"));
+            var buttons = string.Concat(Enumerable.Range(1, 1200).Select(i => $"<li><button>Item {i}</button></li>"));
             using var loaded = await ExchangeAsync(broker, 1, new
             {
                 op = "load",
-                html = $"<div id='group' hidden><button>Hidden control</button></div>{buttons}",
+                html = $"<div id='group' hidden><button>Hidden control</button></div><ol>{buttons}</ol>",
             });
             Assert.True(loaded.RootElement.GetProperty("ok").GetBoolean(), loaded.RootElement.GetRawText());
 

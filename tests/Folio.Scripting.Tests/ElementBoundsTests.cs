@@ -19,15 +19,17 @@ public class ElementBoundsTests
         return (document, engine);
     }
 
-    [Fact]
-    public void ReadingEveryLinksRectangleOfALargePageStaysWithinTheScriptMemoryBudget()
+    [Theory]
+    [InlineData(300)]
+    [InlineData(1200)]
+    public void ReadingEveryLinksRectangleOfALargePageStaysWithinTheScriptMemoryBudget(int links)
     {
-        var (_, engine) = Page(300);
+        var (_, engine) = Page(links);
         using var _ = engine;
 
         var measured = engine.Evaluate("(function(){var c=document.querySelectorAll('a[href]');var n=0;for(var i=0;i<c.length;i++){var r=c[i].getBoundingClientRect();if(r.width>0&&r.height>0)n++;}return n;})()");
 
-        Assert.Equal(300, measured.AsNumber());
+        Assert.Equal(links, measured.AsNumber());
     }
 
     [Fact]
@@ -52,5 +54,24 @@ public class ElementBoundsTests
         document.Paint(1280, 720, 1, Folio.Typography.ComplexShaper.Instance, 0);
 
         Assert.Equal(100 + 20, engine.Evaluate("document.querySelectorAll('div')[2].getBoundingClientRect().top").AsNumber());
+    }
+
+    [Fact]
+    public void CachedRectanglesFollowNestedScrollOffsets()
+    {
+        var document = Document.Parse("""
+            <!doctype html><div id="scroller" style="height:60px;overflow:auto">
+              <div style="height:100px"></div><button id="target">Target</button><div style="height:100px"></div>
+            </div>
+            """);
+        document.Paint(800, 600);
+        using var engine = new NativeJavaScriptEngine();
+        DomBindings.Install(engine, document);
+        const string readTarget = "document.getElementById('target').getBoundingClientRect().top";
+        var original = engine.Evaluate(readTarget).AsNumber();
+
+        engine.Evaluate("document.getElementById('scroller').scrollTop = 40");
+
+        Assert.Equal(original - 40, engine.Evaluate(readTarget).AsNumber());
     }
 }
