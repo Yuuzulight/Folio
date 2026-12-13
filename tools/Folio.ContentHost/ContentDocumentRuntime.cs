@@ -393,7 +393,7 @@ public sealed class ContentDocumentRuntime : IDisposable
         _eventLoop?.SpinUntilIdle(waitForTimers: TimeSpan.FromMilliseconds(25));
         Mark("tasks-after");
         var canvasCommands = _document?.Node.Descendants.OfType<ElementNode>().Count(element => element.CanvasSurface is not null) ?? 0;
-        var displayItems = PublishCurrentFrame(timings, reuseLayout: !replacesDocument);
+        var displayItems = PublishCurrentFrame(timings);
         await FlushDiagnosticsAsync().ConfigureAwait(false);
         return new ContentDocumentResult(result.ToString(), displayItems, canvasCommands,
             _runner?.Diagnostics.Select(diagnostic => diagnostic.Message).Concat(_taskDiagnostics).ToArray() ?? _taskDiagnostics.ToArray(), timings);
