@@ -727,7 +727,7 @@ public sealed class ContentProcessClient : IAsyncDisposable
             {
                 await Task.Delay(250, cancellationToken).ConfigureAwait(false);
                 if (cancellationToken.IsCancellationRequested || _process.HasExited) break;
-                await _session.SendAsync(ContentMessageKind.Heartbeat, new { }, cancellationToken).ConfigureAwait(false);
+                await _session.SendAsync(ContentMessageKind.Heartbeat, new JsonObject(), cancellationToken).ConfigureAwait(false);
                 if (!_supervisor.CheckHeartbeat()) break;
                 long workingSet;
                 try { workingSet = _process.WorkingSet64; }
@@ -923,7 +923,14 @@ public sealed class ContentProcessClient : IAsyncDisposable
 
     private static void CleanupFrame(string path)
     {
-        try { File.Delete(path); Directory.Delete(Path.GetDirectoryName(path)!); } catch { }
+        try
+        {
+            File.Delete(path);
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+        catch { }
     }
 
     private sealed class NoopDisposable : IDisposable { public void Dispose() { } }
