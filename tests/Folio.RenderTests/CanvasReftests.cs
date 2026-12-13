@@ -160,6 +160,24 @@ public class CanvasReftests
         Assert.True(result.Passed, $"pattern: {result.DifferingRatio * 100:F2}% of pixels differ");
     }
 
+    // https://www.w3.org/TR/css-backgrounds-3/#corner-clipping: a replaced element's content is trimmed to the curve of
+    // its content edge, which here is the border radii less the 4px border and 6px padding, per corner. The reference
+    // clips the same bitmap with a box of those inner radii that hides its overflow.
+    [Fact]
+    public void ACanvasIsClippedToTheCurveOfItsContentEdge()
+    {
+        const string Script = "var g = ctx.createLinearGradient(0, 0, 160, 80); g.addColorStop(0, '#d33'); g.addColorStop(1, '#33d');"
+            + "ctx.fillStyle = g; ctx.fillRect(0, 0, 160, 80);";
+        const string Frame = "display:block;width:160px;height:80px;border:4px solid #2a7;padding:6px;border-radius:30px 10px 40px 0 / 20px 30px 16px 8px";
+        var expected = Render($"<div style='{Frame};box-sizing:content-box'><div style='width:160px;height:80px;overflow:hidden;border-radius:20px 0 30px 0 / 10px 20px 6px 0'>"
+            + "<canvas id='c' width='160' height='80' style='display:block'></canvas></div></div>", Script);
+        var actual = Render($"<canvas id='c' width='160' height='80' style='{Frame}'></canvas>", Script);
+        var result = ImageComparer.Compare(expected, actual, Tolerance.Exact);
+        if (!result.Passed)
+            RenderOutput.Write(Path.Combine(RenderOutput.Root, "canvas-reftests", "border-radius-clip"), actual, expected, result.Diff);
+        Assert.True(result.Passed, $"border-radius: {result.DifferingPixels} pixels differ");
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     public void CanvasDrawingMatchesTheSameShapesInSvg(string name)
