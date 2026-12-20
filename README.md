@@ -101,6 +101,15 @@ Folio renders and runs a tested subset of the web platform. It does not claim ge
 
 The [consumer readiness audit](docs/consumer-readiness-audit.md) and [feature capabilities](docs/feature-capabilities.md) have the detail, and the [release notes](docs/releases/1.0.0.md#known-limits) list the known limits.
 
+### Building without H.264
+
+Folio includes the managed H.264 receiver by default. For a commercial Mana or Folio build that excludes it, build from source with
+`dotnet build src/Folio.Scripting -c Release -p:FolioDisableH264=true`. Pass the same property when packing or publishing the
+host with Folio project references. A prebuilt package keeps the codec selection it was built with.
+
+This removes H.264 decoding, SDP negotiation and WebRTC capability advertising. VP8 and Opus remain available.
+Review the [codec notices](THIRD-PARTY-NOTICES.md#h264-decoder-and-test-streams) for distribution considerations.
+
 ## Footprint
 
 Measured on an AMD Ryzen 7 5800X, Windows 11, .NET SDK 10.0.403, JIT, on a quiet machine. Figures are medians; the [measurements record](docs/releases/1.0.0-measurements.md) has the method, the ranges and every row.

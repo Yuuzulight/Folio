@@ -206,6 +206,7 @@ public sealed class ContentHostPolicyTests
         Assert.Equal("none", Value(await Exchange(client, new { script = "sendError" })));
     }
 
+#if !FOLIO_DISABLE_H264
     // The same path for H.264: the child offers VP8 and H.264, the remote peer is left with H.264 only, so the answer picks it, and
     // Constrained Baseline pictures (x264 fixture) travel as RTP through the host broker onto a <video srcObject> and a canvas.
     [Fact(Timeout = 90000)]
@@ -307,6 +308,7 @@ public sealed class ContentHostPolicyTests
         Assert.Equal("128x96:" + want, pixel);
         Assert.Equal("video", Value(await Exchange(client, new { script = "info" })));
     }
+#endif
 
     [Fact(Timeout = 60000)]
     public async Task HostBrokerDeniesLoopbackPeersByDefaultSoNothingConnects()

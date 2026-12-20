@@ -1296,7 +1296,11 @@ public sealed class DomStyleDeclarationTests
         Assert.True(allowed.Evaluate("navigator.mediaDevices.getSupportedConstraints().audio && navigator.mediaDevices.getSupportedConstraints().width && navigator.mediaDevices.getSupportedConstraints().echoCancellation").AsBoolean());
         Assert.True(allowed.Evaluate("const candidate = new RTCIceCandidate({ candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 }); const description = new RTCSessionDescription({ type: 'offer', sdp: '' }); candidate.candidate === 'candidate:1' && description.type === 'offer'").AsBoolean());
         Assert.True(allowed.Evaluate("JSON.stringify(candidate.toJSON()).includes('candidate:1') && description.toJSON().type === 'offer'").AsBoolean());
+#if !FOLIO_DISABLE_H264
         Assert.True(allowed.Evaluate("RTCRtpSender.getCapabilities('audio').codecs[0].mimeType === 'audio/opus' && RTCRtpReceiver.getCapabilities('video').codecs.length === 2").AsBoolean());
+#else
+        Assert.True(allowed.Evaluate("RTCRtpSender.getCapabilities('audio').codecs[0].mimeType === 'audio/opus' && RTCRtpReceiver.getCapabilities('video').codecs.length === 1 && RTCRtpSender.getCapabilities('video').codecs.length === 1 && RTCRtpReceiver.getCapabilities('video').codecs[0].mimeType === 'video/VP8'").AsBoolean());
+#endif
         Assert.True(allowed.Evaluate("let deviceChanges = 0; let deviceEventTarget = false; navigator.mediaDevices.ondevicechange = e => { deviceChanges++; deviceEventTarget = e.target === navigator.mediaDevices; }; const deviceListener = () => deviceChanges++; navigator.mediaDevices.addEventListener('devicechange', deviceListener); navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => stream instanceof MediaStream && stream.getTracks().length === 1 && stream.getAudioTracks().length === 1); true").AsBoolean());
         allowed.PerformMicrotaskCheckpoint();
         Assert.True(allowed.Evaluate("deviceChanges === 2 && deviceEventTarget").AsBoolean());

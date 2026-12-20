@@ -115,6 +115,17 @@ public sealed class RtcVideoTests
     }
 
     [Fact]
+    public void ManagedDecoderMatchesBuildOption()
+    {
+        var assembly = typeof(RtcMediaEngine).Assembly;
+#if FOLIO_DISABLE_H264
+        Assert.DoesNotContain(assembly.GetTypes(), type => type.Name.StartsWith("H264", StringComparison.Ordinal));
+#else
+        Assert.NotNull(assembly.GetType("Folio.Scripting.Rtc.H264Decoder"));
+#endif
+    }
+
+    [Fact]
     public void VideoFramesFlowThroughSrtpAndDecodeToTheReferenceOutput()
     {
         var frames = Frames();
@@ -594,7 +605,12 @@ public sealed class RtcVideoTests
     {
         using var offerer = new RtcPeerConnectionController();
         var offer = await offerer.CreateOfferAsync(false, 0, 0, 0, 1);
+#if !FOLIO_DISABLE_H264
         Assert.Contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97 98\r\n", offer); // VP8 first, then H.264 (RtcH264Tests covers those)
+#else
+        Assert.Contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n", offer);
+        Assert.DoesNotContain("H264", offer);
+#endif
         Assert.Contains("a=recvonly\r\n", offer);
         Assert.Contains("a=rtpmap:96 VP8/90000\r\n", offer);
         Assert.Contains("a=rtcp-fb:96 nack\r\n", offer);

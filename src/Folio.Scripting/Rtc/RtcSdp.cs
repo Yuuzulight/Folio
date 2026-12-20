@@ -373,6 +373,7 @@ internal sealed record RtcCodec(int PayloadType, string Name, int ClockRate, int
 
     internal bool IsVp8 => Name.Equals("VP8", StringComparison.OrdinalIgnoreCase);
 
+#if !FOLIO_DISABLE_H264
     /// <summary>H.264 at the 90000 Hz video clock, whatever its profile; <see cref="IsDecodableH264"/> says whether Folio can decode it.</summary>
     internal bool IsH264 => Name.Equals("H264", StringComparison.OrdinalIgnoreCase) &&ClockRate == 90000;
 
@@ -404,6 +405,9 @@ internal sealed record RtcCodec(int PayloadType, string Name, int ClockRate, int
             return profile == 0x42 || (profile is 0x4D or 0x58 && (constraints & 0x80) != 0);
         }
     }
+#else
+    internal bool IsVideoDecodable => IsVp8;
+#endif
 
     /// <summary>PCMU or PCMA at exactly 8000 Hz mono. A peer's rtpmap claiming another clock rate is not G.711 as Folio decodes it.</summary>
     internal bool IsG711 => Name is "PCMU" or "PCMA" && ClockRate == 8000 && Channels == 1;

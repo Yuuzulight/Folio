@@ -145,7 +145,6 @@ internal sealed class RtcMediaEngine : IDisposable
         public long LastSrStamp;
         public readonly SortedDictionary<long, (byte[] Payload, long Arrival)> Buffer = [];
         public RtpVideoReceiver? Video;
-        public bool VideoIsH264;
         public byte FirSequence;
     }
 
@@ -361,14 +360,16 @@ internal sealed class RtcMediaEngine : IDisposable
         var ssrc = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(8));
         if (payloadLength < 0 || payloadLength > MaxPayloadBytes) { RtpPacketsDropped++; return; }
 
+#if !FOLIO_DISABLE_H264
         // A renegotiation can move an SSRC to another video codec: the old receiver (and its decoder budget) goes, a new one is made below.
         if (_streams.TryGetValue(ssrc, out var existing) && existing.Video is not null
             && existing.Section.ReceiveCodecs.FirstOrDefault(c => c.PayloadType == payloadType) is { IsVideoDecodable: true } switched
-            && switched.IsH264 != existing.VideoIsH264)
+            && switched.IsVp8 != (existing.Video is Vp8Receiver))
         {
             existing.Video.Dispose();
             _streams.Remove(ssrc);
         }
+#endif
         if (!_streams.TryGetValue(ssrc, out var stream))
         {
             var section = SelectSection(ssrc, payloadType);
@@ -376,17 +377,18 @@ internal sealed class RtcMediaEngine : IDisposable
             stream = new RecvStream { Ssrc = ssrc, Section = section, Codec = section.ReceiveCodecs.First(c => c.PayloadType == payloadType) };
             if (section.Kind == "video" && stream.Codec.IsVp8)
                 stream.Video = new Vp8Receiver(new Vp8Decoder(_budget.MaxVideoPixels, _budget), _time);
+#if !FOLIO_DISABLE_H264
             else if (section.Kind == "video" && stream.Codec.IsH264)
             {
                 var limits = new H264DecoderLimits { MaxMacroblocks = _budget.MaxVideoPixels / 256 };
                 stream.Video = new H264Receiver(new H264Decoder(limits, _budget), _time, _budget.MaxVideoPixels);
-                stream.VideoIsH264 = true;
             }
+#endif
             _streams[ssrc] = stream;
         }
         var track = stream.Section.Track!;
         if (stream.Section.ReceiveCodecs.FirstOrDefault(c => c.PayloadType == payloadType) is not { } codec) { track.PacketsDropped++; RtpPacketsDropped++; return; }
-        if (stream.Video is not null && (!codec.IsVideoDecodable || codec.IsH264 != stream.VideoIsH264)) { track.PacketsDropped++; RtpPacketsDropped++; return; }
+        if (stream.Video is not null && (!codec.IsVideoDecodable || codec.IsVp8 != (stream.Video is Vp8Receiver))) { track.PacketsDropped++; RtpPacketsDropped++; return; }
         stream.Codec = codec;
 
         var now = _time.GetTimestamp();
@@ -420,8 +422,11 @@ internal sealed class RtcMediaEngine : IDisposable
             receiver.SupportsKeyFrameRequest = feedback.Pli || feedback.Fir;
             var output = new VideoReceiverOutput();
             var marker = (packet[1] & 0x80) != 0;
+#if !FOLIO_DISABLE_H264
             if (receiver is H264Receiver h264) h264.Push(ext, timestamp, marker, packet.AsSpan(headerLength, payloadLength), now, output);
-            else ((Vp8Receiver)receiver).Push(ext, timestamp, marker, packet.AsSpan(headerLength, payloadLength), now, output);
+            else
+#endif
+                ((Vp8Receiver)receiver).Push(ext, timestamp, marker, packet.AsSpan(headerLength, payloadLength), now, output);
             CollectVideo(stream, output);
             return;
         }
@@ -631,7 +636,9 @@ internal sealed class RtcMediaEngine : IDisposable
         track.KeyFramesDecoded = receiver.KeyFramesDecoded;
         track.VideoFramesDiscarded = receiver.FramesDiscarded;
         track.VideoDecodeErrors = receiver.DecodeErrors;
+#if !FOLIO_DISABLE_H264
         if (receiver is H264Receiver h264) { track.VideoBudgetStops = h264.BudgetStops; track.VideoUnexpectedErrors = h264.UnexpectedErrors; }
+#endif
         foreach (var frame in output.Frames)
         {
             track.FramesDelivered++;

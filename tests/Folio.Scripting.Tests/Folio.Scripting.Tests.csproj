@@ -44,4 +44,10 @@
     <None Update="Native\Fixtures\WebGl\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(FolioDisableH264)' == 'true'">
+    <DefineConstants>$(DefineConstants);FOLIO_DISABLE_H264</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(FolioDisableH264)' == 'true'">
+    <Compile Remove="H264*.cs;RtcH264Tests.cs" />
+  </ItemGroup>
 </Project>
