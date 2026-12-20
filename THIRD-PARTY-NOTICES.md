@@ -121,6 +121,10 @@ licence file with them.
 
 ## H.264 decoder and test streams
 
+The managed decoder is included by default. Commercial Mana and Folio builds can exclude the decoder and its WebRTC
+registration by compiling Folio from source with `-p:FolioDisableH264=true`. This option applies only to Folio's managed
+implementation. It provides no patent clearance for a product or its other components.
+
 `src/Folio.Scripting/Rtc/H264*.cs` is Folio's managed decoder for the ITU-T H.264 / ISO/IEC 14496-10 Constrained Baseline
 subset and its RFC 6184 RTP depacketizer. It is written against the specification: the source comments cite its clauses
 (for example 8.2.4 and 8.2.5), and the CAVLC code tables in `H264Tables.cs` are the specification's tables 9-5, 9-7, 9-8, 9-9

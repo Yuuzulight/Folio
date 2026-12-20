@@ -41,4 +41,10 @@
     <InternalsVisibleTo Include="Folio.Benchmarks" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(FolioDisableH264)' == 'true'">
+    <DefineConstants>$(DefineConstants);FOLIO_DISABLE_H264</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(FolioDisableH264)' == 'true'">
+    <Compile Remove="Rtc/H264*.cs" />
+  </ItemGroup>
 </Project>

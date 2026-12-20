@@ -161,11 +161,15 @@ internal sealed class RtcPeerConnectionController : IDisposable
     private static readonly RtcCodec[] VideoCodecs =
     [
         new(96, "VP8", 90000, 1),
+#if !FOLIO_DISABLE_H264
         new(97, "H264", 90000, 1) { Fmtp = H264Fmtp("42e01f", 1) },
         new(98, "H264", 90000, 1) { Fmtp = H264Fmtp("42001f", 1) },
+#endif
     ];
+#if !FOLIO_DISABLE_H264
     private static string H264Fmtp(string profileLevelId, int packetizationMode, bool levelAsymmetryAllowed = true) =>
         (levelAsymmetryAllowed ? "level-asymmetry-allowed=1;" : "") + $"packetization-mode={packetizationMode};profile-level-id={profileLevelId}";
+#endif
     private static readonly string[] VideoFeedback = ["nack", "nack pli", "ccm fir"];
 
     private RtcMediaDescription MediaSection(string kind, string mid, string direction, RtcLocalTrack? sender)
@@ -228,8 +232,12 @@ internal sealed class RtcPeerConnectionController : IDisposable
     {
         var codecs = offered.PayloadTypes.Select(pt => offered.CodecFor(pt)).OfType<RtcCodec>().ToArray();
         if (codecs.FirstOrDefault(c => c is { IsVp8: true, ClockRate: 90000 }) is { } vp8) return [vp8];
+#if !FOLIO_DISABLE_H264
         var h264 = codecs.Where(c => c.IsDecodableH264).OrderByDescending(c => c.H264PacketizationMode).FirstOrDefault();
         return h264 is null ? [] : [new RtcCodec(h264.PayloadType, "H264", 90000, 1) { Fmtp = H264Fmtp(h264.H264ProfileLevelId, h264.H264PacketizationMode, h264.FmtpParameter("level-asymmetry-allowed") == "1") }];
+#else
+        return [];
+#endif
     }
 
     public async Task<string> CreateAnswerAsync(bool hasDataChannels, int audioSenders, int videoSenders)

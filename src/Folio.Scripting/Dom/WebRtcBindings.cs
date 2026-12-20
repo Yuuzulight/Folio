@@ -731,6 +731,12 @@ internal sealed class WebRtcBindingState : IDisposable
         return state;
     }
 
+#if FOLIO_DISABLE_H264
+    private const string VideoCapabilities = "var __folio_video_codecs = [{ mimeType: 'video/VP8', clockRate: 90000 }];";
+#else
+    private const string VideoCapabilities = "var __folio_video_codecs = [{ mimeType: 'video/VP8', clockRate: 90000 }, { mimeType: 'video/H264', clockRate: 90000 }];";
+#endif
+
     private const string Script = @"
 (function(host) {
   'use strict';
@@ -808,7 +814,7 @@ globalThis.RTCPeerConnection = function(configuration) { var connection=this; va
 globalThis.RTCRtpSender = function() {};
 globalThis.RTCRtpReceiver = function() {};
 var __folio_audio_codecs = [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2 }];
-var __folio_video_codecs = [{ mimeType: 'video/VP8', clockRate: 90000 }, { mimeType: 'video/H264', clockRate: 90000 }];
+" + VideoCapabilities + @"
 RTCRtpSender.getCapabilities = function(kind) { var normalizedKind = String(kind); if (normalizedKind !== 'audio' && normalizedKind !== 'video') return null; return { codecs: (normalizedKind === 'video' ? __folio_video_codecs : __folio_audio_codecs).slice() }; };
 RTCRtpReceiver.getCapabilities = function(kind) { var normalizedKind = String(kind); if (normalizedKind !== 'audio' && normalizedKind !== 'video') return null; return { codecs: (normalizedKind === 'video' ? __folio_video_codecs : __folio_audio_codecs).slice() }; };
 globalThis.RTCIceCandidate = function(init) { init = init || {}; this.candidate = String(init.candidate || ''); this.sdpMid = init.sdpMid === undefined ? null : init.sdpMid; this.sdpMLineIndex = init.sdpMLineIndex === undefined ? null : init.sdpMLineIndex; this.usernameFragment = init.usernameFragment === undefined ? null : init.usernameFragment; };
