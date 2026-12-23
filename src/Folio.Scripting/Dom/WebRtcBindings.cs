@@ -742,15 +742,26 @@ internal sealed class WebRtcBindingState : IDisposable
   'use strict';
   var peers = new WeakMap();
   var retired = new WeakMap();
-  var transportClosers = new WeakMap();
-  function closeOwnedChannel(channel) { var nativeClose=apply(weakGet,transportClosers,[channel]);if(nativeClose){nativeClose();return;}try{channel.close();}finally{channel.readyState='closed';} }
-  var channelOwners = new WeakMap(), channelClosed = new WeakMap(), channelRetiring = new WeakMap(), channelLists = new WeakMap(), channelPartners = new WeakMap();
+  var channelLists = new WeakMap();
   var apply = Reflect.apply, weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set, weakDelete = WeakMap.prototype.delete, arrayPush = Array.prototype.push;
   function denied() { throw new DOMException('The WebRTC connection is closed or disabled by the host.', 'InvalidStateError'); }
   function asyncDead(self) { try { token(self); return null; } catch (error) { return Promise.reject(error); } }
   function token(self) { var value=apply(weakGet,peers,[self]); if(!value || !host.live(value)) denied(); return value; }
   function dispatch(self,type,extra) { var event=extra||{}; event.type=type; if(event.target===undefined)event.target=self; var handler=self['on'+type]; if(typeof handler==='function')handler.call(self,event); (self._listeners[type]||[]).slice().forEach(function(listener){listener.call(self,event);}); }
-  function retire(self,fromHost) { if(apply(weakGet,retired,[self]))return; apply(weakSet,retired,[self,true]); var channels=[]; try { channels=apply(weakGet,channelLists,[self]).slice(); } catch (_) {} channels.forEach(function(c){ apply(weakSet,channelRetiring,[c,true]); }); try { self._folioReleased=true; self.connectionState='closed'; } catch (_) {} channels.forEach(function(c){ try { closeOwnedChannel(c); } catch (_) {} apply(weakSet,channelClosed,[c,true]); apply(weakSet,channelRetiring,[c,false]); }); var lease=apply(weakGet,peers,[self]); if(!fromHost) try { host.release(lease); } catch (_) {} apply(weakDelete,peers,[self]); var retiredIndex=__folio_webrtc_peers.indexOf(self); if(retiredIndex>=0)__folio_webrtc_peers.splice(retiredIndex,1); try { dispatch(self,'connectionstatechange',{}); } catch (_) {} }
+  function retire(self,fromHost) {
+    if(apply(weakGet,retired,[self]))return;
+    apply(weakSet,retired,[self,true]);
+    try { self._folioReleased=true; self.connectionState='closed'; } catch (_) {}
+    var channels=apply(weakGet,channelLists,[self]);
+    apply(weakDelete,channelLists,[self]);
+    for(var i=0;i<channels.length;i++) {
+        try { channels[i].close(); } catch (_) {}
+    }
+    var lease=apply(weakGet,peers,[self]);
+    if(!fromHost) try { host.release(lease); } catch (_) {}
+    apply(weakDelete,peers,[self]);
+    try { dispatch(self,'connectionstatechange',{}); } catch (_) {}
+  }
   function validate(configuration, endpoints) {
     configuration=configuration||{};
     var policy=configuration.iceTransportPolicy, bundle=configuration.bundlePolicy, mux=configuration.rtcpMuxPolicy;
@@ -780,14 +791,11 @@ internal sealed class WebRtcBindingState : IDisposable
     }
     return configuration;
   }
-  var __folio_webrtc_peers=[];
 
-globalThis.RTCPeerConnection = function(configuration) { var connection=this; var endpoints=[]; configuration=validate(configuration,endpoints); var lease=apply(host.acquire,host,endpoints); apply(weakSet,peers,[this,lease]); apply(weakSet,channelLists,[this,[]]); __folio_webrtc_peers.push(this); try { host.register(lease,function(){retire(connection,true);});
+globalThis.RTCPeerConnection = function(configuration) { var connection=this; var endpoints=[]; configuration=validate(configuration,endpoints); var lease=apply(host.acquire,host,endpoints); apply(weakSet,peers,[this,lease]); apply(weakSet,channelLists,[this,[]]); try { host.register(lease,function(){retire(connection,true);});
     host.registerTransport(lease,function(property,value,mid,index,usernameFragment) {
         token(connection);
         if(property==='track') {
-            // A real remote track. In-document peers already received their tracks from the in-process pairing.
-            if(connection._peer)return;
             var remoteTrack=new MediaStreamTrack(value);
             // A remote video track carries an opaque host token; the media element resolves it to the newest decoded frame.
             if(value==='video'&&index>0)Object.defineProperty(remoteTrack,'_remoteVideoToken',{value:index,enumerable:false});
@@ -809,7 +817,7 @@ globalThis.RTCPeerConnection = function(configuration) { var connection=this; va
     this.addEventListener = function(type, handler) { if (typeof handler !== 'function') return; var list = this._listeners[type] || (this._listeners[type] = []); if (list.indexOf(handler) < 0) list.push(handler); };
     this.removeEventListener = function(type, handler) { var list = this._listeners[type] || []; this._listeners[type] = list.filter(function(item) { return item !== handler; }); };
     this._dispatch = function(type, event) { event = event || {}; if (event.type === undefined) event.type = type; if (event.target === undefined) event.target = this; var handler = this['on' + type]; if (typeof handler === 'function') handler(event); (this._listeners[type] || []).slice().forEach(function(listener) { listener.call(this, event); }, this); };
-    this.localDescription = null; this.remoteDescription = null; this._senders = []; this._transceivers = []; this._dataChannels = []; this._peer = null; this.ondatachannel = null; this._folioReleased = false; } catch (error) { host.release(lease); apply(weakDelete,peers,[this]); var failedIndex=__folio_webrtc_peers.indexOf(this); if(failedIndex>=0)__folio_webrtc_peers.splice(failedIndex,1); throw error; } if(!host.live(lease)) { host.release(lease); retire(this,true); denied(); }
+    this.localDescription = null; this.remoteDescription = null; this._senders = []; this._transceivers = []; this._dataChannels = []; this.ondatachannel = null; this._folioReleased = false; } catch (error) { host.release(lease); apply(weakDelete,peers,[this]); apply(weakDelete,channelLists,[this]); throw error; } if(!host.live(lease)) { host.release(lease); retire(this,true); denied(); }
 };
 globalThis.RTCRtpSender = function() {};
 globalThis.RTCRtpReceiver = function() {};
@@ -833,16 +841,9 @@ RTCPeerConnection.prototype.setLocalDescription = function(description) {
     catch(error) { return Promise.reject(error); }
     this.localDescription=description;
     if(description.type==='offer') { this.signalingState='have-local-offer'; this._dispatch('signalingstatechange',{}); }
-    if(!host.transportEnabled()) {
-        this.iceGatheringState='complete';
-        this._dispatch('icegatheringstatechange',{});
-        this._dispatch('icecandidate',{candidate:null});
-    }
     return Promise.resolve();
 };
-RTCPeerConnection.prototype.setRemoteDescription = function(description) { var dead=asyncDead(this); if(dead)return dead; if (this.connectionState === 'closed') return Promise.reject(new DOMException('The connection is closed.', 'InvalidStateError')); if (!description || (description.type !== 'offer' && description.type !== 'answer' && description.type !== 'rollback')) return Promise.reject(new TypeError('The session description type is invalid.')); var lease=token(this); this.remoteDescription = description; host.setRemoteDescription(lease, description.type, description.sdp || ''); if (this.remoteDescription.type === 'answer') { this.signalingState = 'stable'; this._dispatch('signalingstatechange', {}); this.iceConnectionState = 'connected'; this._dispatch('iceconnectionstatechange', {}); this.connectionState = 'connected'; this._dispatch('connectionstatechange', {}); var peer = null; for (var peerIndex = 0; peerIndex < __folio_webrtc_peers.length; peerIndex++) { var candidate = __folio_webrtc_peers[peerIndex]; if (candidate !== this && candidate.connectionState !== 'closed' && ((this.localDescription && this.localDescription.type === 'offer' && candidate.remoteDescription && candidate.remoteDescription.type === 'offer') || (this.remoteDescription && this.remoteDescription.type === 'offer' && candidate.localDescription && candidate.localDescription.type === 'offer'))) { peer = candidate; break; } } if (peer) { this._peer = peer; peer._peer = this; __folio_pair_channels(this, peer); __folio_pair_channels(peer, this); peer._senders.forEach(function(sender) { if (sender.track && this.ontrack) this._dispatch('track', { type: 'track', target: this, track: sender.track, transceiver: null, streams: [new MediaStream([sender.track])] }); }, this); } if (this.ontrack && !(host.transportEnabled() && !this._peer)) this._transceivers.forEach(function(transceiver) { if (transceiver.stopped) return; var track = transceiver.receiver.track; this._dispatch('track', { type: 'track', target: this, track: track, transceiver: transceiver, streams: [new MediaStream([track])] }); }, this); } return Promise.resolve(); };
-RTCPeerConnection.prototype.addIceCandidate = function(candidate) { var dead=asyncDead(this); if(dead)return dead; if (this.connectionState === 'closed') return Promise.reject(new DOMException('The connection is closed.', 'InvalidStateError')); if (candidate !== null && candidate !== undefined && typeof candidate !== 'string' && (!candidate || candidate.candidate === undefined || typeof candidate.candidate !== 'string')) return Promise.reject(new TypeError('The ICE candidate is invalid.')); var lease=token(this); var candStr = typeof candidate === 'string' ? candidate : (candidate && candidate.candidate ? candidate.candidate : ''); host.addIceCandidate(lease, candStr); this.iceConnectionState = 'connected'; this._dispatch('iceconnectionstatechange', {}); if (this.connectionState === 'new') { this.connectionState = 'connected'; this._dispatch('connectionstatechange', {}); } return Promise.resolve(); };
-RTCPeerConnection.prototype.addTrack = function(track) { token(this); if (this.connectionState === 'closed') throw new DOMException('The connection is closed.', 'InvalidStateError'); if (!track || typeof track !== 'object' || (track.kind !== 'audio' && track.kind !== 'video')) throw new TypeError('The track is invalid.'); for (var i = 0; i < this._senders.length; i++) if (this._senders[i].track === track) throw new DOMException('The track is already attached to this connection.', 'InvalidAccessError'); var connection = this; var sender = { track: track, _parameters: { encodings: [] }, replaceTrack: function(next) { var dead=asyncDead(connection); if(dead)return dead; if (connection.connectionState === 'closed') return Promise.reject(new DOMException('The connection is closed.', 'InvalidStateError')); sender.track = next; return Promise.resolve(); }, getParameters: function() { token(connection); return sender._parameters; }, setParameters: function(parameters) { var dead=asyncDead(connection); if(dead)return dead; sender._parameters = parameters || { encodings: [] }; return Promise.resolve(sender._parameters); } }; this._senders.push(sender); if (track._captureToken && host.attachSender) { try { host.attachSender(token(this), track._captureToken, track.kind); } catch (_) {} } this._dispatch('negotiationneeded', { type: 'negotiationneeded', target: this }); if (this._peer && typeof this._peer.ontrack === 'function') this._peer._dispatch('track', { type: 'track', target: this._peer, track: track, transceiver: null, streams: [new MediaStream([track])] }); return sender; };
+RTCPeerConnection.prototype.addTrack = function(track) { token(this); if (this.connectionState === 'closed') throw new DOMException('The connection is closed.', 'InvalidStateError'); if (!track || typeof track !== 'object' || (track.kind !== 'audio' && track.kind !== 'video')) throw new TypeError('The track is invalid.'); for (var i = 0; i < this._senders.length; i++) if (this._senders[i].track === track) throw new DOMException('The track is already attached to this connection.', 'InvalidAccessError'); var connection = this; var sender = { track: track, _parameters: { encodings: [] }, replaceTrack: function(next) { var dead=asyncDead(connection); if(dead)return dead; if (connection.connectionState === 'closed') return Promise.reject(new DOMException('The connection is closed.', 'InvalidStateError')); sender.track = next; return Promise.resolve(); }, getParameters: function() { token(connection); return sender._parameters; }, setParameters: function(parameters) { var dead=asyncDead(connection); if(dead)return dead; sender._parameters = parameters || { encodings: [] }; return Promise.resolve(sender._parameters); } }; this._senders.push(sender); if (track._captureToken && host.attachSender) { try { host.attachSender(token(this), track._captureToken, track.kind); } catch (_) {} } this._dispatch('negotiationneeded', { type: 'negotiationneeded', target: this }); return sender; };
 RTCPeerConnection.prototype.getSenders = function() { token(this); return this._senders.slice(); };
 RTCPeerConnection.prototype.removeTrack = function(sender) { token(this); if (this.connectionState === 'closed') throw new DOMException('The connection is closed.', 'InvalidStateError'); var index = this._senders.indexOf(sender); if (index < 0) throw new TypeError('The sender does not belong to this connection.'); if (sender.track !== null) { sender.track = null; this._dispatch('negotiationneeded', { type: 'negotiationneeded', target: this }); } };
 RTCPeerConnection.prototype.getReceivers = function() { token(this); return this._transceivers.map(function(transceiver) { return transceiver.receiver; }); };
@@ -857,19 +858,6 @@ RTCPeerConnection.prototype.setConfiguration = function(configuration) {
 };
 RTCPeerConnection.prototype.getStats = function() { var dead=asyncDead(this); if(dead)return dead; var report = new Map(); report.set('pc', { type: 'peer-connection', id: 'pc', connectionState: this.connectionState, iceConnectionState: this.iceConnectionState, signalingState: this.signalingState }); report.set('data-channels', { type: 'data-channel', id: 'data-channels', dataChannelsOpened: this._dataChannels.length, dataChannelsClosed: this._dataChannels.filter(function(channel) { return channel.readyState === 'closed'; }).length }); this._senders.forEach(function(sender, index) { report.set('outbound-' + index, { type: 'outbound-rtp', id: 'outbound-' + index, kind: sender.track && sender.track.kind ? sender.track.kind : '' }); }); this._transceivers.forEach(function(transceiver, index) { report.set('inbound-' + index, { type: 'inbound-rtp', id: 'inbound-' + index, kind: transceiver.receiver && transceiver.receiver.track ? transceiver.receiver.track.kind : transceiver.kind }); }); return Promise.resolve(report); };
 RTCPeerConnection.prototype.restartIce = function() { token(this); this.iceGatheringState = 'new'; this.iceConnectionState = 'new'; this._dispatch('icegatheringstatechange', {}); this._dispatch('iceconnectionstatechange', {}); };
-function __folio_pair_channels(owner, recipient) { owner._dataChannels.forEach(function(channel) { if (channel._remote) return; channel._remote = __folio_make_remote_channel(recipient, channel); if (typeof recipient.ondatachannel === 'function') recipient.ondatachannel({ type: 'datachannel', target: recipient, channel: channel._remote }); }); }
-function __folio_make_remote_channel(peer, source) { var remote = { label: source.label, protocol: source.protocol, id: source.id, negotiated: source.negotiated, readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0, binaryType: source.binaryType, ordered: source.ordered, maxPacketLifeTime: source.maxPacketLifeTime, maxRetransmits: source.maxRetransmits, onmessage: null, onopen: null, onclose: null, onerror: null, _listeners: {}, _source: source, addEventListener: function(type, handler) { if (typeof handler === 'function') { var list = this._listeners[type] || (this._listeners[type] = []); if (list.indexOf(handler) < 0) list.push(handler); } }, removeEventListener: function(type, handler) { var list = this._listeners[type] || []; this._listeners[type] = list.filter(function(item) { return item !== handler; }); }, _dispatch: function(event) { (remote._listeners[event.type] || []).slice().forEach(function(handler) { handler.call(remote, event); }); }, _deliver: function(data) { var event = { type: 'message', target: remote, data: data }; if (remote.onmessage) remote.onmessage(event); remote._dispatch(event); }, send: function(data) { token(peer); token(apply(weakGet,channelOwners,[source])); if (apply(weakGet,channelClosed,[remote]) || apply(weakGet,channelClosed,[source]) || remote.readyState !== 'open') throw new DOMException('Data channel is closed.', 'InvalidStateError'); source._deliver(data); }, close: function() { if (!apply(weakGet,channelClosed,[remote])) { apply(weakSet,channelClosed,[remote,true]); apply(weakSet,channelClosed,[source,true]); remote.readyState = 'closed'; source.readyState = 'closed'; var event = { type: 'close', target: remote }; if (remote.onclose) remote.onclose(event); remote._dispatch(event); } } }; apply(weakSet,channelPartners,[source,remote]); apply(weakSet,channelPartners,[remote,source]); apply(weakSet,channelOwners,[remote,peer]); apply(weakSet,channelClosed,[remote,false]); apply(weakGet,channelLists,[peer]).push(remote); return remote; }
-RTCPeerConnection.prototype.createDataChannel = function(label, options) {
-    token(this); options = options || {}; var channelLabel = String(label || ''); var protocol = options.protocol === undefined ? '' : String(options.protocol); var negotiated = options.negotiated === true; var channelId = options.id === undefined ? null : Number(options.id); var lifetime = options.maxPacketLifeTime === undefined ? null : Number(options.maxPacketLifeTime); var retransmits = options.maxRetransmits === undefined ? null : Number(options.maxRetransmits); if (channelLabel.length > 65535 || protocol.length > 65535) throw new TypeError('Data channel label and protocol must be at most 65535 bytes.'); if (options.maxPacketLifeTime !== undefined && options.maxRetransmits !== undefined) throw new TypeError('maxPacketLifeTime and maxRetransmits are mutually exclusive.'); if (lifetime !== null && (!Number.isInteger(lifetime) || lifetime < 0 || lifetime > 65535) || retransmits !== null && (!Number.isInteger(retransmits) || retransmits < 0 || retransmits > 65535)) throw new TypeError('Data channel retransmission limits must be integers from 0 through 65535.'); if (channelId !== null && (!Number.isInteger(channelId) || channelId < 0 || channelId > 65534)) throw new TypeError('Data channel id must be an integer from 0 through 65534.'); if (negotiated && channelId === null) throw new TypeError('Negotiated data channels require an id.'); var listeners = {}; var channel = { _connection: this, label: channelLabel, protocol: protocol, id: channelId, negotiated: negotiated, readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0, binaryType: 'blob', ordered: options.ordered !== false, maxPacketLifeTime: lifetime, maxRetransmits: retransmits, onmessage: null, _onopen: null, onclose: null, onerror: null, onbufferedamountlow: null,
-        addEventListener: function(type, handler) { if (typeof handler === 'function') { var list = listeners[type] || (listeners[type] = []); if (list.indexOf(handler) < 0) list.push(handler); } },
-        removeEventListener: function(type, handler) { var list = listeners[type] || []; listeners[type] = list.filter(function(item) { return item !== handler; }); },
-        _dispatch: function(event) { (listeners[event.type] || []).slice().forEach(function(handler) { handler.call(channel, event); }); },
-        _deliver: function(data) { var event = { type: 'message', target: channel, data: data }; if (channel.onmessage) channel.onmessage(event); channel._dispatch(event); },
-        send: function(data) { var owner=apply(weakGet,channelOwners,[channel]); token(owner); if (apply(weakGet,channelClosed,[channel]) || channel.readyState !== 'open') throw new DOMException('Data channel is closed.', 'InvalidStateError'); var wasAboveThreshold = channel.bufferedAmount > channel.bufferedAmountLowThreshold; channel.bufferedAmount = 0; if (wasAboveThreshold && channel.onbufferedamountlow) channel.onbufferedamountlow({ type: 'bufferedamountlow', target: channel }); if (wasAboveThreshold) { token(owner); channel._dispatch({ type: 'bufferedamountlow', target: channel }); } token(owner); var partner=apply(weakGet,channelPartners,[channel]); if(partner)token(apply(weakGet,channelOwners,[partner])); if(apply(weakGet,channelClosed,[channel]) || partner && apply(weakGet,channelClosed,[partner]))throw new DOMException('Data channel is closed.','InvalidStateError'); if (partner) partner._deliver(data); else channel._deliver(data); },
-        close: function() { if (!apply(weakGet,channelClosed,[channel]) || apply(weakGet,channelRetiring,[channel])) { apply(weakSet,channelClosed,[channel,true]); channel.readyState = 'closed'; var event = { type: 'close', target: channel }; if (channel.onclose) channel.onclose(event); channel._dispatch(event); } } };
-    Object.defineProperty(channel, 'onopen', { get: function() { return channel._onopen; }, set: function(handler) { channel._onopen = handler; if (typeof handler === 'function') handler({ type: 'open', target: channel }); } });
-    apply(weakSet,channelOwners,[channel,this]); apply(weakSet,channelClosed,[channel,false]); apply(weakSet,channelRetiring,[channel,false]); apply(weakGet,channelLists,[this]).push(channel); this._dataChannels.push(channel); if (this._peer) { channel._remote = __folio_make_remote_channel(this._peer, channel); if (typeof this._peer.ondatachannel === 'function') this._peer.ondatachannel({ type: 'datachannel', target: this._peer, channel: channel._remote }); } return channel;
-};
 RTCPeerConnection.prototype.close = function() { retire(this,false); };
 function transportChannel(owner, nativeChannel) {
     var listeners={}, binaryType='arraybuffer', channel={label:nativeChannel.label,protocol:nativeChannel.protocol,ordered:true,__nativeChannel:nativeChannel};
@@ -882,33 +870,25 @@ function transportChannel(owner, nativeChannel) {
     channel.removeEventListener=function(type,fn){listeners[type]=(listeners[type]||[]).filter(function(item){return item!==fn;});};
     channel.send=function(data){token(owner);if(nativeChannel.readyState!=='open')throw new DOMException('Channel is not open.','InvalidStateError');nativeChannel.send(data);};
     channel.close=function(){nativeChannel.close();};
-    apply(weakSet,transportClosers,[channel,function(){nativeChannel.close();}]);
     nativeChannel.register(function(type,data){token(owner);var event={type:type,target:channel};if(type==='message')event.data=binaryType==='blob'&&data instanceof ArrayBuffer&&typeof Blob==='function'?new Blob([data]):data;var handler=channel['on'+type];if(typeof handler==='function')handler.call(channel,event);(listeners[type]||[]).slice().forEach(function(fn){fn.call(channel,event);});});
-    apply(weakSet,channelOwners,[channel,owner]);apply(weakGet,channelLists,[owner]).push(channel);
+    apply(arrayPush,apply(weakGet,channelLists,[owner]),[nativeChannel]);
     return channel;
 }
-var legacyCreateChannel=RTCPeerConnection.prototype.createDataChannel;
 RTCPeerConnection.prototype.createDataChannel=function(label,options) {
-    if(!host.transportEnabled())return legacyCreateChannel.call(this,label,options);
     options=options||{};
     if(options.negotiated || options.id!==undefined || options.ordered===false || options.maxRetransmits!==undefined || options.maxPacketLifeTime!==undefined)throw new DOMException('Transport channel option is not implemented.','NotSupportedError');
     var channel=transportChannel(this,host.createChannel(token(this),String(label||''),String(options.protocol||'')));
     this._dataChannels.push(channel);return channel;
 };
-// The loopless compatibility mode still accepts empty descriptions.
-// Document peers derive connectivity from transport events.
-var legacyRemoteDescription=RTCPeerConnection.prototype.setRemoteDescription;
-var legacyIceCandidate=RTCPeerConnection.prototype.addIceCandidate;
 RTCPeerConnection.prototype.setRemoteDescription=function(description) {
     var dead=asyncDead(this);if(dead)return dead;
     try {
         if(!description)throw new TypeError('Invalid remote description.');
         var type=description.type;
         if(type!=='offer' && type!=='answer')throw new TypeError('Invalid remote description.');
-        var value=description.sdp;
-        if(!host.transportEnabled() && value==='')return legacyRemoteDescription.call(this,{type:type,sdp:value});
-        var sdp=String(value||'');
-        if(host.transportEnabled() && !sdp.trim())throw new TypeError('Remote SDP is empty.');
+        var sdp=String(description.sdp||'');
+        if(!sdp.trim())throw new TypeError('Remote SDP is empty.');
+        if(!host.transportEnabled())throw new DOMException('No owner event loop for WebRTC transport.','InvalidStateError');
         host.setRemoteDescription(token(this),type,sdp);
         this.remoteDescription=new RTCSessionDescription({type:type,sdp:sdp});
         this.signalingState=type==='offer'?'have-remote-offer':'stable';
@@ -917,7 +897,6 @@ RTCPeerConnection.prototype.setRemoteDescription=function(description) {
     } catch(error) { return Promise.reject(error); }
 };
 RTCPeerConnection.prototype.addIceCandidate=function(candidate) {
-    if(!host.transportEnabled() && this.remoteDescription && this.remoteDescription.sdp==='')return legacyIceCandidate.call(this,candidate);
     var dead=asyncDead(this);if(dead)return dead;
     if(candidate!==null && candidate!==undefined && typeof candidate!=='string' && typeof candidate.candidate!=='string')return Promise.reject(new TypeError('Invalid ICE candidate.'));
     try {

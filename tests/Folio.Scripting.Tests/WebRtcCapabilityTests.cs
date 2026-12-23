@@ -10,7 +10,7 @@ public sealed class WebRtcCapabilityTests
     [Fact]
     public void BufferThresholdCallbackCannotDeliverAfterReentrantRevocation()
     {
-        using var fixture = new Fixture(true, 1);
+        using var fixture = new Fixture(true, 2);
         var control = new HostObjectTemplate("HostRtcControl").DefineMethod("revoke", (_, _, _) =>
         {
             fixture.Context.UpdateCapabilities(FeatureCapabilities.Default);
@@ -19,8 +19,17 @@ public sealed class WebRtcCapabilityTests
             return ScriptValue.Undefined;
         });
         fixture.Engine.SetGlobalProperty("hostControl", fixture.Engine.CreateHostObject(control, new object()));
-        fixture.Engine.Evaluate("var peer=new RTCPeerConnection(),channel=peer.createDataChannel('x'),delivered=0,rejected=false;channel.onmessage=()=>delivered++;channel.bufferedAmount=1;channel.onbufferedamountlow=()=>hostControl.revoke();try{channel.send('after-revoke');}catch(e){rejected=e.name==='InvalidStateError';}");
-        Assert.True(fixture.Engine.Evaluate("rejected && delivered === 0").AsBoolean());
+        fixture.Connect();
+        fixture.Engine.Evaluate("""
+            var rejected=false;
+            ch.onbufferedamountlow=function(){
+                hostControl.revoke();
+                try { ch.send('after-revoke'); } catch(e) { rejected=e.name==='InvalidStateError'; }
+            };
+            ch.send('trigger');
+            """);
+        fixture.WaitFor("rejected");
+        Assert.True(fixture.Engine.Evaluate("got !== 'after-revoke'").AsBoolean());
         Assert.Equal(0, fixture.State.ActivePeerCount);
     }
 
@@ -64,34 +73,45 @@ public sealed class WebRtcCapabilityTests
     [Fact]
     public void OriginAllowlistIsCheckedByNativeAuthority()
     {
-        using var fixture = new Fixture(true, 2, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "turn://allowed.example:3478" });
+        using var fixture = new Fixture(true, 2, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "turn://allowed.example:3478" }, withLoop: false);
         fixture.Engine.Evaluate("new RTCPeerConnection({ iceServers: [{ urls: 'turn://allowed.example:3478' }] })");
         Assert.ThrowsAny<Exception>(() => fixture.Engine.Evaluate("new RTCPeerConnection({ iceServers: [{ urls: 'turn://denied.example:3478' }] })"));
         Assert.Equal(1, fixture.State.ActivePeerCount);
     }
 
-    [Fact]
-    public void LoopbackPeerNegotiationDeliversDataAndStats()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LoopbackPeerNegotiationDeliversDataAndStats(bool native)
     {
-        using var fixture = new Fixture(true, 2);
-        fixture.Engine.Evaluate("var a=new RTCPeerConnection(), b=new RTCPeerConnection(); var got=null; b.ondatachannel=function(e){ e.channel.onmessage=function(x){ got=x.data; }; }; a.setLocalDescription({type:'offer',sdp:''}); b.setRemoteDescription({type:'offer',sdp:''}); b.setLocalDescription({type:'answer',sdp:''}); a.setRemoteDescription({type:'answer',sdp:''}); var ch=a.createDataChannel('chat'); ch.send('hello');");
-        Assert.Equal("hello", fixture.Engine.Evaluate("got").AsString());
-        fixture.Engine.Evaluate("a.getStats().then(x=>{ statsHas=x.has('data-channels'); statsCount=x.size; })");
-        fixture.Engine.PerformMicrotaskCheckpoint();
-        Assert.True(fixture.Engine.Evaluate("statsHas").AsBoolean());
-        Assert.True(fixture.Engine.Evaluate("statsCount >= 2").AsBoolean());
+        using var fixture = new Fixture(true, 2, native: native);
+        fixture.Connect();
+        fixture.Engine.Evaluate("""
+            var stats=null;
+            ch.send('hello');
+            a.getStats().then(function(report){ stats=report; });
+            """);
+        fixture.WaitFor("got==='hello' && stats!==null");
+        Assert.True(fixture.Engine.Evaluate("stats.get('pc').connectionState==='connected' && stats.get('data-channels').dataChannelsOpened===1").AsBoolean());
     }
 
-    [Fact]
-    public void NativeEngineLoopbackPeerNegotiationDeliversData()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnswerAndCandidateCannotConnectWithoutOwnerEventLoop(bool native)
     {
-        using var engine = new NativeJavaScriptEngine();
-        using var document = Document.Parse("<html></html>", new Folio.FolioOptions { Capabilities = new Folio.FeatureCapabilities { WebRtc = true } });
-        DomBindings.Install(engine, document);
-        var context = new DomContext(engine, document.Node, capabilities: new Folio.FeatureCapabilities { WebRtc = true }, maxWebRtcConnections: 2);
-        using var state = WebRtcBindings.Install(engine, context);
-        engine.Evaluate("var a=new RTCPeerConnection(), b=new RTCPeerConnection(); var got=''; b.ondatachannel=function(e){ e.channel.onmessage=function(x){ got=x.data; }; }; a.setLocalDescription({type:'offer',sdp:''}); b.setRemoteDescription({type:'offer',sdp:''}); b.setLocalDescription({type:'answer',sdp:''}); a.setRemoteDescription({type:'answer',sdp:''}); var ch=a.createDataChannel('chat'); ch.send('hello');");
-        Assert.Equal("hello", engine.Evaluate("got").AsString());
+        using var fixture = new Fixture(true, 1, withLoop: false, native: native);
+        fixture.Engine.Evaluate("""
+            var peer=new RTCPeerConnection(), changes=0, channelError='';
+            peer.onconnectionstatechange=peer.oniceconnectionstatechange=function(){ changes++; };
+            try { peer.createDataChannel('local'); } catch(e) { channelError=e.name; }
+            """);
+        AssertAsyncRejected(fixture, "peer.setRemoteDescription({type:'answer',sdp:''})");
+        AssertAsyncRejected(fixture, "peer.setRemoteDescription({type:'answer',sdp:'v=0'})");
+        fixture.Engine.Evaluate("peer.addIceCandidate(null)");
+        fixture.Engine.PerformMicrotaskCheckpoint();
+        Assert.Equal("InvalidStateError", fixture.Engine.Evaluate("channelError").AsString());
+        Assert.True(fixture.Engine.Evaluate("changes===0 && peer.remoteDescription===null && peer.connectionState==='new' && peer.iceConnectionState==='new'").AsBoolean());
     }
 
     [Fact]
@@ -106,18 +126,22 @@ public sealed class WebRtcCapabilityTests
     }
 
     [Fact]
-    public void ClosingRecipientInvalidatesBothLoopbackChannelEndpoints()
+    public void ClosingRecipientInvalidatesOwnedChannels()
     {
         using var fixture = new Fixture(true, 2);
-        fixture.Engine.Evaluate("var a=new RTCPeerConnection(), b=new RTCPeerConnection(); var remotes=[]; b.ondatachannel=function(e){ remotes.push(e.channel); }; var beforePair=a.createDataChannel('before-pair'); a.setLocalDescription({type:'offer',sdp:''}); b.setRemoteDescription({type:'offer',sdp:''}); b.setLocalDescription({type:'answer',sdp:''}); a.setRemoteDescription({type:'answer',sdp:''}); var source=a.createDataChannel('after-pair');");
-
-        Assert.True(fixture.Engine.Evaluate("remotes.length === 2").AsBoolean());
-        fixture.Engine.Evaluate("var deliveries=[];remotes[0].onmessage=e=>deliveries.push('before:'+e.data);remotes[1].onmessage=e=>deliveries.push('after:'+e.data);beforePair.send('one');source.send('two');beforePair.onmessage=e=>deliveries.push('return-before:'+e.data);source.onmessage=e=>deliveries.push('return-after:'+e.data);remotes[0].send('three');remotes[1].send('four');");
-        Assert.Equal("before:one,after:two,return-before:three,return-after:four", fixture.Engine.Evaluate("deliveries.join(',')").AsString());
-        fixture.Engine.Evaluate("b.close();");
-        Assert.True(fixture.Engine.Evaluate("(function(){ var sourceFailed=false, beforeFailed=false, beforeRemoteFailed=false, remoteFailed=false; try { source.send('after-close'); } catch (_) { sourceFailed=true; } try { beforePair.send('after-close'); } catch (_) { beforeFailed=true; } try { remotes[0].send('after-close'); } catch (_) { beforeRemoteFailed=true; } try { remotes[1].send('after-close'); } catch (_) { remoteFailed=true; } return sourceFailed && beforeFailed && beforeRemoteFailed && remoteFailed; })()").AsBoolean());
-
-        fixture.Engine.Evaluate("a.close();");
+        fixture.Connect();
+        fixture.Engine.Evaluate("""
+            var second=a.createDataChannel('second'), reply=null;
+            ch.onmessage=function(e){ reply=e.data; };
+            incoming.send('return');
+            """);
+        fixture.WaitFor("reply==='return' && second.readyState==='open' && other!==null");
+        fixture.Engine.Evaluate("b.close()");
+        Assert.True(fixture.Engine.Evaluate("incoming.readyState==='closed' && other.readyState==='closed'").AsBoolean());
+        Assert.ThrowsAny<Exception>(() => fixture.Engine.Evaluate("incoming.send('after-close')"));
+        Assert.ThrowsAny<Exception>(() => fixture.Engine.Evaluate("other.send('after-close')"));
+        fixture.Engine.Evaluate("a.close()");
+        Assert.True(fixture.Engine.Evaluate("ch.readyState==='closed' && second.readyState==='closed'").AsBoolean());
         Assert.Equal(0, fixture.State.ActivePeerCount);
     }
 
@@ -145,25 +169,62 @@ public sealed class WebRtcCapabilityTests
 
     private sealed class Fixture : IDisposable
     {
-        public JintScriptEngine Engine { get; } = new();
+        public IScriptEngine Engine { get; }
+        private readonly HtmlEventLoop? _loop;
         public Document Document { get; }
         public DomContext Context { get; }
         public WebRtcBindingState State { get; }
         public int Denials { get; private set; }
 
-        public Fixture(bool granted, int maxPeers, IReadOnlySet<string>? origins = null)
+        public Fixture(bool granted, int maxPeers, IReadOnlySet<string>? origins = null, bool withLoop = true, bool native = false)
         {
+            Engine = native ? new NativeJavaScriptEngine() : new JintScriptEngine();
+            _loop = withLoop ? new HtmlEventLoop(Engine) : null;
             Document = Document.Parse("<html></html>", new Folio.FolioOptions());
-            DomBindings.Install(Engine, Document);
+            DomBindings.Install(Engine, Document, eventLoop: _loop);
             var capabilities = new Folio.FeatureCapabilities { WebRtc = granted };
-            Context = new DomContext(Engine, Document.Node, capabilities: capabilities, maxWebRtcConnections: maxPeers, webRtcAllowedOrigins: origins);
+            Context = new DomContext(Engine, Document.Node, capabilities: capabilities, maxWebRtcConnections: maxPeers, webRtcAllowedOrigins: origins) { OwnerEventLoop = _loop };
             Document.Node.DiagnosticSink = diagnostic => { if (diagnostic.Code == DiagnosticCode.CapabilityDenied) Denials++; };
             State = WebRtcBindings.Install(Engine, Context);
+        }
+
+        public void Connect()
+        {
+            Engine.Evaluate("""
+                var a=new RTCPeerConnection(), b=new RTCPeerConnection(), ch=a.createDataChannel('chat');
+                var incoming=null, other=null, got=null, error='';
+                b.ondatachannel=function(e){
+                    if(e.channel.label==='chat') incoming=e.channel;
+                    else other=e.channel;
+                    e.channel.onmessage=function(event){ got=event.data; };
+                };
+                a.createOffer().then(function(o){return a.setLocalDescription(o).then(function(){return b.setRemoteDescription(o);});})
+                  .then(function(){return b.createAnswer();})
+                  .then(function(answer){return b.setLocalDescription(answer).then(function(){return a.setRemoteDescription(answer);});})
+                  .catch(function(e){error=String(e);});
+                """);
+            WaitFor("a.connectionState==='connected' && b.connectionState==='connected' && ch.readyState==='open' && incoming!==null");
+        }
+
+        public void WaitFor(string condition)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            while (timer.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                Engine.PerformMicrotaskCheckpoint();
+                _loop!.RunOneTurn();
+                Assert.Equal("", Engine.Evaluate("error").AsString());
+                if (Engine.Evaluate(condition).AsBoolean()) return;
+                Thread.Sleep(10);
+            }
+            Assert.Fail($"Timed out waiting for {condition}");
         }
 
         public void Dispose()
         {
             State.Dispose();
+            DomBindings.Dispose(Engine);
+            _loop?.Dispose();
             Engine.Dispose();
             Document.Dispose();
         }
