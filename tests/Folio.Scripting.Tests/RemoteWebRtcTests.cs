@@ -76,8 +76,11 @@ public sealed class RemoteWebRtcTests
                 bytes[^1] ^= 1;
             pending.Enqueue((server, bytes));
         };
+        var insertedFragment = false;
         server.OnDatagramToSend += bytes =>
         {
+            // Splitting one record consumes a second epoch-zero record number.
+            if (insertedFragment && bytes[4] == 0) bytes[10]++;
             if (!fragmentCertificate || bytes[0] != 22 || bytes[4] != 0 || bytes[13] != 11)
             { pending.Enqueue((client, bytes)); return; }
             var length = bytes.Length - 25;
@@ -87,6 +90,8 @@ public sealed class RemoteWebRtcTests
             {
                 var fragment = new byte[25 + count];
                 Array.Copy(bytes, fragment, 25);
+                if (insertedFragment) fragment[10]++;
+                insertedFragment = true;
                 System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(fragment.AsSpan(11), (ushort)(12 + count));
                 fragment[19] = (byte)(offset >> 16); fragment[20] = (byte)(offset >> 8); fragment[21] = (byte)offset;
                 fragment[22] = (byte)(count >> 16); fragment[23] = (byte)(count >> 8); fragment[24] = (byte)count;

@@ -102,10 +102,10 @@ internal sealed class RtcPeerConnectionController : IDisposable
                 // Start SCTP association
                 Sctp.StartAssociation(Dtls.IsClient);
             }
-            else if (state == "closed")
+            else if (state is "closed" or "failed")
             {
-                ConnectionState = "closed";
-                OnConnectionStateChange?.Invoke("closed");
+                ConnectionState = state;
+                OnConnectionStateChange?.Invoke(state);
             }
         };
 
@@ -434,8 +434,8 @@ internal sealed class RtcPeerConnectionController : IDisposable
             ConnectionState = "closed";
             SignalingState = "closed";
         }
+        Dtls.Close();
         Ice.Dispose();
-        Dtls.Dispose();
         Sctp.Dispose();
         Media.Dispose();
         Srtp?.Dispose();

@@ -61,6 +61,12 @@ internal sealed class DtlsTransport : IDisposable
     private ushort _nextRemoteHandshake;
     private readonly DtlsHandshakeFragments _fragments;
     private bool _remoteCipherSpec;
+    private ulong _cipherSpecSequence;
+    private readonly DtlsReplayWindow _plaintext = new();
+    private const ushort Aes128 = 0xc02b;
+    private const ushort Aes256 = 0xc02c;
+    internal ushort CipherSuite { get; private set; }
+    internal bool RequireAes256 { get; init; }
     private bool _clientCertificateRequested;
     private bool _peerCertificateProof;
     private byte[] _cookie = [];
@@ -177,9 +183,9 @@ internal sealed class DtlsTransport : IDisposable
         ms.WriteByte((byte)_cookie.Length);
         ms.Write(_cookie);
 
-        // Cipher suites (TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 = 0xC02B)
-        ms.WriteByte(0); ms.WriteByte(2); // 2 bytes length
-        ms.WriteByte(0xC0); ms.WriteByte(0x2B);
+        // ECDHE_ECDSA with AES_128_GCM_SHA256 or AES_256_GCM_SHA384.
+        if (RequireAes256) ms.Write([0, 2, 0xc0, 0x2c]);
+        else ms.Write([0, 4, 0xc0, 0x2b, 0xc0, 0x2c]);
 
         // Compression methods (0 = null)
         ms.WriteByte(1); ms.WriteByte(0);
@@ -282,7 +288,7 @@ internal sealed class DtlsTransport : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || datagram.Length < 13) return;
+            if (_disposed || State is "failed" or "closed" || datagram.Length < 13) return;
 
             var contentType = datagram[0];
             var version = BinaryPrimitives.ReadUInt16BigEndian(datagram[1..]);
@@ -298,24 +304,47 @@ internal sealed class DtlsTransport : IDisposable
             if ((version != DtlsVersion12 && !legacyChallenge && !legacyClientHello) || datagram.Length != 13 + length) return;
             var payload = datagram.Slice(13, length);
 
+            var sequence = BinaryPrimitives.ReadUInt64BigEndian(datagram[3..]) & 0xffffffffffffUL;
             switch (contentType)
             {
                 case ContentTypeHandshake:
                     if (epoch == 1)
                     {
-                        if (_handshakeReader is not null && _handshakeReader.TryUnprotect(datagram, out var clear))
+                        // Before CCS, leave Finished available for a retransmitted flight.
+                        // Once connected, authenticate for replay accounting without renegotiating.
+                        if ((_remoteCipherSpec || State == "connected") && _handshakeReader is not null &&
+                            _handshakeReader.TryUnprotect(datagram, out var clear) && State == "connecting")
                             ProcessHandshakeRecord(clear, protectedRecord: true);
                     }
-                    else if (epoch == 0 && State != "connected")
+                    else if (epoch == 0 && State != "connected" &&
+                             (!_remoteCipherSpec || sequence < _cipherSpecSequence) && _plaintext.Accepts(sequence))
                     {
                         // Finished is never valid in the plaintext epoch.
                         if (payload.Length >= 1 && payload[0] == HandshakeFinished) return;
+                        if (payload.Length < 12) return;
+                        _plaintext.Mark(sequence);
                         ProcessHandshakeRecord(payload);
                     }
                     break;
                 case ContentTypeChangeCipherSpec:
-                    if (epoch == 0 && _masterSecret is not null && payload.SequenceEqual(new byte[] { 1 }))
+                    if (State == "connecting" && !_remoteCipherSpec && epoch == 0 &&
+                        _masterSecret is not null && payload is [1] && _plaintext.IsNewer(sequence))
+                    {
+                        _plaintext.Mark(sequence);
+                        _cipherSpecSequence = sequence;
                         _remoteCipherSpec = true;
+                    }
+                    break;
+                case ContentTypeAlert:
+                    if (epoch == 1 && (_remoteCipherSpec || State == "connected") && _handshakeReader is not null &&
+                        _handshakeReader.TryUnprotect(datagram, out var alert))
+                        HandleAlert(alert);
+                    else if (epoch == 0 && State == "connecting" && !_remoteCipherSpec &&
+                             payload.Length == 2 && _plaintext.Accepts(sequence))
+                    {
+                        _plaintext.Mark(sequence);
+                        HandleAlert(payload);
+                    }
                     break;
                 case ContentTypeApplicationData:
                     if (State == "connected" && epoch == 1 && _handshakeReader is not null &&
@@ -448,22 +477,21 @@ internal sealed class DtlsTransport : IDisposable
         BeginFlight();
         _remoteRandom = body.Slice(2, 32).ToArray();
 
+        CipherSuite = SelectCipherSuite(body, RequireAes256);
+
         // Send ServerHello
         using var shMs = new MemoryStream();
         shMs.WriteByte(0xFE); shMs.WriteByte(0xFD);
         shMs.Write(_localRandom);
         shMs.WriteByte(0); // Session ID len
-        shMs.WriteByte(0xC0); shMs.WriteByte(0x2B); // Chosen cipher: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        shMs.WriteByte(0xc0); shMs.WriteByte((byte)CipherSuite);
         shMs.WriteByte(0); // No compression
 
+        var renegotiation = ReadClientExtensions(body, out _srtpNegotiated);
         // Extensions (use_srtp echo)
         using var extMs = new MemoryStream();
-        extMs.WriteByte(0x00); extMs.WriteByte(0x0E); // use_srtp
-        extMs.WriteByte(0x00); extMs.WriteByte(0x05);
-        extMs.WriteByte(0x00); extMs.WriteByte(0x02);
-        extMs.WriteByte(0x00); extMs.WriteByte(0x07);
-        extMs.WriteByte(0x00);
-        if (OffersSecureRenegotiation(body))
+        if (_srtpNegotiated) extMs.Write([0, 14, 0, 5, 0, 2, 0, 7, 0]);
+        if (renegotiation)
             extMs.Write(new byte[] { 0xff, 0x01, 0x00, 0x01, 0x00 });
         var extBytes = extMs.ToArray();
         shMs.WriteByte((byte)(extBytes.Length >> 8));
@@ -521,7 +549,12 @@ internal sealed class DtlsTransport : IDisposable
         var offset = 34;
         if (body.Length < offset + 1) return;
         offset += 1 + body[offset];                       // session id
-        offset += 3;                                      // cipher suite + compression
+        if (body.Length - offset < 3 || body[offset + 2] != 0)
+            throw new CryptographicException("Invalid DTLS cipher selection.");
+        CipherSuite = BinaryPrimitives.ReadUInt16BigEndian(body[offset..]);
+        if (CipherSuite != Aes256 && (RequireAes256 || CipherSuite != Aes128))
+            throw new CryptographicException("Unadvertised DTLS cipher suite.");
+        offset += 3;
         if (body.Length == offset) return;                // no extensions
         if (body.Length < offset + 2) throw new CryptographicException("Malformed DTLS ServerHello.");
         var total = BinaryPrimitives.ReadUInt16BigEndian(body[offset..]); offset += 2;
@@ -546,11 +579,33 @@ internal sealed class DtlsTransport : IDisposable
         }
     }
 
-    // The server side always offers and echoes our single profile; the client sets this from the ServerHello.
-    private bool _srtpNegotiated = true;
+    private bool _srtpNegotiated;
 
-    internal static bool OffersSecureRenegotiation(ReadOnlySpan<byte> hello)
+    internal static ushort SelectCipherSuite(ReadOnlySpan<byte> hello, bool requireAes256)
     {
+        var offset = hello.Length >= 35 ? 35 + hello[34] : hello.Length;
+        if (offset < hello.Length) offset += 1 + hello[offset];
+        if (hello.Length - offset < 2) throw new CryptographicException("Missing DTLS cipher suites.");
+        var size = BinaryPrimitives.ReadUInt16BigEndian(hello[offset..]);
+        offset += 2;
+        if ((size & 1) != 0 || size > hello.Length - offset)
+            throw new CryptographicException("Invalid DTLS cipher suites.");
+        var supports256 = false;
+        for (var i = 0; i < size; i += 2)
+        {
+            var suite = BinaryPrimitives.ReadUInt16BigEndian(hello[(offset + i)..]);
+            if (suite == Aes128 && !requireAes256) return Aes128;
+            supports256 |= suite == Aes256;
+        }
+        return supports256 ? Aes256 : throw new CryptographicException("No shared DTLS cipher suite.");
+    }
+
+    internal static bool OffersSecureRenegotiation(ReadOnlySpan<byte> hello) =>
+        ReadClientExtensions(hello, out _);
+
+    private static bool ReadClientExtensions(ReadOnlySpan<byte> hello, out bool srtp)
+    {
+        srtp = false;
         if (hello.Length < 35) return false;
         var offset = 35 + hello[34];
         if (offset >= hello.Length) return false;
@@ -574,6 +629,13 @@ internal sealed class DtlsTransport : IDisposable
             var type = BinaryPrimitives.ReadUInt16BigEndian(hello[offset..]);
             var length = BinaryPrimitives.ReadUInt16BigEndian(hello[(offset + 2)..]); offset += 4;
             if (length > hello.Length - offset) return false;
+            if (type == 14 && length >= 5)
+            {
+                var profiles = BinaryPrimitives.ReadUInt16BigEndian(hello[offset..]);
+                if ((profiles & 1) == 0 && profiles + 3 == length && hello[offset + length - 1] == 0)
+                    for (var i = 0; i < profiles; i += 2)
+                        srtp |= BinaryPrimitives.ReadUInt16BigEndian(hello[(offset + 2 + i)..]) == 7;
+            }
             if (type == 0xff01) signaled |= length == 1 && hello[offset] == 0;
             offset += length;
         }
@@ -765,12 +827,12 @@ internal sealed class DtlsTransport : IDisposable
         var keyBlockSeed = new byte[64];
         (IsClient ? _remoteRandom! : _localRandom).CopyTo(keyBlockSeed.AsSpan(0, 32));
         (IsClient ? _localRandom : _remoteRandom!).CopyTo(keyBlockSeed.AsSpan(32, 32));
-        var keyBlock = Prf(_masterSecret, "key expansion"u8, keyBlockSeed, 40);
-
-        var clientWriteKey = keyBlock[0..16];
-        var serverWriteKey = keyBlock[16..32];
-        var clientWriteIv = keyBlock[32..36];
-        var serverWriteIv = keyBlock[36..40];
+        var n = CipherSuite == Aes256 ? 32 : 16;
+        var keyBlock = Prf(_masterSecret, "key expansion"u8, keyBlockSeed, 2 * n + 8);
+        var clientWriteKey = keyBlock[..n];
+        var serverWriteKey = keyBlock[n..(2 * n)];
+        var clientWriteIv = keyBlock[^8..^4];
+        var serverWriteIv = keyBlock[^4..];
 
         _handshakeWriter?.Dispose(); _handshakeReader?.Dispose();
         _handshakeWriter = new DtlsRecordCipher(IsClient ? clientWriteKey : serverWriteKey, IsClient ? clientWriteIv : serverWriteIv);
@@ -802,18 +864,22 @@ internal sealed class DtlsTransport : IDisposable
 
     private byte[] ComputeVerifyData(string label)
     {
-        var hash = SHA256.HashData(_handshakeMessages.ToArray());
+        var transcript = _handshakeMessages.ToArray();
+        var hash = CipherSuite == Aes256 ? SHA384.HashData(transcript) : SHA256.HashData(transcript);
         return Prf(_masterSecret!, Encoding.ASCII.GetBytes(label), hash, 12);
     }
 
-    private static byte[] Prf(ReadOnlySpan<byte> secret, ReadOnlySpan<byte> label, ReadOnlySpan<byte> seed, int outputLength)
+    private byte[] Mac(ReadOnlySpan<byte> secret, ReadOnlySpan<byte> data) =>
+        CipherSuite == Aes256 ? HMACSHA384.HashData(secret, data) : HMACSHA256.HashData(secret, data);
+
+    private byte[] Prf(ReadOnlySpan<byte> secret, ReadOnlySpan<byte> label, ReadOnlySpan<byte> seed, int outputLength)
     {
         var labelAndSeed = new byte[label.Length + seed.Length];
         label.CopyTo(labelAndSeed.AsSpan(0, label.Length));
         seed.CopyTo(labelAndSeed.AsSpan(label.Length));
 
         var result = new byte[outputLength];
-        var a = HMACSHA256.HashData(secret, labelAndSeed);
+        var a = Mac(secret, labelAndSeed);
         var bytesWritten = 0;
 
         while (bytesWritten < outputLength)
@@ -822,12 +888,12 @@ internal sealed class DtlsTransport : IDisposable
             a.CopyTo(input.AsSpan(0, a.Length));
             labelAndSeed.CopyTo(input.AsSpan(a.Length));
 
-            var output = HMACSHA256.HashData(secret, input);
+            var output = Mac(secret, input);
             var toCopy = Math.Min(output.Length, outputLength - bytesWritten);
             output.AsSpan(0, toCopy).CopyTo(result.AsSpan(bytesWritten));
             bytesWritten += toCopy;
 
-            a = HMACSHA256.HashData(secret, a);
+            a = Mac(secret, a);
         }
 
         return result;
@@ -845,7 +911,33 @@ internal sealed class DtlsTransport : IDisposable
         }
     }
 
-    public void Close() => Dispose();
+    private void HandleAlert(ReadOnlySpan<byte> alert)
+    {
+        if (alert is [2, _])
+        {
+            StopFlight();
+            State = "failed";
+            OnStateChanged?.Invoke(State);
+        }
+        else if (alert is [1, 0]) Close();
+    }
+
+    public void Close()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            try
+            {
+                if (State == "connected")
+                {
+                    State = "closed";
+                    SendRecord(ContentTypeAlert, [1, 0]);
+                }
+            }
+            finally { Dispose(); }
+        }
+    }
 
     public void Dispose()
     {

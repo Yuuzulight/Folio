@@ -8,12 +8,11 @@ internal sealed class DtlsRecordCipher : IDisposable
 {
     private readonly AesGcm _cipher;
     private readonly byte[] _salt;
-    private ulong _highest;
-    private ulong _window;
+    private readonly DtlsReplayWindow _replay = new();
 
     public DtlsRecordCipher(byte[] key, byte[] salt)
     {
-        if (key.Length != 16 || salt.Length != 4) throw new ArgumentException("Invalid DTLS AES-128-GCM key material.");
+        if (key.Length is not (16 or 32) || salt.Length != 4) throw new ArgumentException("Invalid DTLS AES-GCM key material.");
         _cipher = new AesGcm(key, 16);
         _salt = (byte[])salt.Clone();
     }
@@ -45,8 +44,7 @@ internal sealed class DtlsRecordCipher : IDisposable
             BinaryPrimitives.ReadUInt16BigEndian(record[11..]) != record.Length - 13 || record.Length > 37 + 16384)
             return false;
         var sequence = BinaryPrimitives.ReadUInt64BigEndian(record[3..]) & 0xffffffffffffUL;
-        if (_window != 0 && sequence <= _highest && (_highest - sequence >= 64 || (_window & (1UL << (int)(_highest - sequence))) != 0))
-            return false;
+        if (!_replay.Accepts(sequence)) return false;
         var length = record.Length - 37;
         Span<byte> nonce = stackalloc byte[12];
         _salt.CopyTo(nonce); record.Slice(13, 8).CopyTo(nonce[4..]);
@@ -57,6 +55,30 @@ internal sealed class DtlsRecordCipher : IDisposable
         try { _cipher.Decrypt(nonce, record.Slice(21, length), record[^16..], clear, aad); }
         catch (CryptographicException) { return false; }
         // Only authenticated records advance the window.
+        _replay.Mark(sequence);
+        plaintext = clear;
+        return true;
+    }
+
+    public void Dispose() { _cipher.Dispose(); CryptographicOperations.ZeroMemory(_salt); }
+}
+
+internal sealed class DtlsReplayWindow
+{
+    private ulong _highest;
+    private ulong _window;
+
+    internal bool Accepts(ulong sequence)
+    {
+        if (IsNewer(sequence)) return true;
+        var distance = _highest - sequence;
+        return distance < 64 && (_window & (1UL << (int)distance)) == 0;
+    }
+
+    internal bool IsNewer(ulong sequence) => _window == 0 || sequence > _highest;
+
+    internal void Mark(ulong sequence)
+    {
         if (_window == 0) { _highest = sequence; _window = 1; }
         else if (sequence > _highest)
         {
@@ -65,9 +87,5 @@ internal sealed class DtlsRecordCipher : IDisposable
             _highest = sequence;
         }
         else _window |= 1UL << (int)(_highest - sequence);
-        plaintext = clear;
-        return true;
     }
-
-    public void Dispose() { _cipher.Dispose(); CryptographicOperations.ZeroMemory(_salt); }
 }
