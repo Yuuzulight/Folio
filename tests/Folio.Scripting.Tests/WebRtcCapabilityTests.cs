@@ -8,6 +8,25 @@ namespace Folio.Scripting.Tests;
 public sealed class WebRtcCapabilityTests
 {
     [Fact]
+    public void MixedIceListRejectsEntirePeerWithoutConsumingQuota()
+    {
+        using var fixture = new Fixture(true, 1, new HashSet<string> { "turn://allowed.example:3478" }, withLoop: false);
+        var result = fixture.Engine.Evaluate("""
+            try {
+                new RTCPeerConnection({ iceServers: [
+                    { urls: 'turn://allowed.example:3478' },
+                    { urls: 'turn://allowed.example.evil:3478' }
+                ] });
+                'accepted';
+            } catch (error) { error.name; }
+            """);
+        Assert.Equal("SecurityError", result.AsString());
+        Assert.Equal(0, fixture.State.ActivePeerCount);
+        fixture.Engine.Evaluate("new RTCPeerConnection()");
+        Assert.Equal(1, fixture.State.ActivePeerCount);
+    }
+
+    [Fact]
     public void BufferThresholdCallbackCannotDeliverAfterReentrantRevocation()
     {
         using var fixture = new Fixture(true, 2);

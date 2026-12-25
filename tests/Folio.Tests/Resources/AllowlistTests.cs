@@ -91,6 +91,20 @@ public class AllowlistTests
         Assert.Equal("Folio/1", headers.UserAgent.ToString());
     }
 
+    [Theory]
+    [InlineData("http://fonts.example/v1/font.woff2")]
+    [InlineData("https://user@fonts.example/v1/font.woff2")]
+    [InlineData("https://fonts.example:8443/v1/font.woff2")]
+    [InlineData("http://127.0.0.1/v1/font.woff2")]
+    public void RefusedRedirectNeverContactsTarget(string target)
+    {
+        const string start = "https://fonts.example/v1/start.woff2";
+        var (loader, server) = Loader();
+        server.Routes[start] = () => Redirect(target);
+        Assert.Contains("not allowed", Load(loader, start)!.Error);
+        Assert.Equal(start, Assert.Single(server.Requests).RequestUri!.AbsoluteUri);
+    }
+
     [Fact]
     public void FollowsRedirectsOnlyToAllowedOrigins()
     {
