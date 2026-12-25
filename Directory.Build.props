@@ -15,15 +15,10 @@
     <VersionSuffix>m1.$(FolioBuild)</VersionSuffix>
     <IsPackable>false</IsPackable>
     <Authors>Yuuzulight</Authors>
-    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageProjectUrl>https://github.com/Yuuzulight/Folio</PackageProjectUrl>
     <RepositoryUrl>https://github.com/Yuuzulight/Folio</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
-
-  <ItemGroup Condition="'$(IsPackable)' == 'true'">
-    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="" Visible="false" />
-    <None Include="$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" Visible="false" />
-  </ItemGroup>
 </Project>
