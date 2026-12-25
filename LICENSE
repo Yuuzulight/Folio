@@ -1,19 +1,13 @@
-Mashiron License, Version 1.0 — Non-Commercial (Mashiron-NC-1.0)
+Mashiron License, Version 1.0 (Mashiron-1.0)
 Copyright (c) 2026 Mashiron Labs. All rights reserved.
 
 1. Definitions
    - "Licensor" means Mashiron Labs.
-   - "Software" means the source code, object code, documentation, UI assets,
-     scripts, and accompanying files made available by Licensor under this
-     License.
+   - "Software" means the source code, object code, documentation, scripts,
+     configuration files, and accompanying files made available by Licensor
+     under this License.
    - "You" (or "Your") means an individual or legal entity exercising
      permissions granted by this License.
-   - "Non-Commercial Use" means personal, educational, academic research, or
-     internal evaluation use that is not primarily intended for or directed
-     toward commercial advantage or monetary compensation.
-   - "Competing Use" means offering, selling, licensing, rebranding, or
-     operating the Software (or a derivative work thereof) as a commercial
-     product, paid plugin, or hosted/managed service for third parties.
    - "AI Training" means using the Software, in whole or in part, to train,
      fine-tune, distill, align, or build weights, embeddings, or parameters
      for any machine learning model, neural network, or automated code/text
@@ -21,33 +15,36 @@ Copyright (c) 2026 Mashiron Labs. All rights reserved.
      foundation models such as Claude, ChatGPT, or similar systems), or
      including the Software in any dataset assembled for such purposes.
 
-2. Permitted Non-Commercial & Evaluation License
+2. Grant of Copyright and Patent License
    Subject to the terms and conditions of this License (including Section 6),
-   Licensor grants You a worldwide, non-exclusive, royalty-free, revocable
-   license to view, build, run, modify, and use the Software solely for
-   Non-Commercial Use, and to share non-commercial modifications under this
-   same License.
+   Licensor hereby grants You a worldwide, non-exclusive, royalty-free,
+   revocable license to use, copy, modify, merge, publish, distribute, and
+   create derivative works of the Software, and to make, have made, use, and
+   distribute works covered by Licensor's necessary patent claims embodied in
+   the Software, solely to the extent permitted under Sections 3 and 4.
 
-3. Restrictions (No Competing Commercial Use & No Third-Party AI Training)
-   Without a separate written commercial agreement signed by Licensor, You
-   may NOT:
-   (a) engage in any Competing Use or commercial redistribution of the
-       Software or its derivative works;
-   (b) remove, obscure, or alter any copyright, license, or attribution notice
-       (including any NOTICE file); or
-   (c) use, copy, scrape, index, ingest, or distribute the Software (or any
-       derivative work thereof) for AI Training.
-   Nothing in this License restricts Licensor from using or relicensing the
-   Software for any purpose, including Licensor's own internal AI systems.
+3. Prohibition on Third-Party AI Training
+   Notwithstanding Section 2, You may NOT use, copy, scrape, index, ingest,
+   or distribute the Software, or any derivative work thereof, for AI Training
+   without prior express written permission from Licensor. This restriction
+   applies to automated scrapers, dataset curators, model providers, and
+   downstream users alike. Nothing in this License restricts Licensor from
+   using the Software for Licensor's own internal research or systems.
 
-4. Trademarks, Brand & Original Assets Reserved
-   All rights in Mashiron Labs trade names, trademarks, logos, product names,
-   website designs, and original character/mascot artwork are strictly
-   reserved by Licensor.
+4. Conditions & Attribution
+   You must retain:
+   (a) all copyright, patent, trademark, and attribution notices from the
+       Software (including any NOTICE file); and
+   (b) a copy of this License in all copies or substantial portions of the
+       Software or derivative works.
+   If You modify the Software, You must include prominent notices stating that
+   You changed the files.
 
-5. Commercial Licensing
-   For commercial use, enterprise deployment, or commercial redistribution,
-   contact Mashiron Labs for a separate commercial license.
+5. Trademarks & Brand Assets Reserved
+   This License does not grant permission to use the trade names, trademarks,
+   service marks, logos, product names, or original character/mascot artwork
+   of Mashiron Labs (except as required for reasonable and customary attribution
+   under Section 4).
 
 6. License Updates & Superseding Terms
    Licensor reserves the right to modify, update, or replace this License at
@@ -60,8 +57,10 @@ Copyright (c) 2026 Mashiron Labs. All rights reserved.
    distributing the Software.
 
 7. Termination
-   Your rights under this License terminate automatically upon any breach of
-   Section 3 or failure to comply with a superseding license under Section 6.
+   Your rights under this License terminate automatically if You breach
+   Section 3 (Prohibition on Third-Party AI Training), fail to comply with a
+   superseding license under Section 6, or fail to cure any other material
+   breach within thirty (30) days of becoming aware of it.
 
 8. Disclaimer of Warranty & Limitation of Liability
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR

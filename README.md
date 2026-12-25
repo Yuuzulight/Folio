@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/Yuuzulight/Folio/actions/workflows/ci.yml"><img src="https://github.com/Yuuzulight/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Yuuzulight/Folio/releases/latest"><img src="https://img.shields.io/github/v/release/Yuuzulight/Folio" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Mashiron--NC--1.0-blue" alt="Mashiron-NC-1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Mashiron--1.0-blue" alt="Mashiron-1.0"></a>
 </p>
 
 <p align="center">
@@ -139,7 +139,8 @@ Building, running the tests, fuzzing, benchmarks and packing are described in [C
 
 ## Licence
 
-Folio is available under the [Mashiron License, Version 1.0 — Non-Commercial (Mashiron-NC-1.0)](LICENSE).
-For commercial use, contact Mashiron Labs for a separate licence.
+Folio is available under the [Mashiron License, Version 1.0 (Mashiron-1.0)](LICENSE).
+You can use Folio in your own projects, including commercial products, subject to the licence terms.
+Third-party AI training requires prior express written permission from Mashiron Labs.
 
 See [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
