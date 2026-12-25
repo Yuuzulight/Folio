@@ -10,6 +10,30 @@ namespace Folio.Scripting.Tests;
 
 public sealed class WebRtcTransportEventTests
 {
+    [Fact]
+    public void WindowsIceSocketBuffersBurstWhileReceivePumpIsDescheduled()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var receiver = new DirectIceTransport();
+        using var sender = new DirectIceTransport();
+        var destination = new IPEndPoint(IPAddress.Loopback, receiver.Bind().Port);
+        sender.Bind();
+        var packet = new byte[1200];
+        // Hold the receive pump until the sender finishes a burst.
+        for (var i = 0; i < 128; i++)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(packet, i);
+            sender.SendTo(packet, destination);
+        }
+        EndPoint source = new IPEndPoint(IPAddress.Any, 0);
+        var seen = new HashSet<int>();
+        for (var i = 0; i < 128; i++)
+        {
+            Assert.Equal(packet.Length, receiver.Receive(packet, 1_000_000, ref source));
+            Assert.True(seen.Add(BinaryPrimitives.ReadInt32BigEndian(packet)));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -180,16 +204,20 @@ public sealed class WebRtcTransportEventTests
                   .catch(function(e){error=String(e);});
                 """);
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            while (watch.Elapsed < TimeSpan.FromSeconds(10))
+            // SCTP can recover for 60 seconds per direction. Allow both legs and setup.
+            while (watch.Elapsed < TimeSpan.FromSeconds(130))
             {
-                engine.PerformMicrotaskCheckpoint(); loop.RunOneTurn();
-                if (engine.TryGetBufferSourceInfo(engine.Evaluate("reply"), out _)) break;
-                Thread.Sleep(5);
+                TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+                engine.PerformMicrotaskCheckpoint();
+                var busy = loop.RunOneTurn();
+                if (engine.Evaluate("error!=='' || (reply!==null && channel.bufferedAmount===0)").AsBoolean()) break;
+                if (!busy) Thread.Sleep(1);
             }
             Assert.Equal("", engine.Evaluate("error").AsString());
             var bytes = new byte[length];
             var state = engine.Evaluate("a.connectionState+':'+b.connectionState+':'+channel.readyState+':'+channel.bufferedAmount+':'+(received===null)+':'+(reply===null)+':ICE='+a.iceConnectionState+'/'+b.iceConnectionState+':signal='+a.signalingState+'/'+b.signalingState+':gather='+a.iceGatheringState+'/'+b.iceGatheringState").AsString();
             state += "; " + DomBindings.GetWebRtcDiagnostics(engine);
+            Assert.True(engine.Evaluate("channel.bufferedAmount===0").AsBoolean(), state);
             Assert.True(engine.TryCopyBufferSource(engine.Evaluate("received"), 0, bytes), state); Assert.Equal(expected, bytes);
             Assert.True(engine.TryCopyBufferSource(engine.Evaluate("reply"), 0, bytes), state); Assert.Equal(expected, bytes);
             engine.Evaluate("a.close();b.close();");
@@ -234,7 +262,7 @@ public sealed class WebRtcTransportEventTests
             {
                 engine.PerformMicrotaskCheckpoint();
                 loop.RunOneTurn();
-                if (engine.Evaluate("reply").AsString() == (binary ? "1,2,3" : "echo:real transport")) break;
+                if (engine.Evaluate("reply!=='' && channel.bufferedAmount===0 && lowEvents>0").AsBoolean()) break;
                 Thread.Sleep(10);
             }
             Assert.Equal("", engine.Evaluate("error").AsString());

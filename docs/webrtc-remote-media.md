@@ -90,6 +90,13 @@ I did not overclaim these:
   - Chrome to Folio video: at least 10 decoded frames, all the same size (at least 160x120), with real picture content (not black or flat) that changes over time, and the negotiated video codec is the one under test.
   - Folio to Chrome: the outbound 440 Hz tone is checked from Chrome's `inbound-rtp` stats: packets and samples received, `audioLevel` and mean energy above a floor, and the codec reported by Chrome is `audio/opus`. Chrome's `outbound-rtp` stats must also show the tested video codec with encoded frames at a real size.
   - Negative tests: the DTLS client rejects a ServerHello `use_srtp` with an unsupported profile and, separately, one with a malformed length, and the two failures carry different errors (`DtlsClientRejectsUnsupportedSrtpProfile`).
+- DTLS 1.2 negotiates ECDHE-ECDSA with AES-128-GCM/SHA-256 (preferred) or AES-256-GCM/SHA-384.
+  The choice affects the record keys, Finished transcript hash and exporter PRF. Media keys remain
+  128 bits. The server omits the SRTP extension and media keys without a compatible offer.
+- Epoch zero uses a 64-record duplicate window shared by handshake, alerts and ChangeCipherSpec.
+  These records are unauthenticated. A fresh ChangeCipherSpec after key derivation enables epoch one.
+  Connected peers accept only authenticated alerts. A fatal alert fails the transport and
+  close_notify closes it with a reciprocal alert. Renegotiation is unsupported.
 - **Only AEAD_AES_128_GCM** is offered in `use_srtp`. A peer that supports only the AES-CM/HMAC-SHA1 profiles cannot
   connect media (data channels are unaffected).
 - No MID header extension, no SSRC-less demux, no simulcast, no RTX/FEC, no congestion control or REMB. (Video NACK/PLI/FIR exist: see Remote video below. Audio has none.)

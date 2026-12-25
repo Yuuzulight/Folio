@@ -47,6 +47,10 @@ internal sealed class DirectIceTransport : IIceTransport
 
     public IPEndPoint Bind()
     {
+        // Windows can drop a burst of 1200-byte SCTP fragments while the receive
+        // thread is off CPU. Leave room for a 256 KiB message plus packet overhead.
+        if (OperatingSystem.IsWindows() && _socket.ReceiveBufferSize < 512 * 1024)
+            _socket.ReceiveBufferSize = 512 * 1024;
         _socket.Bind(new IPEndPoint(IPAddress.Any, 0));
         return (IPEndPoint)_socket.LocalEndPoint!;
     }

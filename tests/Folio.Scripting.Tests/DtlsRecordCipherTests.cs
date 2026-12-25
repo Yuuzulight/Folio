@@ -50,6 +50,26 @@ public sealed class DtlsRecordCipherTests
         Assert.Equal(4, delivered.Count);
     }
 
+    [Fact]
+    public void OnlyAuthenticatedFatalAlertTerminatesConnectedTransport()
+    {
+        using var transport = new DtlsTransport();
+        using var peer = new DtlsRecordCipher(new byte[16], new byte[4]);
+        SetField(transport, "_handshakeReader", new DtlsRecordCipher(new byte[16], new byte[4]));
+        SetField(transport, "<State>k__BackingField", "connected");
+        var changes = new List<string>();
+        transport.OnStateChanged += changes.Add;
+        var fatal = peer.Protect(21, 1, 1, [2, 40]);
+        var damaged = fatal.ToArray();
+        damaged[^1] ^= 1;
+        transport.ProcessIncomingDatagram(damaged);
+        Assert.Empty(changes);
+        transport.ProcessIncomingDatagram(fatal);
+        transport.ProcessIncomingDatagram(fatal);
+        Assert.Equal("failed", Assert.Single(changes));
+        Assert.Equal("failed", transport.State);
+    }
+
     private static void SetField(DtlsTransport target, string name, object value) =>
         typeof(DtlsTransport).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .SetValue(target, value);

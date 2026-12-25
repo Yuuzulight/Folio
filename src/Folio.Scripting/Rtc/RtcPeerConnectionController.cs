@@ -62,11 +62,7 @@ internal sealed class RtcPeerConnectionController : IDisposable
                 // ICE connected: initiate DTLS handshake
                 Dtls.StartHandshake();
             }
-            else if (state == "closed")
-            {
-                ConnectionState = "closed";
-                OnConnectionStateChange?.Invoke("closed");
-            }
+            else if (state == "closed") Shutdown("closed");
         };
 
         // Wire datagram flow: ICE <-> DTLS
@@ -80,7 +76,7 @@ internal sealed class RtcPeerConnectionController : IDisposable
 
         // Wire application data flow: DTLS <-> SCTP
         Dtls.OnApplicationDataReceived += bytes => Sctp.ProcessIncomingPacket(bytes);
-        Sctp.OnPacketToSend += bytes => Dtls.SendApplicationData(bytes);
+        Sctp.OnPacketToSend += bytes => Dtls.SendApplicationData(bytes, discardAfterShutdown: true);
 
         Dtls.OnStateChanged += state =>
         {
@@ -102,10 +98,9 @@ internal sealed class RtcPeerConnectionController : IDisposable
                 // Start SCTP association
                 Sctp.StartAssociation(Dtls.IsClient);
             }
-            else if (state == "closed")
+            else if (state is "closed" or "failed")
             {
-                ConnectionState = "closed";
-                OnConnectionStateChange?.Invoke("closed");
+                Shutdown(state);
             }
         };
 
@@ -425,20 +420,24 @@ internal sealed class RtcPeerConnectionController : IDisposable
 
     public void Close() => Dispose();
 
-    public void Dispose()
+    public void Dispose() => Shutdown("closed");
+
+    private void Shutdown(string terminal)
     {
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
-            ConnectionState = "closed";
+            ConnectionState = terminal;
             SignalingState = "closed";
         }
-        Ice.Dispose();
-        Dtls.Dispose();
+        // Claim shutdown once, then release each plane without the controller
+        // lock. Keep ICE available until the reciprocal alert has been sent.
+        Dtls.Close();
         Sctp.Dispose();
         Media.Dispose();
         Srtp?.Dispose();
-        OnConnectionStateChange?.Invoke("closed");
+        Ice.Dispose();
+        OnConnectionStateChange?.Invoke(terminal);
     }
 }
