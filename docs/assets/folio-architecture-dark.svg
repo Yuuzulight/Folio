@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 190" role="img" aria-labelledby="title desc">
+  <title id="title">Folio scripted page architecture</title>
+  <desc id="desc">The headless content host runs page code in a Windows AppContainer. The host brokers permitted network requests over IPC.</desc>
+  <rect width="760" height="190" fill="#0d1117"/>
+  <g stroke="#374556" fill="#161d26">
+    <rect x="4.5" y="8.5" width="236" height="173" rx="9"/>
+    <rect x="272.5" y="43.5" width="190" height="103" rx="9"/>
+    <rect x="494.5" y="8.5" width="261" height="80" rx="9"/>
+    <rect x="494.5" y="101.5" width="261" height="80" rx="9"/>
+    <path d="M20 80.5H225"/>
+  </g>
+  <g fill="none" stroke="#73dac7" stroke-width="1.5" stroke-linejoin="round">
+    <path d="M241 95H268m-5-5 5 5-5 5M463 95H478V49H490m-5-5 5 5-5 5M478 95V141H490m-5-5 5 5-5 5"/>
+  </g>
+  <g font-family="ui-monospace, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#b6c5d6">
+    <g fill="#73dac7" font-size="11" font-weight="bold" letter-spacing="1">
+      <text x="20" y="31">01 / PAGE RUNTIME</text>
+      <text x="288" y="67">02 / PROCESS IPC</text>
+      <text x="510" y="31">03 / ISOLATION</text>
+      <text x="510" y="124">04 / NETWORK GRANTS</text>
+    </g>
+    <g fill="#edf3fa" font-size="14" font-weight="bold">
+      <text x="20" y="57">HTML + CSS layout</text>
+      <text x="20" y="104">Folio JavaScript</text>
+      <text x="288" y="94">Headless ContentHost</text>
+      <text x="510" y="54">Windows AppContainer</text>
+      <text x="510" y="147">Hardened DTLS / WebRTC</text>
+    </g>
+    <text x="20" y="122">Jint engine (compatibility)</text>
+    <text x="20" y="146">Strict limits on memory,</text>
+    <text x="20" y="163">statements and run time</text>
+    <text x="288" y="115">Host brokers requests</text>
+    <text x="288" y="131">over standard pipes</text>
+    <text x="510" y="74">No shared station/desktop grants</text>
+    <text x="510" y="167">Allowlist HTTP loader</text>
+  </g>
+</svg>

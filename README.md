@@ -20,6 +20,18 @@
 </p>
 
 <p align="center">
+  <strong>.NET 10</strong> &middot; Headless PNG rendering &middot; WinForms control &middot; Sandboxed JavaScript on Windows
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/folio-architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/folio-architecture-light.svg">
+    <img src="docs/assets/folio-architecture-light.svg" width="760" alt="Folio lays out HTML and CSS and runs scripts with strict limits. Windows isolates the headless content process in an AppContainer. The host brokers permitted network access over IPC.">
+  </picture>
+</p>
+
+<p align="center">
   <img src="docs/assets/folio-hero.png" alt="A report page rendered by Folio: styled text, a table, a bar chart and a flowchart" width="760">
   <br>
   <sub>A page rendered by Folio itself on its own script engine: styled text and a table, a chart drawn by Folio's chart bridge, and a flowchart drawn by Folio's diagram renderer. Regenerate it with <code>dotnet run --project tests/Folio.RenderTests -c Release -- hero docs/assets/folio-hero.html docs/assets/folio-hero.png 1200</code>.</sub>
