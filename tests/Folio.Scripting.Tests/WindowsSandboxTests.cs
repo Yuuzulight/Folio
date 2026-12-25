@@ -1,4 +1,7 @@
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Net.Sockets;
 using System.Collections.Concurrent;
 using Folio;
@@ -10,6 +13,50 @@ namespace Folio.Scripting.Tests;
 [Collection("Content process round trips")]
 public sealed class WindowsSandboxTests
 {
+    [Fact(Skip = "Only supported on Windows.", SkipUnless = nameof(IsWindows))]
+    public void PackageGetsNoWindowStationOrDesktopAce()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var station = GetProcessWindowStation();
+        var desktop = GetThreadDesktop(GetCurrentThreadId());
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var frame = Path.Combine(directory.FullName, "frame");
+            File.WriteAllBytes(frame, []);
+            using var profile = AppContainerSecurity.Create(frame, frame, frame);
+            var sid = profile.Sid;
+            AssertNoGrant(station, sid);
+            AssertNoGrant(desktop, sid);
+            profile.Dispose();
+            AssertNoGrant(station, sid);
+            AssertNoGrant(desktop, sid);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void AssertNoGrant(IntPtr handle, SecurityIdentifier sid)
+    {
+        uint dacl = 4;
+        var buffer = new byte[65536 + 64];
+        if (!GetUserObjectSecurity(handle, ref dacl, buffer, buffer.Length, out _))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        var acl = new RawSecurityDescriptor(buffer, 0).DiscretionaryAcl;
+        Assert.NotNull(acl);
+        // Exact package mask zero, including READSCREEN, hooks, journaling,
+        // desktop switching and window creation. Reject inherit-only ACEs too.
+        var entries = acl.OfType<KnownAce>().Where(ace => ace.SecurityIdentifier == sid).ToArray();
+        Assert.Equal(0, entries.Aggregate(0, (mask, ace) => mask | ace.AccessMask));
+        Assert.Empty(entries);
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetUserObjectSecurity(IntPtr handle, ref uint info, [Out] byte[] descriptor, int length, out uint needed);
+
     [Fact(Skip = "Only supported on Windows.", SkipUnless = nameof(IsWindows))]
     public async Task ServiceWorkerCapabilityRowRunsThroughTheRealContentProcess()
     {

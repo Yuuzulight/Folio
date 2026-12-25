@@ -261,16 +261,14 @@ internal sealed class AppContainerSecurity : IDisposable
             GrantTraverse(sidObject, Path.GetDirectoryName(framePath)!, paths);
             GrantFile(sidObject, framePath, paths);
             SetLowIntegrityLabel(framePath);
-            GrantWindowObject(GetProcessWindowStation(), sidObject, 0x37F);
-            GrantWindowObject(GetThreadDesktop(GetCurrentThreadId()), sidObject, 0x1FF);
+            // Both workers are headless and communicate through explicit handles and files.
+            // Leave shared station and desktop DACLs untouched. No package ACE can persist or propagate.
             return new AppContainerSecurity(name, sid, sidObject, paths);
         }
         catch
         {
             if (sidObject is not null)
             {
-                RevokeWindowObject(GetProcessWindowStation(), sidObject);
-                RevokeWindowObject(GetThreadDesktop(GetCurrentThreadId()), sidObject);
                 foreach (var path in paths) TryRemove(sidObject, path);
             }
             var deleteResult = DeleteAppContainerProfile(name);
@@ -297,8 +295,6 @@ internal sealed class AppContainerSecurity : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        RevokeWindowObject(GetProcessWindowStation(), Sid);
-        RevokeWindowObject(GetThreadDesktop(GetCurrentThreadId()), Sid);
         foreach (var path in _aclPaths) TryRemove(Sid, path);
         if (AppContainerSid != IntPtr.Zero) FreeSid(AppContainerSid);
         var deleteResult = DeleteAppContainerProfile(_name);
@@ -391,84 +387,6 @@ internal sealed class AppContainerSecurity : IDisposable
         finally { LocalFree(descriptor); }
     }
 
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static void GrantWindowObject(IntPtr handle, SecurityIdentifier sid, uint accessMask)
-    {
-        const int SE_WINDOW_OBJECT = 7;
-        const uint DACL_SECURITY_INFORMATION = 0x00000004;
-        if (handle == IntPtr.Zero) return;
-        if (GetSecurityInfo(handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, out _, out _, out var pDacl, out _, out var pSD) != 0) return;
-        try
-        {
-            var len = (int)GetAclSize(pDacl);
-            if (len <= 0) return;
-            var aclBytes = new byte[len];
-            Marshal.Copy(pDacl, aclBytes, 0, len);
-            var rawAcl = new RawAcl(aclBytes, 0);
-            rawAcl.InsertAce(rawAcl.Count, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, (int)accessMask, sid, false, null));
-            var newAclBytes = new byte[rawAcl.BinaryLength];
-            rawAcl.GetBinaryForm(newAclBytes, 0);
-            var pNewAcl = Marshal.AllocHGlobal(newAclBytes.Length);
-            try
-            {
-                Marshal.Copy(newAclBytes, 0, pNewAcl, newAclBytes.Length);
-                SetSecurityInfo(handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, pNewAcl, IntPtr.Zero);
-            }
-            finally { Marshal.FreeHGlobal(pNewAcl); }
-        }
-        catch (Exception ex) { Trace.TraceWarning($"GrantWindowObject failed: {ex.Message}"); }
-        finally { LocalFree(pSD); }
-    }
-
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static void RevokeWindowObject(IntPtr handle, SecurityIdentifier sid)
-    {
-        const int SE_WINDOW_OBJECT = 7;
-        const uint DACL_SECURITY_INFORMATION = 0x00000004;
-        if (handle == IntPtr.Zero) return;
-        if (GetSecurityInfo(handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, out _, out _, out var pDacl, out _, out var pSD) != 0) return;
-        try
-        {
-            var len = (int)GetAclSize(pDacl);
-            if (len <= 0) return;
-            var aclBytes = new byte[len];
-            Marshal.Copy(pDacl, aclBytes, 0, len);
-            var rawAcl = new RawAcl(aclBytes, 0);
-            for (int i = rawAcl.Count - 1; i >= 0; i--)
-            {
-                if (rawAcl[i] is CommonAce commonAce && commonAce.SecurityIdentifier == sid)
-                    rawAcl.RemoveAce(i);
-            }
-            var newAclBytes = new byte[rawAcl.BinaryLength];
-            rawAcl.GetBinaryForm(newAclBytes, 0);
-            var pNewAcl = Marshal.AllocHGlobal(newAclBytes.Length);
-            try
-            {
-                Marshal.Copy(newAclBytes, 0, pNewAcl, newAclBytes.Length);
-                SetSecurityInfo(handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, pNewAcl, IntPtr.Zero);
-            }
-            finally { Marshal.FreeHGlobal(pNewAcl); }
-        }
-        catch (Exception ex) { Trace.TraceWarning($"RevokeWindowObject failed: {ex.Message}"); }
-        finally { LocalFree(pSD); }
-    }
-
-    private static uint GetAclSize(IntPtr pAcl)
-    {
-        if (pAcl == IntPtr.Zero) return 0;
-        GetAclInformation(pAcl, out var info, (uint)Marshal.SizeOf<AclSizeInformation>(), 2);
-        return info.AclBytesInUse;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct AclSizeInformation { public uint AceCount, AclBytesInUse, AclBytesFree; }
-
-    [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
-    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint threadId);
-    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
-    [DllImport("advapi32.dll", SetLastError = true)] private static extern uint GetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, out IntPtr pSidOwner, out IntPtr pSidGroup, out IntPtr pDacl, out IntPtr pSacl, out IntPtr pSecurityDescriptor);
-    [DllImport("advapi32.dll", SetLastError = true)] private static extern uint SetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, IntPtr pSidOwner, IntPtr pSidGroup, IntPtr pDacl, IntPtr pSacl);
-    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool GetAclInformation(IntPtr pAcl, out AclSizeInformation pAclInformation, uint nAclInformationLength, int aclInformationClass);
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)] private static extern int CreateAppContainerProfile(string name, string displayName, string description, IntPtr capabilities, uint count, out IntPtr sid);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)] private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
