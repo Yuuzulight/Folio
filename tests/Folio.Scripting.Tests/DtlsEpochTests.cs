@@ -21,7 +21,11 @@ public sealed class DtlsEpochTests
         server.StartHandshake();
         client.StartHandshake();
         server.ProcessIncomingDatagram(toServer.Dequeue());
-        while (toClient.TryDequeue(out var record)) client.ProcessIncomingDatagram(record);
+        // An ignored high-sequence warning must not age the lower flight out of the window.
+        byte[] warning = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 100, 0, 2, 1, 90];
+        client.ProcessIncomingDatagram(warning);
+        foreach (var record in toClient.Reverse()) client.ProcessIncomingDatagram(record);
+        toClient.Clear();
         while (toServer.Peek()[0] == 22 && toServer.Peek()[4] == 0)
             server.ProcessIncomingDatagram(toServer.Dequeue());
         var spec = toServer.Dequeue();
@@ -35,6 +39,7 @@ public sealed class DtlsEpochTests
         server.ProcessIncomingDatagram(stale);
         server.ProcessIncomingDatagram(finished);
         Assert.Equal("connecting", server.State);
+        server.ProcessIncomingDatagram(warning);
         server.ProcessIncomingDatagram(spec);
         server.ProcessIncomingDatagram(spec);
         server.ProcessIncomingDatagram(finished);

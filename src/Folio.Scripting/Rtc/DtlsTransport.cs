@@ -74,6 +74,28 @@ internal sealed class DtlsTransport : IDisposable
     private readonly List<byte> _handshakeMessages = [];
     private readonly object _gate = new();
     private bool _disposed;
+    private string? _terminalNotification;
+    private int _operationDepth;
+
+    // Datagram callbacks can re-enter DTLS synchronously. Only the outermost
+    // operation may notify the owner, after releasing the transport monitor.
+    private TransportScope EnterTransport()
+    {
+        Monitor.Enter(_gate);
+        _operationDepth++;
+        return new TransportScope(this);
+    }
+
+    private readonly struct TransportScope(DtlsTransport owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            var terminal = --owner._operationDepth == 0 ? owner._terminalNotification : null;
+            if (terminal is not null) owner._terminalNotification = null;
+            Monitor.Exit(owner._gate);
+            if (terminal is not null) owner.OnStateChanged?.Invoke(terminal);
+        }
+    }
     private readonly TimeProvider _clock;
     private readonly ITimer? _retryTimer;
     private readonly List<byte[]> _flight = [];
@@ -110,7 +132,7 @@ internal sealed class DtlsTransport : IDisposable
                 try { RetryDueFlight(); }
                 catch (Exception)
                 {
-                    lock (_gate) { StopFlight(); if (!_disposed) State = "failed"; }
+                    using (EnterTransport()) { StopFlight(); if (!_disposed) _terminalNotification = State = "failed"; }
                 }
             }, null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
     }
@@ -136,13 +158,13 @@ internal sealed class DtlsTransport : IDisposable
 
     internal void RetryDueFlight()
     {
-        lock (_gate)
+        using (EnterTransport())
         {
             if (_disposed || _flight.Count == 0 || _clock.GetUtcNow() < _nextRetry) return;
             if (_retryCount >= 6)
             {
                 StopFlight();
-                if (State == "connecting") { State = "failed"; OnStateChanged?.Invoke(State); }
+                if (State == "connecting") _terminalNotification = State = "failed";
                 return;
             }
             _retryCount++;
@@ -157,7 +179,7 @@ internal sealed class DtlsTransport : IDisposable
 
     public void StartHandshake()
     {
-        lock (_gate)
+        using (EnterTransport())
         {
             if (_disposed || State != "new") return;
             State = "connecting";
@@ -270,7 +292,7 @@ internal sealed class DtlsTransport : IDisposable
     public void ProcessIncomingDatagram(byte[] datagram)
     {
         ArgumentNullException.ThrowIfNull(datagram);
-        lock (_gate)
+        using (EnterTransport())
         {
             var offset = 0;
             while (offset < datagram.Length)
@@ -286,7 +308,7 @@ internal sealed class DtlsTransport : IDisposable
 
     private void ProcessIncomingRecord(ReadOnlySpan<byte> datagram)
     {
-        lock (_gate)
+        using (EnterTransport())
         {
             if (_disposed || State is "failed" or "closed" || datagram.Length < 13) return;
 
@@ -340,7 +362,7 @@ internal sealed class DtlsTransport : IDisposable
                         _handshakeReader.TryUnprotect(datagram, out var alert))
                         HandleAlert(alert);
                     else if (epoch == 0 && State == "connecting" && !_remoteCipherSpec &&
-                             payload.Length == 2 && _plaintext.Accepts(sequence))
+                             (payload is [2, _] or [1, 0]) && _plaintext.Accepts(sequence))
                     {
                         _plaintext.Mark(sequence);
                         HandleAlert(payload);
@@ -899,10 +921,14 @@ internal sealed class DtlsTransport : IDisposable
         return result;
     }
 
-    public void SendApplicationData(byte[] data)
+    public void SendApplicationData(byte[] data) => SendApplicationData(data, discardAfterShutdown: false);
+
+    // A packet already dequeued by SCTP may race a terminal alert.
+    internal void SendApplicationData(byte[] data, bool discardAfterShutdown)
     {
-        lock (_gate)
+        using (EnterTransport())
         {
+            if (discardAfterShutdown && (_disposed || State is "failed" or "closed")) return;
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (State != "connected" || _localEpoch != 1 || _handshakeWriter is null)
                 throw new InvalidOperationException("DTLS application data requires an authenticated connection.");
@@ -916,15 +942,14 @@ internal sealed class DtlsTransport : IDisposable
         if (alert is [2, _])
         {
             StopFlight();
-            State = "failed";
-            OnStateChanged?.Invoke(State);
+            _terminalNotification = State = "failed";
         }
         else if (alert is [1, 0]) Close();
     }
 
     public void Close()
     {
-        lock (_gate)
+        using (EnterTransport())
         {
             if (_disposed) return;
             try
@@ -941,15 +966,13 @@ internal sealed class DtlsTransport : IDisposable
 
     public void Dispose()
     {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            StopFlight();
-            _retryTimer?.Dispose();
-            _fragments.Dispose();
-            State = "closed";
-        }
+        using var scope = EnterTransport();
+        if (_disposed) return;
+        _disposed = true;
+        StopFlight();
+        _retryTimer?.Dispose();
+        _fragments.Dispose();
+        if (State != "failed") _terminalNotification = State = "closed";
         foreach (var secret in new[] { SrtpLocalMasterKey, SrtpRemoteMasterKey, SrtpLocalMasterSalt, SrtpRemoteMasterSalt, _masterSecret })
             if (secret is not null) CryptographicOperations.ZeroMemory(secret);
         _localEcdsa.Dispose();
@@ -958,6 +981,5 @@ internal sealed class DtlsTransport : IDisposable
         _remoteSigningKey?.Dispose();
         _handshakeWriter?.Dispose();
         _handshakeReader?.Dispose();
-        OnStateChanged?.Invoke("closed");
     }
 }
