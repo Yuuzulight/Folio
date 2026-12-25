@@ -26,11 +26,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0 # tools/pack.ps1 numbers the packages by the commit count
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           global-json-file: global.json
 
@@ -65,7 +65,7 @@ jobs:
       # Unicode conformance test files for the pinned version, cached per version and checksum file. Each file is
       # checked against tools/Folio.Gen/unicode-<version>.sha256 whether it came from the cache or the download.
       - name: Cache Unicode test files
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/unicode
           key: unicode-18.0.0-${{ hashFiles('tools/Folio.Gen/unicode-18.0.0.sha256') }}
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload independent browser transport evidence
         if: always() && matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rtc-browser-interop
           path: artifacts/rtc-interop
@@ -215,7 +215,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Upload JIT canvas frame times
         if: always() && matrix.os == 'windows-latest'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: canvas-frames-jit
           path: artifacts/canvas-frames-jit/
@@ -339,7 +339,7 @@ jobs:
       # Actual, expected and diff images of every failing or changed image test.
       - name: Upload package consumer evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: package-consumer-${{ matrix.os }}
           path: artifacts/consumer-smoke/
@@ -348,7 +348,7 @@ jobs:
       - name: Upload image test output
         id: render-output
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: render-output-${{ matrix.os }}
           path: tests/render-output/
@@ -379,7 +379,7 @@ jobs:
       # Inputs the fuzzer failed on; add them to tests/Folio.Fuzz/Regressions/<target>/ with the fix.
       - name: Upload fuzz failures
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fuzz-output-${{ matrix.os }}
           path: tests/fuzz-output/
@@ -395,8 +395,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           global-json-file: global.json
       - run: dotnet build Folio.slnx -c Release -p:FolioOracleHost=${{ matrix.engine == 'jint' }} -p:FolioWasmOracle=${{ matrix.engine == 'jint' }}

@@ -5,6 +5,27 @@ namespace Folio.Scripting.Tests;
 public class ScriptEngineLimitsAndInterruptTests
 {
     [Fact]
+    public void DefaultOptionsSetAllFourBudgets()
+    {
+        var limits = ScriptEngineOptions.Default.Limits;
+        Assert.Equal(TimeSpan.FromSeconds(15), limits.Timeout);
+        Assert.Equal(2_000_000, limits.MaxStatements);
+        Assert.Equal(256, limits.MaxRecursionDepth);
+        Assert.Equal(64L * 1024 * 1024, limits.MemoryLimitBytes);
+    }
+
+    [Theory]
+    [InlineData("Statements", "for (var i = 0; i < 2100000; i++) {}")]
+    [InlineData("Recursion", "function f(n) { if (n) f(n-1); } f(300);")]
+    [InlineData("Memory", "var buffer = new ArrayBuffer(70 * 1024 * 1024); buffer.byteLength;")]
+    public void ParameterlessEngineEnforcesBudgets(string limit, string script)
+    {
+        using var engine = new JintScriptEngine();
+        var error = Assert.Throws<ScriptLimitExceededException>(() => engine.Evaluate(script));
+        Assert.Equal(limit, error.LimitName);
+    }
+
+    [Fact]
     public void TimeoutLimitTerminatesInfiniteLoop()
     {
         var limits = new ScriptLimits
