@@ -65,30 +65,30 @@ public sealed class CdpBridgeTests
             using var socket = new ClientWebSocket();
             await socket.ConnectAsync(ws, token);
             var connection = new Connection(socket, token);
-            var attached = await connection.Command("Target.attachToTarget", new { targetId = id, flatten = true });
+            var attached = await connection.Command("Target.attachToTarget", new JsonObject { ["targetId"] = id, ["flatten"] = true });
             var session = attached["result"]!["sessionId"]!.ToString();
-            var eval = await connection.Command("Runtime.evaluate", new { expression = "6*7", returnByValue = true }, session);
+            var eval = await connection.Command("Runtime.evaluate", new JsonObject { ["expression"] = "6*7", ["returnByValue"] = true }, session);
             Assert.Equal(42, (int)eval["result"]!["result"]!["value"]!);
-            var result = await connection.Command("Runtime.callFunctionOn", new { functionDeclaration = "function(x){return x+2;}",
-                arguments = new[] { new { value = 8 } }, returnByValue = true }, session);
+            var result = await connection.Command("Runtime.callFunctionOn", new JsonObject { ["functionDeclaration"] = "function(x){return x+2;}",
+                ["arguments"] = new JsonArray(new JsonObject { ["value"] = 8 }), ["returnByValue"] = true }, session);
             Assert.Equal(10, (int)result["result"]!["result"]!["value"]!);
-            var selected = await connection.Command("DOM.querySelector", new { nodeId = 1, selector = "body" }, session);
+            var selected = await connection.Command("DOM.querySelector", new JsonObject { ["nodeId"] = 1, ["selector"] = "body" }, session);
             var nodeId = (int)selected["result"]!["nodeId"]!;
             Assert.True(nodeId > 1);
-            var html = await connection.Command("DOM.getOuterHTML", new { nodeId }, session);
+            var html = await connection.Command("DOM.getOuterHTML", new JsonObject { ["nodeId"] = nodeId }, session);
             Assert.Contains("body", html["result"]!["outerHTML"]!.ToString());
-            var refused = await connection.Command("Page.navigate", new { url = "http://127.0.0.1:1/" }, session);
+            var refused = await connection.Command("Page.navigate", new JsonObject { ["url"] = "http://127.0.0.1:1/" }, session);
             Assert.NotNull(refused["error"]);
-            var unknown = await connection.Command("Page.unsupported", new { }, session);
+            var unknown = await connection.Command("Page.unsupported", new JsonObject(), session);
             Assert.Equal(-32601, (int)unknown["error"]!["code"]!);
-            await connection.Command("Network.setCookie", new { name = "a", value = "b", url = "https://example.test/" }, session);
-            var cookies = await connection.Command("Storage.getCookies", new { });
+            await connection.Command("Network.setCookie", new JsonObject { ["name"] = "a", ["value"] = "b", ["url"] = "https://example.test/" }, session);
+            var cookies = await connection.Command("Storage.getCookies", new JsonObject());
             Assert.Equal("b", (string?)cookies["result"]!["cookies"]![0]!["value"]);
-            await connection.Command("Storage.clearCookies", new { });
-            Assert.Empty((await connection.Command("Storage.getCookies", new { }))["result"]!["cookies"]!.AsArray());
+            await connection.Command("Storage.clearCookies", new JsonObject());
+            Assert.Empty((await connection.Command("Storage.getCookies", new JsonObject()))["result"]!["cookies"]!.AsArray());
             await http.GetStringAsync("/json/close/" + id, token);
             Assert.Equal("[]", await http.GetStringAsync("/json", token));
-            await connection.Command("Browser.close", new { });
+            await connection.Command("Browser.close", new JsonObject());
             await host.WaitForExitAsync(token);
             Assert.Equal(0, host.ExitCode);
         }
@@ -102,10 +102,20 @@ public sealed class CdpBridgeTests
     {
         private int count;
         public List<JsonNode> Events { get; } = [];
-        public async Task<JsonNode> Command(string method, object args, string? sessionId = null)
+        public async Task<JsonNode> Command(string method, JsonObject args, string? sessionId = null)
         {
-            var data = JsonSerializer.SerializeToUtf8Bytes(new { id = ++count, method, @params = args, sessionId });
-            await socket.SendAsync(data.AsMemory(), WebSocketMessageType.Text, true, token);
+            var bufferWriter = new System.Buffers.ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(bufferWriter))
+            {
+                writer.WriteStartObject();
+                writer.WriteNumber("id", ++count);
+                writer.WriteString("method", method);
+                writer.WritePropertyName("params");
+                args.WriteTo(writer);
+                writer.WriteString("sessionId", sessionId);
+                writer.WriteEndObject();
+            }
+            await socket.SendAsync(bufferWriter.WrittenMemory, WebSocketMessageType.Text, true, token);
             var buffer = new byte[32768];
             while (true)
             {
@@ -128,22 +138,22 @@ public sealed class CdpBridgeTests
             using var first = new ClientWebSocket();
             await first.ConnectAsync(ws, token);
             var owner = new Connection(first, token);
-            var created = await owner.Command("Target.createBrowserContext", new { disposeOnDetach });
+            var created = await owner.Command("Target.createBrowserContext", new JsonObject { ["disposeOnDetach"] = disposeOnDetach });
             var browserContextId = created["result"]!["browserContextId"]!.ToString();
-            var target = await owner.Command("Target.createTarget", new { browserContextId, url = "about:blank" });
+            var target = await owner.Command("Target.createTarget", new JsonObject { ["browserContextId"] = browserContextId, ["url"] = "about:blank" });
             var targetId = target["result"]!["targetId"]!.ToString();
             await first.CloseAsync(WebSocketCloseStatus.NormalClosure, "", token);
 
             using var second = new ClientWebSocket();
             await second.ConnectAsync(ws, token);
             var peer = new Connection(second, token);
-            var contexts = await peer.Command("Target.getBrowserContexts", new { });
-            var targets = await peer.Command("Target.getTargets", new { });
+            var contexts = await peer.Command("Target.getBrowserContexts", new JsonObject());
+            var targets = await peer.Command("Target.getTargets", new JsonObject());
             Assert.Equal(!disposeOnDetach, contexts["result"]!["browserContextIds"]!.AsArray()
                 .Any(id => (string?)id == browserContextId));
             Assert.Equal(!disposeOnDetach, targets["result"]!["targetInfos"]!.AsArray()
                 .Any(info => (string?)info!["targetId"] == targetId));
-            await peer.Command("Browser.close", new { });
+            await peer.Command("Browser.close", new JsonObject());
         });
     }
 
@@ -157,25 +167,32 @@ public sealed class CdpBridgeTests
             using var socket = new ClientWebSocket();
             await socket.ConnectAsync(ws, token);
             var peer = new Connection(socket, token);
-            var created = await peer.Command("Target.createTarget", new { url = "about:blank" });
+            var created = await peer.Command("Target.createTarget", new JsonObject { ["url"] = "about:blank" });
             var targetId = created["result"]!["targetId"]!.ToString();
             async Task<string> Manual() => (await peer.Command("Target.attachToTarget",
-                new { targetId, flatten = true }))["result"]!["sessionId"]!.ToString();
+                new JsonObject { ["targetId"] = targetId, ["flatten"] = true }))["result"]!["sessionId"]!.ToString();
             var manual = manualFirst ? await Manual() : null;
             peer.Events.Clear();
-            await peer.Command("Target.setAutoAttach", new { autoAttach = true, flatten = true });
+            await peer.Command("Target.setAutoAttach", new JsonObject { ["autoAttach"] = true, ["flatten"] = true });
             var automatic = Assert.Single(peer.Events)["params"]!["sessionId"]!.ToString();
             manual ??= await Manual();
             Assert.NotEqual(manual, automatic);
             peer.Events.Clear();
-            await peer.Command("Target.setAutoAttach", new { autoAttach = false, flatten = true });
+            await peer.Command("Runtime.enable", new JsonObject(), manual);
+            Assert.Equal(2, peer.Events.Count);
+            Assert.All(peer.Events, e => Assert.Equal("Runtime.executionContextCreated", (string?)e["method"]));
+            Assert.True(JsonNode.DeepEquals(peer.Events[0]["params"], peer.Events[1]["params"]));
+            Assert.Contains(peer.Events, e => (string?)e["sessionId"] == manual);
+            Assert.Contains(peer.Events, e => (string?)e["sessionId"] == automatic);
+            peer.Events.Clear();
+            await peer.Command("Target.setAutoAttach", new JsonObject { ["autoAttach"] = false, ["flatten"] = true });
             var detached = Assert.Single(peer.Events);
             Assert.Equal("Target.detachedFromTarget", (string?)detached["method"]);
             Assert.Equal(automatic, (string?)detached["params"]!["sessionId"]);
             Assert.Equal(targetId, (string?)detached["params"]!["targetId"]);
-            Assert.NotNull((await peer.Command("Page.getFrameTree", new { }, automatic))["error"]);
-            Assert.NotNull((await peer.Command("Page.getFrameTree", new { }, manual))["result"]!["frameTree"]);
-            await peer.Command("Browser.close", new { });
+            Assert.NotNull((await peer.Command("Page.getFrameTree", new JsonObject(), automatic))["error"]);
+            Assert.NotNull((await peer.Command("Page.getFrameTree", new JsonObject(), manual))["result"]!["frameTree"]);
+            await peer.Command("Browser.close", new JsonObject());
         });
     }
 

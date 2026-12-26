@@ -98,17 +98,17 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
                 return;
             }
             await gate.WaitAsync();
-            object result;
+            JsonNode result;
             try
             {
                 switch (route)
                 {
                     case "/json/version":
-                        result = new Dictionary<string,string> { ["Browser"] = "Folio/1.0", ["Protocol-Version"] = "1.3",
+                        result = new JsonObject { ["Browser"] = "Folio/1.0", ["Protocol-Version"] = "1.3",
                             ["webSocketDebuggerUrl"] = endpoint + path };
                         break;
                     case "/json":
-                    case "/json/list": result = pages.Values.Select(p => p.Description).ToArray(); break;
+                    case "/json/list": result = new JsonArray(pages.Values.Select(p => p.Description).ToArray()); break;
                     case "/json/new" when req.HttpMethod is "PUT" or "GET":
                         result = (await Create("default", Uri.UnescapeDataString(req.Url.Query.TrimStart('?')))).Description;
                         break;
@@ -120,7 +120,7 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             }
             finally { gate.Release(); }
             res.ContentType = "application/json";
-            await res.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(result));
+            await res.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(result, CdpJson.Default.JsonNode));
         }
         catch (Exception e)
         {
@@ -152,23 +152,23 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             try
             {
                 var result = await Dispatch(method, msg["params"]?.AsObject() ?? new(), sid);
-                await Send(new { id, result, sessionId = sid });
+                await Send(new JsonObject { ["id"] = id, ["result"] = result, ["sessionId"] = sid });
                 if (method == "Browser.close") stop.Cancel();
             }
             catch (Exception ex)
             {
-                await Send(new { id, error = new { code = ex is NotSupportedException ? -32601 : -32000,
-                    message = ex.Message }, sessionId = sid });
+                await Send(new JsonObject { ["id"] = id, ["error"] = new JsonObject { ["code"] = ex is NotSupportedException ? -32601 : -32000,
+                    ["message"] = ex.Message }, ["sessionId"] = sid });
             }
             finally { gate.Release(); }
         }
     }
 
-    private Task Send(object value) => client!.SendAsync(new ArraySegment<byte>(JsonSerializer.SerializeToUtf8Bytes(value)),
+    private Task Send(JsonObject value) => client!.SendAsync(new ArraySegment<byte>(JsonSerializer.SerializeToUtf8Bytes(value, CdpJson.Default.JsonNode)),
         WebSocketMessageType.Text, true, default);
 
-    private Task Event(string method, object args, string? sessionId = null) =>
-        Send(new { method, @params = args, sessionId });
+    private Task Event(string method, JsonObject args, string? sessionId = null) =>
+        Send(new JsonObject { ["method"] = method, ["params"] = args.Parent == null ? args : args.DeepClone(), ["sessionId"] = sessionId });
 
     private async Task<CdpPage> Create(string context, string url)
     {
@@ -176,7 +176,7 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
         try { await page.Load(url); }
         catch { await page.DisposeAsync(); throw; }
         pages.Add(page.Id, page);
-        if (discover) await Event("Target.targetCreated", new { targetInfo = page.Info });
+        if (discover) await Event("Target.targetCreated", new JsonObject { ["targetInfo"] = page.Info });
         if (auto) await Attach(page);
         return page;
     }
@@ -189,59 +189,59 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
         detachOwners.Remove(context);
     }
 
-    private async Task<object> Attach(CdpPage page, bool automatic = true)
+    private async Task<JsonObject> Attach(CdpPage page, bool automatic = true)
     {
-        if (automatic && page.Sessions.ContainsValue(true)) return new { };
+        if (automatic && page.Sessions.ContainsValue(true)) return new JsonObject();
         var sessionId = Guid.NewGuid().ToString("N");
         page.Sessions.Add(sessionId, automatic);
-        await Event("Target.attachedToTarget", new { sessionId, targetInfo = page.Info, waitingForDebugger = false });
-        return new { sessionId };
+        await Event("Target.attachedToTarget", new JsonObject { ["sessionId"] = sessionId, ["targetInfo"] = page.Info, ["waitingForDebugger"] = false });
+        return new JsonObject { ["sessionId"] = sessionId };
     }
 
     private async Task Detach(CdpPage page, string sessionId)
     {
         page.Sessions.Remove(sessionId);
-        await Event("Target.detachedFromTarget", new { sessionId, targetId = page.Id });
+        await Event("Target.detachedFromTarget", new JsonObject { ["sessionId"] = sessionId, ["targetId"] = page.Id });
     }
 
-    private async Task<object> Close(string targetId)
+    private async Task<JsonObject> Close(string targetId)
     {
-        if (!pages.Remove(targetId, out var page)) return new { success = false };
+        if (!pages.Remove(targetId, out var page)) return new JsonObject { ["success"] = false };
         await page.DisposeAsync();
         foreach (var session in page.Sessions.Keys.ToArray()) await Detach(page, session);
-        if (discover) await Event("Target.targetDestroyed", new { targetId });
-        return new { success = true };
+        if (discover) await Event("Target.targetDestroyed", new JsonObject { ["targetId"] = targetId });
+        return new JsonObject { ["success"] = true };
     }
 
-    private async Task<object> Dispatch(string method, JsonObject p, string? sid)
+    private async Task<JsonObject> Dispatch(string method, JsonObject p, string? sid)
     {
         var context = (string?)p["browserContextId"] ?? "default";
         var target = (string?)p["targetId"];
         var page = sid == null ? null : pages.Values.First(x => x.Sessions.ContainsKey(sid));
         switch (method)
         {
-            case "Browser.getWindowForTarget": return new { windowId = 1, bounds = new { windowState = "normal" } };
-            case "Browser.getVersion": return new { protocolVersion = "1.3", product = "Folio/1.0",
-                revision = "Folio", userAgent = "Folio/1.0", jsVersion = "Folio" };
+            case "Browser.getWindowForTarget": return new JsonObject { ["windowId"] = 1, ["bounds"] = new JsonObject { ["windowState"] = "normal" } };
+            case "Browser.getVersion": return new JsonObject { ["protocolVersion"] = "1.3", ["product"] = "Folio/1.0",
+                ["revision"] = "Folio", ["userAgent"] = "Folio/1.0", ["jsVersion"] = "Folio" };
             case "Browser.close": case "Browser.setDownloadBehavior": case "Browser.setDockTile": case "Browser.setWindowBounds": break;
-            case "Target.getBrowserContexts": return new { browserContextIds = contexts.Keys.Where(k => k != "default") };
+            case "Target.getBrowserContexts": return new JsonObject { ["browserContextIds"] = new JsonArray(contexts.Keys.Where(k => k != "default").Select(k => JsonValue.Create(k)).ToArray()) };
             case "Target.createBrowserContext":
                 var browserContextId = Guid.NewGuid().ToString("N");
                 var disposeOnDetach = (bool?)p["disposeOnDetach"] ?? false;
                 contexts.Add(browserContextId, new());
                 if (disposeOnDetach) detachOwners.Add(browserContextId, client!);
-                return new { browserContextId };
+                return new JsonObject { ["browserContextId"] = browserContextId };
             case "Target.disposeBrowserContext":
                 await DisposeContext(context);
                 break;
-            case "Target.createTarget": return new { targetId = (await Create(context, (string?)p["url"] ?? "")).Id };
+            case "Target.createTarget": return new JsonObject { ["targetId"] = (await Create(context, (string?)p["url"] ?? "")).Id };
             case "Page.close": case "Target.closeTarget": return await Close(target ?? page!.Id);
-            case "Target.getTargets": return new { targetInfos = pages.Values.Select(x => x.Info) };
-            case "Target.getTargetInfo": return new { targetInfo = target != null ? pages[target].Info :
-                page?.Info ?? (object)new { targetId = "browser", type = "browser", title = "", url = "", attached = true } };
+            case "Target.getTargets": return new JsonObject { ["targetInfos"] = new JsonArray(pages.Values.Select(x => x.Info).ToArray()) };
+            case "Target.getTargetInfo": return new JsonObject { ["targetInfo"] = target != null ? pages[target].Info :
+                page?.Info ?? new JsonObject { ["targetId"] = "browser", ["type"] = "browser", ["title"] = "", ["url"] = "", ["attached"] = true } };
             case "Target.setDiscoverTargets":
                 discover = (bool)p["discover"]!;
-                if (discover) foreach (var item in pages.Values) await Event("Target.targetCreated", new { targetInfo = item.Info });
+                if (discover) foreach (var item in pages.Values) await Event("Target.targetCreated", new JsonObject { ["targetInfo"] = item.Info });
                 break;
             case "Target.setAutoAttach":
                 if (page != null) break;
@@ -266,36 +266,39 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             default:
                 if (page == null) throw new NotSupportedException(method);
                 var result = await page.Command(method, p);
-                if (discover && method == "Page.navigate") await Event("Target.targetInfoChanged", new { targetInfo = page.Info });
+                if (discover && method == "Page.navigate") await Event("Target.targetInfoChanged", new JsonObject { ["targetInfo"] = page.Info });
                 return result;
         }
-        return new { };
+        return new JsonObject();
     }
 
-    private static object Cookies(BrokerMemoryStorage store, string method, JsonObject p, string? url)
+    private static JsonObject Cookies(BrokerMemoryStorage store, string method, JsonObject p, string? url)
     {
         if (method.Contains(".clear", StringComparison.Ordinal))
         {
             foreach (var key in store.Keys(CookieJar.KeyPrefix).ToArray()) store.Delete(key);
-            return new { };
+            return new JsonObject();
         }
         if (method.Contains(".set", StringComparison.Ordinal))
         {
             foreach (var cookie in p["cookies"]?.AsArray() ?? new JsonArray(p.DeepClone()))
             {
                 Uri.TryCreate((string?)cookie!["url"] ?? url, UriKind.Absolute, out var uri);
-                var parsed = CookieJar.ParseJsonArray(JsonSerializer.SerializeToElement(new[] { cookie }), uri);
+                var parsed = CookieJar.ParseJsonArray(JsonSerializer.SerializeToElement(new JsonArray(cookie?.DeepClone()), CdpJson.Default.JsonNode), uri);
                 if (parsed.Count == 0) throw new ArgumentException("Invalid cookie");
                 CookieJar.UpsertCookies(store, "", parsed, uri);
             }
-            return new { success = true };
+            return new JsonObject { ["success"] = true };
         }
         var all = method == "Network.getCookies"
             ? (p["urls"]?.AsArray() ?? new JsonArray(JsonValue.Create(url))).SelectMany(u =>
                 CookieJar.GetMatchingCookies(store, "", new Uri(u!.ToString()), true)).Distinct()
             : CookieJar.GetAllCookies(store, "");
-        return new { cookies = all.Select(c => new { name = c.Name, value = c.Value, domain = c.Domain,
-            path = c.Path, expires = c.ExpiresUnixSeconds ?? -1, session = c.ExpiresUnixSeconds == null,
-            secure = c.Secure, httpOnly = c.HttpOnly, sameSite = c.SameSite ?? "Lax", size = c.Name.Length + c.Value.Length }) };
+        return new JsonObject { ["cookies"] = new JsonArray(all.Select(c => new JsonObject { ["name"] = c.Name, ["value"] = c.Value, ["domain"] = c.Domain,
+            ["path"] = c.Path, ["expires"] = c.ExpiresUnixSeconds ?? -1, ["session"] = c.ExpiresUnixSeconds == null,
+            ["secure"] = c.Secure, ["httpOnly"] = c.HttpOnly, ["sameSite"] = c.SameSite ?? "Lax", ["size"] = c.Name.Length + c.Value.Length }).ToArray()) };
     }
 }
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(JsonNode))]
+internal partial class CdpJson : System.Text.Json.Serialization.JsonSerializerContext;

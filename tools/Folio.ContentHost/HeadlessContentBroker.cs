@@ -195,8 +195,8 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private readonly IArtifactStorage _storage;
     private readonly bool _webGl;
     internal Dictionary<string, string> ExtraHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    internal Task<object> Command(string operation, object payload) =>
-        DispatchAsync(default, false, operation, JsonSerializer.SerializeToElement(payload), CancellationToken.None);
+    internal Task<object> Command(string operation, JsonObject payload) =>
+        DispatchAsync(default, false, operation, JsonSerializer.SerializeToElement(payload, CdpJson.Default.JsonNode), CancellationToken.None);
     private readonly List<BrokerInterceptionRule> _interceptionRules = [];
     private readonly object _interceptionLock = new();
     private readonly List<TaskCompletionSource> _idleWaiters = [];
