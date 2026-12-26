@@ -4,6 +4,11 @@ using Folio.Scripting.Native;
 using Folio.ContentHost;
 
 // Dispatch before creating DOM, frame stores, script engines or content-session state.
+if (args.Any(a => a.StartsWith("--remote-debugging-port=", StringComparison.Ordinal)))
+{
+    await CdpServer.RunAsync(args);
+    return;
+}
 if (args.Length >= 1 && args[0].Equals("--broker", StringComparison.OrdinalIgnoreCase))
 {
     var parentArgs = args.Skip(1).Where(argument => argument.StartsWith("--arcana-parent-pid=", StringComparison.Ordinal)).ToArray();

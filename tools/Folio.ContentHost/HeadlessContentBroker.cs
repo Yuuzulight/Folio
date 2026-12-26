@@ -192,7 +192,11 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private readonly bool _streamEvents;
     private readonly IReadOnlyList<AllowedOrigin> _allowedOrigins;
     private readonly string _referencePrefix = "folio-" + Guid.NewGuid().ToString("N")[..12] + "-e";
-    private readonly IArtifactStorage _storage = new BrokerMemoryStorage(Environment.GetEnvironmentVariable("FOLIO_STORAGE_PATH"));
+    private readonly IArtifactStorage _storage;
+    private readonly bool _webGl;
+    internal Dictionary<string, string> ExtraHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Task<object> Command(string operation, object payload) =>
+        DispatchAsync(default, false, operation, JsonSerializer.SerializeToElement(payload), CancellationToken.None);
     private readonly List<BrokerInterceptionRule> _interceptionRules = [];
     private readonly object _interceptionLock = new();
     private readonly List<TaskCompletionSource> _idleWaiters = [];
@@ -217,10 +221,12 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private bool _closed;
     private bool _disposed;
 
-    public HeadlessContentBroker(int parentPid, IEnumerable<string>? allowedOrigins = null, bool allowPrivateNetwork = false, bool streamEvents = false)
+    public HeadlessContentBroker(int parentPid, IEnumerable<string>? allowedOrigins = null, bool allowPrivateNetwork = false, bool streamEvents = false, IArtifactStorage? storage = null)
     {
-        if (parentPid <= 0 || parentPid == Environment.ProcessId)
+        if (storage is null && (parentPid <= 0 || parentPid == Environment.ProcessId))
             throw new ArgumentOutOfRangeException(nameof(parentPid), "The Arcana parent process ID must be a different positive process ID.");
+        _webGl = storage is null; // The embedded CDP mode uses CPU rendering only.
+        _storage = storage ?? new BrokerMemoryStorage(Environment.GetEnvironmentVariable("FOLIO_STORAGE_PATH"));
         _parentPid = parentPid;
         _allowPrivateNetwork = allowPrivateNetwork;
         _streamEvents = streamEvents;
@@ -924,10 +930,10 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
     private static int ParseClickCount(JsonElement request)
         => request.TryGetProperty("clickCount", out var prop) && prop.TryGetInt32(out var count) ? Math.Clamp(count, 1, 3) : 1;
 
-    private static JsonObject CreateCapabilitiesObject() => new()
+    private JsonObject CreateCapabilitiesObject() => new()
     {
         ["iframes"] = true,
-        ["webGl"] = true,
+        ["webGl"] = _webGl,
         ["workers"] = true,
         ["webAssembly"] = true
     };
@@ -1063,6 +1069,9 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
                 using var req = new HttpRequestMessage(currentMethod, currentUri);
                 req.Headers.UserAgent.ParseAdd("Folio/1.0");
                 req.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                if (currentUri.Authority == requestedUrl.Authority && currentUri.Scheme == requestedUrl.Scheme)
+                    foreach (var header in ExtraHeaders)
+                        req.Headers.Add(header.Key, header.Value);
                 var cookieHeader = CookieJar.BuildCookieHeader(_storage, "", currentUri);
                 if (!string.IsNullOrEmpty(cookieHeader))
                     req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
@@ -1211,7 +1220,7 @@ internal sealed class HeadlessContentBroker : IAsyncDisposable
            host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
            host.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
 
-    private static AllowedOrigin ParseAllowedOrigin(string value, bool allowPrivateNetwork)
+    internal static AllowedOrigin ParseAllowedOrigin(string value, bool allowPrivateNetwork)
     {
         if (value.Equals("https://*", StringComparison.OrdinalIgnoreCase))
             return new AllowedOrigin("https://*", ResourceKind.Document, ResourceKind.Stylesheet, ResourceKind.Script,
