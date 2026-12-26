@@ -15,6 +15,7 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
     private readonly SemaphoreSlim gate = new(1);
     private readonly CancellationTokenSource stop = new();
     private readonly string path = "/devtools/browser/" + Guid.NewGuid();
+    private readonly Dictionary<string, WebSocket> detachOwners = [];
     private WebSocket? client;
     private bool discover, auto;
     private string endpoint = "";
@@ -78,10 +79,21 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
                 finally
                 {
                     await gate.WaitAsync();
-                    discover = auto = false;
-                    foreach (var page in pages.Values) page.Session = null;
-                    client = null;
-                    gate.Release();
+                    try
+                    {
+                        discover = auto = false;
+                        foreach (var page in pages.Values) page.Sessions.Clear();
+                        foreach (var id in detachOwners.Where(entry => entry.Value == socket).Select(entry => entry.Key).ToArray())
+                            await DisposeContext(id);
+                    }
+                    finally
+                    {
+                        client = null;
+                        gate.Release();
+                    }
+                    // A completed close handshake is a safe point for immediate reconnect.
+                    if (socket.State == WebSocketState.CloseReceived)
+                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", default);
                 }
                 return;
             }
@@ -128,11 +140,7 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             do
             {
                 part = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), default);
-                if (part.MessageType == WebSocketMessageType.Close)
-                {
-                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", default);
-                    return;
-                }
+                if (part.MessageType == WebSocketMessageType.Close) return;
                 if (data.Length + part.Count > 8388608) return;
                 data.Write(buffer, 0, part.Count);
             } while (!part.EndOfMessage);
@@ -173,21 +181,34 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
         return page;
     }
 
-    private async Task<object> Attach(CdpPage page)
+    private async Task DisposeContext(string context)
     {
-        if (page.Session == null)
-        {
-            page.Session = Guid.NewGuid().ToString("N");
-            await Event("Target.attachedToTarget", new { sessionId = page.Session, targetInfo = page.Info, waitingForDebugger = false });
-        }
-        return new { sessionId = page.Session };
+        if (context == "default") throw new ArgumentException("Default context");
+        foreach (var item in pages.Values.Where(x => x.Context == context).ToArray()) await Close(item.Id);
+        contexts.Remove(context);
+        detachOwners.Remove(context);
+    }
+
+    private async Task<object> Attach(CdpPage page, bool automatic = true)
+    {
+        if (automatic && page.Sessions.ContainsValue(true)) return new { };
+        var sessionId = Guid.NewGuid().ToString("N");
+        page.Sessions.Add(sessionId, automatic);
+        await Event("Target.attachedToTarget", new { sessionId, targetInfo = page.Info, waitingForDebugger = false });
+        return new { sessionId };
+    }
+
+    private async Task Detach(CdpPage page, string sessionId)
+    {
+        page.Sessions.Remove(sessionId);
+        await Event("Target.detachedFromTarget", new { sessionId, targetId = page.Id });
     }
 
     private async Task<object> Close(string targetId)
     {
         if (!pages.Remove(targetId, out var page)) return new { success = false };
         await page.DisposeAsync();
-        if (page.Session != null) await Event("Target.detachedFromTarget", new { sessionId = page.Session, targetId });
+        foreach (var session in page.Sessions.Keys.ToArray()) await Detach(page, session);
         if (discover) await Event("Target.targetDestroyed", new { targetId });
         return new { success = true };
     }
@@ -196,7 +217,7 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
     {
         var context = (string?)p["browserContextId"] ?? "default";
         var target = (string?)p["targetId"];
-        var page = sid == null ? null : pages.Values.First(x => x.Session == sid);
+        var page = sid == null ? null : pages.Values.First(x => x.Sessions.ContainsKey(sid));
         switch (method)
         {
             case "Browser.getWindowForTarget": return new { windowId = 1, bounds = new { windowState = "normal" } };
@@ -206,12 +227,12 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             case "Target.getBrowserContexts": return new { browserContextIds = contexts.Keys.Where(k => k != "default") };
             case "Target.createBrowserContext":
                 var browserContextId = Guid.NewGuid().ToString("N");
+                var disposeOnDetach = (bool?)p["disposeOnDetach"] ?? false;
                 contexts.Add(browserContextId, new());
+                if (disposeOnDetach) detachOwners.Add(browserContextId, client!);
                 return new { browserContextId };
             case "Target.disposeBrowserContext":
-                if (context == "default") throw new ArgumentException("Default context");
-                foreach (var item in pages.Values.Where(x => x.Context == context).ToArray()) await Close(item.Id);
-                contexts.Remove(context);
+                await DisposeContext(context);
                 break;
             case "Target.createTarget": return new { targetId = (await Create(context, (string?)p["url"] ?? "")).Id };
             case "Page.close": case "Target.closeTarget": return await Close(target ?? page!.Id);
@@ -225,13 +246,17 @@ internal sealed class CdpServer(string[] origins, bool allowPrivate)
             case "Target.setAutoAttach":
                 if (page != null) break;
                 auto = (bool)p["autoAttach"]!;
-                if (auto) foreach (var item in pages.Values) await Attach(item);
+                foreach (var item in pages.Values)
+                {
+                    if (auto) await Attach(item);
+                    else foreach (var attachment in item.Sessions.Where(pair => pair.Value).ToArray())
+                        await Detach(item, attachment.Key);
+                }
                 break;
-            case "Target.attachToTarget": return await Attach(pages[target!]);
+            case "Target.attachToTarget": return await Attach(pages[target!], automatic: false);
             case "Target.detachFromTarget":
-                var attached = pages.Values.First(x => x.Session == (string?)p["sessionId"]);
-                await Event("Target.detachedFromTarget", new { sessionId = attached.Session, targetId = attached.Id });
-                attached.Session = null;
+                var session = p["sessionId"]!.ToString();
+                await Detach(pages.Values.First(x => x.Sessions.ContainsKey(session)), session);
                 break;
             case "Target.activateTarget": break;
             case "Storage.getCookies": case "Network.getCookies": case "Network.getAllCookies":

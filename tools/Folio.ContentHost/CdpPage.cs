@@ -9,11 +9,11 @@ internal sealed class CdpPage(string context, HeadlessContentBroker broker,
 {
     public string Context => context;
     public string Id { get; } = Guid.NewGuid().ToString("N");
-    public string? Session { get; set; }
+    public Dictionary<string, bool> Sessions { get; } = []; // session ID -> automatic attachment
     public string Url { get; private set; } = "about:blank";
     public object Description => new { id = Id, type = "page", title = Url, url = Url };
     public object Info => new { targetId = Id, type = "page", title = Url, url = Url,
-        attached = Session != null, browserContextId = context, canAccessOpener = false };
+        attached = Sessions.Count != 0, browserContextId = context, canAccessOpener = false };
     private string loader = "";
     private int width = 1280, height = 720, execution, nextHandle;
     private readonly Dictionary<int,string> nodes = new() { [1] = "document" };
@@ -23,7 +23,10 @@ internal sealed class CdpPage(string context, HeadlessContentBroker broker,
     private readonly string registry = "__cdp" + Guid.NewGuid().ToString("N");
     private object Frame => new { id = Id, loaderId = loader, url = Url, mimeType = "text/html",
         securityOrigin = new Uri(Url).GetLeftPart(UriPartial.Authority), domainAndRegistry = "", secureContextType = "InsecureScheme" };
-    private Task Event(string method, object args) => emit(method, args, Session);
+    private async Task Event(string method, object args)
+    {
+        foreach (var session in Sessions.Keys) await emit(method, args, session);
+    }
     private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
     public ValueTask DisposeAsync() => broker.DisposeAsync();
 
