@@ -92,7 +92,7 @@ The host runs scripts out of process with resource limits. Enabling scripts does
 
 ## Release and main
 
-The examples above target [1.0.0](docs/releases/1.0.0.md). Its built-in bridge covers bar and line charts and its diagram renderer covers flowcharts. The expanded coverage below, the H.264 build switch and the [experimental CDP bridge](tools/Folio.CdpBench/README.md) are on main. The bridge accepts one controlling connection and serial commands for a limited Playwright or Puppeteer workflow. Full locator automation and asynchronous evaluation are outside that subset.
+The examples above target [1.0.0](docs/releases/1.0.0.md). Its built-in bridge covers bar and line charts. [The 1.0.0 diagram renderer](https://github.com/Yuuzulight/Folio/blob/v1.0.0/src/Folio.Diagrams/DiagramRenderer.cs#L81-L108) already handles all eight families listed below. Expanded chart support, improved diagram layout and styling, the H.264 build switch and the [experimental CDP bridge](tools/Folio.CdpBench/README.md) are on main. The bridge accepts one controlling connection and serial commands for a limited Playwright or Puppeteer workflow. Full locator automation and asynchronous evaluation are outside that subset.
 
 For source builds, follow [CONTRIBUTING.md](CONTRIBUTING.md) and the SDK selection in [global.json](global.json). Skia and Jint are separate comparison projects. The default renderer and script host use Folio's own engines.
 
@@ -126,12 +126,12 @@ This table describes main. Support applies to the tested examples and library ve
 | Interactive control (hover, clicks, scroll, selection, resize) | Supported | Windows. |
 | Scripting | Supported | Folio's own JavaScript engine in a sandboxed process. React 18.3.1 with Babel, Twind, D3 7.9.0 and Phaser 3.90.0 are tested. Chart.js and Mermaid are not run as libraries: a page that loads Chart.js is drawn by Folio's chart bridge, and Mermaid blocks by Folio's diagram renderer. See the rows below. |
 | Charts | Partial | A subset of Chart.js 4 for bar, line, pie and doughnut charts: dataset colours, several datasets, stacking, horizontal bars, legend and title, round axis ticks, min, max and grace, and tension, fill and dash on lines. Layout was matched to Chart.js. Other chart types are not drawn and raise a diagnostic. |
-| Diagrams | Partial | Mermaid-style flowcharts (LR, RL, TD, BT, subgraphs, labelled edges), sequence, class, state, ER, pie, timeline and Gantt diagrams, laid out and styled by `Folio.Diagrams`. Class and ER relationships use plain arrows. |
+| Diagrams | Partial | Since 1.0.0, `Folio.Diagrams` renders Mermaid-style flowcharts, sequence, class, state, ER, pie, timeline and Gantt diagrams. Main adds layered flowchart layout, orthogonal edge routing and content-sized canvases. Class and ER relationships use plain arrows. |
 | Canvas 2D | Supported | |
 | WebRTC | Supported, with limits | Data channels, Opus, VP8 and H.264 receive, through a host-mediated transport. Interop was checked with Chrome only; sent video is VP8 key frames only. See the [release notes](docs/releases/1.0.0.md#known-limits). |
 | WebAssembly, WebGL, workers, media, camera and microphone | Partial | Available when the host grants them; coverage is the tested corpus. Capture needs a host-supplied provider. |
 | Iframes | Partial | Implemented, but not yet promoted to the production feature set; artifacts that use them fall back. |
-| Service workers | Not supported | Denied. |
+| Service workers | Experimental | Denied by default. A host can opt in by setting `FeatureCapabilities.ServiceWorkers` to `true` in `FolioOptions.Capabilities`. |
 | Browser navigation UI, address bar, extensions, profiles | Not supported | Out of scope. |
 
 The [consumer readiness audit](docs/consumer-readiness-audit.md) and [feature capabilities](docs/feature-capabilities.md) have the detail, and the [release notes](docs/releases/1.0.0.md#known-limits) list the known limits.
