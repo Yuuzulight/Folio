@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A lightweight HTML/CSS rendering engine for .NET, written from scratch in C#.
+  Render HTML and CSS to PNG or embed interactive previews in Windows Forms with C#.
 </p>
 
 <p align="center">
@@ -23,6 +23,79 @@
   <strong>.NET 10</strong> &middot; Headless PNG rendering &middot; WinForms control &middot; Sandboxed JavaScript on Windows
 </p>
 
+## Choose a rendering path
+
+Folio turns an HTML string and its CSS into a PNG or an interactive document inside a .NET 10 application. Use it for single-file reports, dashboards and generated HTML previews. Your application owns the window, resource access and document lifecycle. Folio has no browser chrome, extensions or browsing profile UI.
+
+| Goal | Entry point | Platform |
+|---|---|---|
+| Save a report as a full-page PNG | `Folio.Rendering.HeadlessRenderer.RenderPng` | Windows or Linux, no script execution |
+| Display a selectable, scrollable document | `Folio.WinForms.FolioView.LoadHtml` | Windows Forms, scripts disabled by default |
+| Run page JavaScript in the control | `ScriptingPolicy.ContentProcess` plus the standalone host | Windows AppContainer, win-x64 host supplied with v1.0.0 |
+
+[Mana's artifact viewer](https://github.com/Yuuzulight/Mana/blob/1073c9f455085d68dda9c6ab02a371c5208cfbaa/windows-native-launcher/ArtifactViewerForm.cs#L332) loads generated HTML into a FolioView and [enables scripting only when it finds the host](https://github.com/Yuuzulight/Mana/blob/1073c9f455085d68dda9c6ab02a371c5208cfbaa/windows-native-launcher/ArtifactViewerForm.cs#L438). Its [launcher pins 1.0.0](https://github.com/Yuuzulight/Mana/blob/1073c9f455085d68dda9c6ab02a371c5208cfbaa/windows-native-launcher/ManaNativeLauncher.csproj#L138-L139). [Arcana](https://github.com/Yuuzulight/Arcana/blob/fd0a07dc53621e63dd3a4dd507b3982b43a05bd3/src/Arcana.Runtime/FolioBrowserBackend.cs#L12-L13) provides browser automation and can opt into Folio's headless broker. Neither project is required to embed Folio.
+
+## Install the latest release
+
+Use the .NET 10 SDK and GitHub CLI. From an existing project directory, download the four packages from [v1.0.0](https://github.com/Yuuzulight/Folio/releases/tag/v1.0.0) and compare their SHA-256 hashes with the downloaded manifest before adding the local feed.
+
+```powershell
+gh release download v1.0.0 --repo Yuuzulight/Folio --pattern "*.nupkg" --pattern SHA256SUMS.txt --dir folio-feed
+Get-FileHash ./folio-feed/*.nupkg -Algorithm SHA256
+Get-Content ./folio-feed/SHA256SUMS.txt
+```
+
+For a console application, add just the core package. The local source registration persists across projects.
+
+```powershell
+dotnet nuget add source (Resolve-Path ./folio-feed).Path --name folio
+dotnet add package Folio --version 1.0.0
+```
+
+### Write a PNG
+
+Use this as `Program.cs` in a `net10.0` console project. Folio uses bundled fonts and limits image dimensions.
+
+```csharp
+using System.IO;
+using Folio.Rendering;
+
+const string html = "<h1>Quarterly report</h1><p>Revenue rose <strong>12%</strong>.</p>";
+byte[] png = HeadlessRenderer.RenderPng(html, width: 800);
+File.WriteAllBytes("report.png", png);
+```
+
+### Embed a Windows Forms preview
+
+In a `net10.0-windows` WinForms project with the feed registered, run `dotnet add package Folio.WinForms --version 1.0.0`. This brings in `Folio`, `Folio.Scripting` and `Folio.Diagrams`. Inside the form constructor after `InitializeComponent()`, add the control to the form so the form disposes it on close.
+
+```csharp
+var view = new Folio.WinForms.FolioView { Dock = System.Windows.Forms.DockStyle.Fill };
+Controls.Add(view);
+view.LoadHtml("<h1>Preview</h1><p>Select this text.</p>");
+```
+
+### Opt into JavaScript
+
+Download `Folio.ContentHost-1.0.0-win-x64.zip` from the same release, verify its checksum and deploy its entire contents, including `fonts`, under `Folio` beside your application executable. Add `using Folio;` at the top of the form file and insert this before `view.LoadHtml`.
+
+```csharp
+view.Options = new FolioOptions
+{
+    Fonts = view.Options.Fonts,
+    Scripting = ScriptingPolicy.ContentProcess,
+    ContentProcessPath = System.IO.Path.Combine(System.AppContext.BaseDirectory, "Folio", "Folio.ContentHost.exe")
+};
+```
+
+The host runs scripts out of process with resource limits. Enabling scripts does not grant network, media or capture permissions. Review [feature capabilities](docs/feature-capabilities.md) and check diagnostics for unsupported features.
+
+## Release and main
+
+The examples above target [1.0.0](docs/releases/1.0.0.md). Its built-in bridge covers bar and line charts and its diagram renderer covers flowcharts. The expanded coverage below, the H.264 build switch and the [experimental CDP bridge](tools/Folio.CdpBench/README.md) are on main. The bridge accepts one controlling connection and serial commands for a limited Playwright or Puppeteer workflow. Full locator automation and asynchronous evaluation are outside that subset.
+
+For source builds, follow [CONTRIBUTING.md](CONTRIBUTING.md) and the SDK selection in [global.json](global.json). Skia and Jint are separate comparison projects. The default renderer and script host use Folio's own engines.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/folio-architecture-dark.svg">
@@ -41,59 +114,9 @@
 
 [Download the Folio demo reel](https://github.com/Yuuzulight/Folio/releases/download/v1.0.0/folio-reel.mp4) (67 seconds, 1080p MP4). Folio rendered every frame.
 
-## What Folio is
-
-Folio renders and runs HTML pages (reports, tables, charts, small interactive pages) inside your application's own window, or straight to an image, without embedding a web view. It started as the rendering engine for [Mana](https://github.com/Yuuzulight/Mana) and is a standalone library that any .NET application can use.
-
-- **Embeddable.** A WinForms control with hover, clicks, scrolling, text selection and relayout on resize, and a headless renderer that produces PNGs.
-- **Not a general-purpose browser.** There is no address bar, profile, extension system or page navigation. Advanced web APIs are narrower than in a browser, and some are not available; see [what Folio supports](#what-folio-supports).
-- **Safe by default.** Scripts run in a separate sandboxed process with strict limits, and a page has no network access unless the host grants it.
-- **Light.** Typical scripted pages start in about 25 ms using about 60 MiB; see [footprint](#footprint).
-- **Platforms.** Packages target .NET 10. The WinForms control and the script host need Windows; static rendering also runs on Linux.
-
-## Install
-
-Folio is released as GitHub release assets and is not on NuGet.org. Download the packages into a folder, add the folder as a NuGet source, and reference the package:
-
-```
-gh release download v1.0.0 --repo Yuuzulight/Folio --pattern "*.nupkg" --pattern SHA256SUMS.txt --dir folio-feed
-dotnet nuget add source ./folio-feed --name folio
-dotnet add package Folio --version 1.0.0
-```
-
-The packages are `Folio` (portable static rendering), `Folio.Diagrams`, `Folio.Scripting` and `Folio.WinForms` (the Windows control). Check the files against `SHA256SUMS.txt` before use. Running page scripts also needs the standalone host, `Folio.ContentHost-1.0.0-win-x64.zip`, from the same release; deploy the whole extracted directory, including `fonts`.
-
-## Quick start
-
-Render HTML to a PNG, with no external rendering libraries:
-
-```csharp
-using Folio.Rendering;
-
-byte[] png = HeadlessRenderer.RenderPng("<h1>Quarterly report</h1><p>Revenue rose <strong>12%</strong> on the year.</p>", width: 800);
-File.WriteAllBytes("report.png", png);
-```
-
-`RenderPng` is a static renderer and does not run page scripts. It supplies bundled fonts when none are specified and applies image size limits.
-
-Show a page in a Windows application by adding a `Folio.WinForms.FolioView` to a form and calling `LoadHtml(html)`. The control includes bundled fonts. Dispose it when its window closes.
-
-Run page scripts by pointing the control at the standalone host:
-
-```csharp
-view.Options = new FolioOptions
-{
-    Scripting = ScriptingPolicy.ContentProcess,
-    ContentProcessPath = Path.Combine(AppContext.BaseDirectory, "Folio", "Folio.ContentHost.exe")
-};
-view.LoadHtml(html);
-```
-
-Network, media, camera and microphone access must be granted deliberately by the host; see [feature capabilities](docs/feature-capabilities.md). Do not treat a loaded page as proof that all of its requested features worked.
-
 ## What Folio supports
 
-Folio renders and runs a tested subset of the web platform. It does not claim general browser compatibility.
+This table describes main. Support applies to the tested examples and library versions.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -109,7 +132,7 @@ Folio renders and runs a tested subset of the web platform. It does not claim ge
 | WebAssembly, WebGL, workers, media, camera and microphone | Partial | Available when the host grants them; coverage is the tested corpus. Capture needs a host-supplied provider. |
 | Iframes | Partial | Implemented, but not yet promoted to the production feature set; artifacts that use them fall back. |
 | Service workers | Not supported | Denied. |
-| Navigation, address bar, extensions, profiles | Not supported | Out of scope. |
+| Browser navigation UI, address bar, extensions, profiles | Not supported | Out of scope. |
 
 The [consumer readiness audit](docs/consumer-readiness-audit.md) and [feature capabilities](docs/feature-capabilities.md) have the detail, and the [release notes](docs/releases/1.0.0.md#known-limits) list the known limits.
 
@@ -124,7 +147,7 @@ Review the [codec notices](THIRD-PARTY-NOTICES.md#h264-decoder-and-test-streams)
 
 ## Footprint
 
-Measured on an AMD Ryzen 7 5800X, Windows 11, .NET SDK 10.0.403, JIT, on a quiet machine. Figures are medians; the [measurements record](docs/releases/1.0.0-measurements.md) has the method, the ranges and every row.
+The 1.0.0 measurements below were taken on an AMD Ryzen 7 5800X, Windows 11, .NET SDK 10.0.403, JIT, on a quiet machine. Figures are medians; the [measurements record](docs/releases/1.0.0-measurements.md) has the method, the ranges and every row.
 
 | What | Measured | Budget |
 |---|---|---|
@@ -151,7 +174,9 @@ Building, running the tests, fuzzing, benchmarks and packing are described in [C
 
 ## Licence
 
-Folio is available under the [Mashiron License, Version 1.0 (Mashiron-1.0)](LICENSE).
+The [v1.0.0 source tag](https://github.com/Yuuzulight/Folio/blob/v1.0.0/LICENSE) carries Apache 2.0. Check the notices for the files you distribute.
+
+The main branch is available under the [Mashiron License, Version 1.0 (Mashiron-1.0)](LICENSE).
 You can use Folio in your own projects, including commercial products, subject to the licence terms.
 Third-party AI training requires prior express written permission from Mashiron Labs.
 

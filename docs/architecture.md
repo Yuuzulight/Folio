@@ -1,8 +1,8 @@
 # Folio architecture
 
-Folio turns an HTML string into pixels in a .NET window, and later runs the artifact's scripts safely. This document is the overall design; each subsystem's reasoning is in [`docs/study/`](study/), dependencies in [`dependencies.md`](dependencies.md), and the milestone plan in [`roadmap.md`](roadmap.md).
+Folio renders an HTML string to a PNG or a Windows Forms control. The control can run scripts in a separate Windows content process. This document is the overall design; each subsystem's reasoning is in [`docs/study/`](study/), dependencies in [`dependencies.md`](dependencies.md), and the milestone plan in [`roadmap.md`](roadmap.md).
 
-**Target**: AI-written single-file HTML artifacts, reaching parity with how a modern browser shows and runs them, in milestones. Static rendering comes first; scripting comes last and runs out of process.
+Folio targets single-file HTML artifacts, including AI-generated previews. The milestone labels below describe implementation history. See the [support table](../README.md#what-folio-supports) for current coverage.
 
 ## Pipeline
 
