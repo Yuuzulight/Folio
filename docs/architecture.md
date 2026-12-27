@@ -1,8 +1,8 @@
 # Folio architecture
 
-Folio turns an HTML string into pixels in a .NET window, and later runs the artifact's scripts safely. This document is the overall design; each subsystem's reasoning is in [`docs/study/`](study/), dependencies in [`dependencies.md`](dependencies.md), and the milestone plan in [`roadmap.md`](roadmap.md).
+Folio renders an HTML string to a PNG or a Windows Forms control. The control can run scripts in a separate Windows content process. This document is the overall design; each subsystem's reasoning is in [`docs/study/`](study/), dependencies in [`dependencies.md`](dependencies.md), and the milestone plan in [`roadmap.md`](roadmap.md).
 
-**Target**: AI-written single-file HTML artifacts, reaching parity with how a modern browser shows and runs them, in milestones. Static rendering comes first; scripting comes last and runs out of process.
+Folio targets single-file HTML artifacts, including AI-generated previews. The milestone labels below describe implementation history. See the [support table](../README.md#what-folio-supports) for current coverage.
 
 ## Pipeline
 
@@ -86,6 +86,7 @@ src/
                              Interface: IResourceLoader
     Hosting/                 Document, FolioOptions, Update(), diagnostics, limits,
                              ArtifactClassifier
+    Rendering/               HeadlessRenderer, RenderRequest, RenderResult
   Folio.Skia/                net10.0          SkiaRasterBackend (ICanvas), HybridShaper (ITextShaper),
                                               HarfBuzzShaper (differential oracle), SystemFontSource (IFontSource),
                                               HeadlessRenderer
@@ -95,8 +96,8 @@ src/
                                               IPC protocol. Interface: IScriptEngine
   Folio.Scripting.Jint/      net10.0          (M4–M5) dependency-backed IScriptEngine
   Folio.Diagrams/            net10.0          (M5) Diagram-description languages → SVG in the DOM
-  Folio.ContentHost/         net10.0-windows  (M4) Sandboxed content process executable
 tools/
+  Folio.ContentHost/         net10.0          Sandboxed content process executable (Windows AppContainer)
   Folio.RefCapture/          Captures reference images from the installed reference browsers
   Folio.Gen/                 Generates entity table, property table, Unicode tables, bindings,
                              the test box font
@@ -130,16 +131,17 @@ namespace Folio;
 
 public sealed class FolioOptions
 {
-    public IResourceLoader ResourceLoader { get; init; } = ResourceLoaders.DataUrisOnly;
+    public Resources.IResourceLoader? ResourceLoader { get; init; } // null allows only data URLs
     public Uri? BaseUri { get; init; }
     public ColorScheme ColorScheme { get; init; } = ColorScheme.Light;
     public bool ReducedMotion { get; init; }
     public string? UserStyleSheet { get; init; }
-    public FontSettings Fonts { get; init; } = FontSettings.Default;   // generic families, fallback lists
+    public Typography.FontSettings Fonts { get; init; } = Typography.FontSettings.Default;   // generic families, fallback lists
     public ResourceLimits Limits { get; init; } = ResourceLimits.Default;
     public ScriptingPolicy Scripting { get; init; } = ScriptingPolicy.Disabled; // M4: ContentProcess
-    public string? ArtifactId { get; init; }                           // M4: key for per-artifact storage
-    public IArtifactStorage? Storage { get; init; }                    // M4: localStorage backing; null = memory only
+    public string ArtifactId { get; init; } = "default";
+    public IArtifactStorage? ArtifactStorage { get; init; } // optional host persistence
+    public FeatureCapabilities Capabilities { get; init; } = FeatureCapabilities.Default;
     public bool CollectDiagnostics { get; init; } = true;
 }
 
@@ -152,20 +154,20 @@ public sealed class Document : IDisposable
     public Element? GetElementById(string id);
     public Element? QuerySelector(string selectors);
     public IReadOnlyList<Diagnostic> Diagnostics { get; }
-    public Task ResourcesSettled { get; }            // all allowed loads finished or failed
+    public Task ResourcesSettled { get; }            // currently returns Task.CompletedTask
 }
 
 public static class ArtifactClassifier
 {
     // Static: Folio renders it fully. Scripted: needs scripting (M4+). NeedsBrowser: hand to the system browser.
-    public static ArtifactKind Classify(string html, FolioOptions options);
+    public static ArtifactClassification Classify(string html, FolioOptions? options = null);
 }
 
 public sealed record Diagnostic(DiagnosticCode Code, Severity Severity, string Message,
                                 SourceLocation? Location, string? Feature);
 ```
 
-Headless rendering (in `Folio.Skia`):
+Headless rendering in the core package uses `Folio.Rendering`.
 
 ```csharp
 public static class HeadlessRenderer
@@ -178,8 +180,7 @@ public sealed record RenderRequest(
     int ViewportWidth,
     int? ViewportHeight = null,          // null: full document height
     float DeviceScale = 1f,
-    TimeSpan? ResourceWait = null,       // how long to wait for allowed loads
-    TextAntialiasing Text = TextAntialiasing.Greyscale); // Subpixel on request; the control follows the system setting
+    TimeSpan? AnimationTime = null);     // optional CSS animation time
 
 public sealed class RenderResult : IDisposable
 {
@@ -204,7 +205,6 @@ public class FolioView : Control
     public string SelectedText { get; }                                  // M3
     public void SelectAll();                                              // M3
     public void CopySelection();                                          // M3
-    public void ScrollToFragment(string id);                              // M3
 
     public event EventHandler? Rendered;
     public event EventHandler<DiagnosticsEventArgs>? DiagnosticsChanged;
@@ -217,7 +217,7 @@ public class FolioView : Control
 ## Threading model
 
 - **A `Document` is single-threaded.** It belongs to one thread at a time; debug builds assert this. In `FolioView` that is the UI thread; in headless use, whichever thread calls `Render`.
-- **Loading**: `FolioView.LoadHtml` parses on a worker thread; the finished `Document` is handed to the UI thread before anyone else can see it. Style, layout and display-list building run on the UI thread (small documents fit the frame budget; see [targets](study/18-memory-and-performance.md)).
+- **Loading**: `FolioView.LoadHtml` calls `Document.Parse` synchronously on the UI thread. Style, layout and display-list building run on the UI thread (small documents fit the frame budget; see [targets](study/18-memory-and-performance.md)).
 - **Raster**: on the UI thread in M1. The display list is immutable once built, so rasterisation can move to a worker thread later without changing the engine.
 - **Resource decoding** (images, fonts, stylesheets) runs on the thread pool; results are posted back to the owning thread through a dispatcher (the control's `SynchronizationContext`; headless rendering pumps its own queue while waiting).
 - **Process-wide caches** (atom table, UA stylesheet, font faces, shaping cache, decoded-font data) are thread-safe, so several headless documents can render in parallel on different threads.
