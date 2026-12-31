@@ -1,0 +1,17 @@
+# Folio Headless Renderer & ContentHost Broker (Runelle 1.1.0)
+name = folio
+version = 1.1.0
+edition = 2026
+min_runelle = 1.1.0
+entry = src/main.runelle
+lib src/util.runelle
+lib src/json_raw.runelle
+lib src/dom.runelle
+lib src/css.runelle
+lib src/layout.runelle
+lib src/diagrams.runelle
+lib src/paint.runelle
+lib src/net_policy.runelle
+lib src/js_vm.runelle
+lib src/broker.runelle
+test tests/unit_test.runelle

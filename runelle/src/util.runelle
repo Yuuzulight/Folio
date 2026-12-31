@@ -1,0 +1,1113 @@
+// Folio Runelle 1.1.0: Zero-Leak String/Buffer Utilities, Base64, URL & KV Store
+module util
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_realloc(h: Int, new_bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+extern fn r4_print_h(h: Int) -> Int
+extern fn r4_eprint_h(h: Int) -> Int
+extern fn r4_write(b: Int) -> Int
+
+// --- C11 Host Bridge (folio_host_bridge.c) ---
+extern fn folio_clock_ms() -> Int
+extern fn folio_pid_alive(pid: Int) -> Int
+extern fn folio_sandbox_harden() -> Int
+extern fn folio_env_get(name_h: Int) -> Int
+extern fn folio_stdin_poll(timeout_ms: Int) -> Int
+extern fn folio_stdin_read_nb(max_bytes: Int) -> Int
+extern fn folio_stdout_write(data_h: Int) -> Int
+extern fn folio_stderr_write(data_h: Int) -> Int
+extern fn folio_mkdir_p(path_h: Int) -> Int
+extern fn folio_temp_dir() -> Int
+extern fn folio_file_read_max(path_h: Int, max_bytes: Int) -> Int
+extern fn folio_file_write(path_h: Int, data_h: Int) -> Int
+extern fn folio_rename_atomic(tmp_h: Int, dst_h: Int) -> Int
+extern fn folio_rand_hex12() -> Int
+extern fn folio_png_encode_rgba(pix_h: Int, width: Int, height: Int) -> Int
+extern fn folio_px_set_clip(x0: Int, y0: Int, x1: Int, y1: Int) -> Int
+extern fn folio_px_clear_clip() -> Int
+extern fn folio_px_fill_rect(px_h: Int, w: Int, h: Int, x: Int, y: Int, rw: Int, rh: Int, rgba: Int) -> Int
+extern fn folio_px_blit(dst_h: Int, dw: Int, dh: Int, src_h: Int, sw: Int, sh: Int, dx: Int, dy: Int) -> Int
+extern fn folio_px_probe_diff(px_h: Int, w: Int, h: Int) -> Int
+
+// --- Math / Color Helpers ---
+
+//@pure
+fn u_min(a: Int, b: Int) -> Int {
+  if a < b { return a }
+  return b
+}
+
+//@pure
+fn u_max(a: Int, b: Int) -> Int {
+  if a > b { return a }
+  return b
+}
+
+//@pure
+fn u_clamp(v: Int, lo: Int, hi: Int) -> Int {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+//@pure
+fn u_abs(v: Int) -> Int {
+  if v < 0 {
+    if v == -2147483647 - 1 { return 2147483647 }
+    return -v
+  }
+  return v
+}
+
+//@pure
+fn u_elapsed_ms(start_ms: Int, now_ms: Int) -> Int {
+  return (now_ms - start_ms) & 0x7fffffff
+}
+
+//@pure
+fn u_pack_rgba(r: Int, g: Int, b: Int, a: Int) -> Int {
+  return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+//@pure
+fn u_hex_val(c: Int) -> Int {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  return -1
+}
+
+// --- Zero-Leak Literal / Output Helpers ---
+
+//@needs heap
+fn bp_lit(b: Int, lit: Int) -> Int {
+  let n = buf_push_str(b, lit)
+  r4_free(lit)
+  return n
+}
+
+//@needs heap
+fn bp_owned(b: Int, s: Int) -> Int {
+  if s <= 0 { return buf_len(b) }
+  let n = buf_push_str(b, s)
+  r4_free(s)
+  return n
+}
+
+//@needs heap
+fn bp_repeat(b: Int, ch: Int, count: Int) -> Int {
+  let mut i = 0
+  while i < count {
+    buf_push_byte(b, ch)
+    i = i + 1
+  }
+  return buf_len(b)
+}
+
+//@needs heap
+fn println_lit(lit: Int) -> Int {
+  let n = r4_print_h(lit)
+  r4_write(10)
+  r4_free(lit)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_lit(lit: Int) -> Int {
+  let n = folio_stderr_write(lit)
+  r4_free(lit)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  folio_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_s(s: Int) -> Int {
+  let n = folio_stderr_write(s)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  folio_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+// --- String Helpers ---
+
+//@pure
+fn s_ascii_lower_byte(c: Int) -> Int {
+  if c >= 65 && c <= 90 { return c + 32 }
+  return c
+}
+
+//@pure
+fn s_ascii_upper_byte(c: Int) -> Int {
+  if c >= 97 && c <= 122 { return c - 32 }
+  return c
+}
+
+//@pure
+fn s_is_ws_byte(c: Int) -> Int {
+  if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { return 1 }
+  return 0
+}
+
+//@pure
+fn s_is_ident_start(c: Int) -> Int {
+  if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 { return 1 }
+  return 0
+}
+
+//@pure
+fn s_is_ident_part(c: Int) -> Int {
+  if s_is_ident_start(c) != 0 || (c >= 48 && c <= 57) { return 1 }
+  return 0
+}
+
+//@needs heap
+fn s_is_blank(s: Int) -> Int {
+  if s <= 0 { return 1 }
+  let n = r4_len(s)
+  let mut i = 0
+  while i < n {
+    if s_is_ws_byte(r4_get8(s, i)) == 0 { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_empty() -> Int {
+  return r4_alloc(0)
+}
+
+//@needs heap
+fn s_clone(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  return str_from_lit(s)
+}
+
+//@needs heap
+fn s_slice(s: Int, lo: Int, hi: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let a = u_clamp(lo, 0, n)
+  let b = u_clamp(hi, a, n)
+  return str_slice(s, a, b)
+}
+
+//@needs heap
+fn s_cat_free_both(a: Int, b: Int) -> Int {
+  let out = str_concat(a, b)
+  if a > 0 { r4_free(a) }
+  if b > 0 { r4_free(b) }
+  return out
+}
+
+//@needs heap
+fn s_eq_lit(s: Int, lit: Int) -> Int {
+  let ok = if s > 0 { str_eq(s, lit) } else { 0 }
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_eq_ci(a: Int, b: Int) -> Int {
+  if a <= 0 || b <= 0 { return 0 }
+  let la = r4_len(a)
+  let lb = r4_len(b)
+  if la != lb { return 0 }
+  let mut i = 0
+  while i < la {
+    if s_ascii_lower_byte(r4_get8(a, i)) != s_ascii_lower_byte(r4_get8(b, i)) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_eq_ci_lit(s: Int, lit: Int) -> Int {
+  let ok = s_eq_ci(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_starts_with(s: Int, pfx: Int) -> Int {
+  if s <= 0 || pfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let pl = r4_len(pfx)
+  if pl > sl { return 0 }
+  let mut i = 0
+  while i < pl {
+    if r4_get8(s, i) != r4_get8(pfx, i) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_starts_lit(s: Int, lit: Int) -> Int {
+  let ok = s_starts_with(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_starts_ci(s: Int, pfx: Int) -> Int {
+  if s <= 0 || pfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let pl = r4_len(pfx)
+  if pl > sl { return 0 }
+  let mut i = 0
+  while i < pl {
+    if s_ascii_lower_byte(r4_get8(s, i)) != s_ascii_lower_byte(r4_get8(pfx, i)) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_starts_ci_lit(s: Int, lit: Int) -> Int {
+  let ok = s_starts_ci(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_starts_ci_at(s: Int, pos: Int, pfx: Int) -> Int {
+  if s <= 0 || pfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let pl = r4_len(pfx)
+  if pos < 0 || pos + pl > sl { return 0 }
+  let mut i = 0
+  while i < pl {
+    if s_ascii_lower_byte(r4_get8(s, pos + i)) != s_ascii_lower_byte(r4_get8(pfx, i)) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_ends_ci(s: Int, sfx: Int) -> Int {
+  if s <= 0 || sfx <= 0 { return 0 }
+  let sl = r4_len(s)
+  let xl = r4_len(sfx)
+  if xl > sl { return 0 }
+  let off = sl - xl
+  let mut i = 0
+  while i < xl {
+    if s_ascii_lower_byte(r4_get8(s, off + i)) != s_ascii_lower_byte(r4_get8(sfx, i)) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_ends_ci_lit(s: Int, lit: Int) -> Int {
+  let ok = s_ends_ci(s, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_find_byte_from(s: Int, start: Int, ch: Int) -> Int {
+  if s <= 0 { return -1 }
+  let n = r4_len(s)
+  let mut i = if start < 0 { 0 } else { start }
+  while i < n {
+    if r4_get8(s, i) == ch { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn s_last_byte(s: Int, ch: Int) -> Int {
+  if s <= 0 { return -1 }
+  let mut i = r4_len(s) - 1
+  while i >= 0 {
+    if r4_get8(s, i) == ch { return i }
+    i = i - 1
+  }
+  return -1
+}
+
+//@needs heap
+fn s_find_lit(hay: Int, lit: Int) -> Int {
+  let pos = if hay > 0 { str_find(hay, lit) } else { -1 }
+  r4_free(lit)
+  return pos
+}
+
+//@needs heap
+fn s_find_ci_from(hay: Int, start: Int, needle: Int) -> Int {
+  if hay <= 0 || needle <= 0 { return -1 }
+  let hl = r4_len(hay)
+  let nl = r4_len(needle)
+  if nl == 0 { return start }
+  if nl > hl { return -1 }
+  let mut i = if start < 0 { 0 } else { start }
+  let lim = hl - nl
+  while i <= lim {
+    let mut j = 0
+    while j < nl && s_ascii_lower_byte(r4_get8(hay, i + j)) == s_ascii_lower_byte(r4_get8(needle, j)) {
+      j = j + 1
+    }
+    if j == nl { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn s_contains_ci(hay: Int, needle: Int) -> Int {
+  if s_find_ci_from(hay, 0, needle) >= 0 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn s_contains_ci_lit(hay: Int, lit: Int) -> Int {
+  let ok = s_contains_ci(hay, lit)
+  r4_free(lit)
+  return ok
+}
+
+//@needs heap
+fn s_lower(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let out = r4_alloc(n)
+  let mut i = 0
+  while i < n {
+    r4_set8(out, i, s_ascii_lower_byte(r4_get8(s, i)))
+    i = i + 1
+  }
+  return out
+}
+
+//@needs heap
+fn s_upper(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let out = r4_alloc(n)
+  let mut i = 0
+  while i < n {
+    r4_set8(out, i, s_ascii_upper_byte(r4_get8(s, i)))
+    i = i + 1
+  }
+  return out
+}
+
+//@needs heap
+fn s_trim(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi && s_is_ws_byte(r4_get8(s, lo)) != 0 {
+    lo = lo + 1
+  }
+  while hi > lo && s_is_ws_byte(r4_get8(s, hi - 1)) != 0 {
+    hi = hi - 1
+  }
+  return str_slice(s, lo, hi)
+}
+
+//@needs heap
+fn s_collapse_ws(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let b = buf_new()
+  let mut in_ws = 1
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if s_is_ws_byte(c) != 0 {
+      in_ws = 1
+    } else {
+      if in_ws != 0 && buf_len(b) > 0 { buf_push_byte(b, 32) }
+      buf_push_byte(b, c)
+      in_ws = 0
+    }
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn s_basename(path_h: Int) -> Int {
+  if path_h <= 0 { return r4_alloc(0) }
+  let n = r4_len(path_h)
+  let mut i = n - 1
+  while i >= 0 {
+    let c = r4_get8(path_h, i)
+    if c == 47 || c == 92 {
+      return str_slice(path_h, i + 1, n)
+    }
+    i = i - 1
+  }
+  return s_clone(path_h)
+}
+
+//@needs heap
+fn s_dirname(path_h: Int) -> Int {
+  if path_h <= 0 { return r4_alloc(0) }
+  let n = r4_len(path_h)
+  let mut i = n - 1
+  while i >= 0 {
+    let c = r4_get8(path_h, i)
+    if c == 47 || c == 92 {
+      if i == 0 { return str_slice(path_h, 0, 1) }
+      return str_slice(path_h, 0, i)
+    }
+    i = i - 1
+  }
+  return r4_alloc(0)
+}
+
+//@needs heap
+fn buf_find_byte(b: Int, ch: Int) -> Int {
+  let n = buf_len(b)
+  let data = r4_get32(b, 0)
+  let mut i = 0
+  while i < n {
+    if r4_get8(data, i) == ch { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn buf_drop_prefix(b: Int, n: Int) -> Int {
+  let cur = buf_len(b)
+  if n <= 0 { return cur }
+  if n >= cur {
+    buf_clear(b)
+    return 0
+  }
+  let left = cur - n
+  let data = r4_get32(b, 0)
+  r4_copy(data, 0, data, n, left)
+  r4_set32(b, 1, left)
+  return left
+}
+
+// --- Numeric Parsing ---
+
+//@needs heap
+fn s_parse_i32_checked(s: Int, ok_box: Int) -> Int {
+  r4_set32(ok_box, 0, 0)
+  if s <= 0 { return 0 }
+  let n = r4_len(s)
+  if n == 0 { return 0 }
+  let mut i = 0
+  let mut neg = 0
+  if r4_get8(s, 0) == 45 {
+    neg = 1
+    i = 1
+    if n == 1 { return 0 }
+  } else if r4_get8(s, 0) == 43 {
+    i = 1
+    if n == 1 { return 0 }
+  }
+  let mut acc = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { return 0 }
+    let d = c - 48
+    if acc < -214748364 { return 0 }
+    if acc == -214748364 {
+      if neg != 0 && d > 8 { return 0 }
+      if neg == 0 && d > 7 { return 0 }
+    }
+    acc = acc * 10 - d
+    i = i + 1
+  }
+  r4_set32(ok_box, 0, 1)
+  if neg != 0 { return acc }
+  return -acc
+}
+
+// Parse leading signed integer (allows trailing px/em/etc. or decimal part rounded down).
+//@needs heap
+fn s_parse_i32_prefix(s: Int, def_val: Int) -> Int {
+  if s <= 0 { return def_val }
+  let n = r4_len(s)
+  let mut i = 0
+  while i < n && s_is_ws_byte(r4_get8(s, i)) != 0 { i = i + 1 }
+  if i >= n { return def_val }
+  let mut neg = 0
+  if r4_get8(s, i) == 45 {
+    neg = 1
+    i = i + 1
+  } else if r4_get8(s, i) == 43 {
+    i = i + 1
+  }
+  let start = i
+  let mut acc = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { break }
+    let d = c - 48
+    if acc < 200000000 { acc = acc * 10 + d }
+    i = i + 1
+  }
+  if i == start {
+    // handle .5 leading dot -> 0
+    if i < n && r4_get8(s, i) == 46 { return 0 }
+    return def_val
+  }
+  if neg != 0 { return -acc }
+  return acc
+}
+
+//@needs heap
+fn s_parse_uint_strict(s: Int) -> Int {
+  if s <= 0 { return -1 }
+  let n = r4_len(s)
+  if n == 0 { return -1 }
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { return -1 }
+    let d = c - 48
+    if acc > 214748364 { return -1 }
+    if acc == 214748364 && d > 7 { return -1 }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  return acc
+}
+
+// --- Base64 Encode & Decode ---
+
+//@pure
+fn u_b64_ch(v: Int) -> Int {
+  if v < 26 { return 65 + v }
+  if v < 52 { return 97 + (v - 26) }
+  if v < 62 { return 48 + (v - 52) }
+  if v == 62 { return 43 }
+  return 47
+}
+
+//@pure
+fn u_b64_val(c: Int) -> Int {
+  if c >= 65 && c <= 90 { return c - 65 }
+  if c >= 97 && c <= 122 { return c - 71 }
+  if c >= 48 && c <= 57 { return c + 4 }
+  if c == 43 || c == 45 { return 62 }
+  if c == 47 || c == 95 { return 63 }
+  return -1
+}
+
+//@needs heap
+fn b64_encode(data_h: Int) -> Int {
+  if data_h <= 0 { return r4_alloc(0) }
+  let n = r4_len(data_h)
+  if n == 0 { return r4_alloc(0) }
+  let out_cap = ((n + 2) / 3) * 4
+  let out = r4_alloc(out_cap)
+  let mut i = 0
+  let mut o = 0
+  while i < n {
+    let b0 = r4_get8(data_h, i)
+    let rem = n - i
+    let b1 = if rem > 1 { r4_get8(data_h, i + 1) } else { 0 }
+    let b2 = if rem > 2 { r4_get8(data_h, i + 2) } else { 0 }
+    r4_set8(out, o, u_b64_ch(shr(b0, 2) & 63))
+    r4_set8(out, o + 1, u_b64_ch(((b0 & 3) << 4) | (shr(b1, 4) & 15)))
+    if rem > 1 {
+      r4_set8(out, o + 2, u_b64_ch(((b1 & 15) << 2) | (shr(b2, 6) & 3)))
+    } else {
+      r4_set8(out, o + 2, 61)
+    }
+    if rem > 2 {
+      r4_set8(out, o + 3, u_b64_ch(b2 & 63))
+    } else {
+      r4_set8(out, o + 3, 61)
+    }
+    i = i + 3
+    o = o + 4
+  }
+  return out
+}
+
+//@needs heap
+fn b64_decode(s_h: Int) -> Int {
+  if s_h <= 0 { return r4_alloc(0) }
+  let n = r4_len(s_h)
+  let b = buf_new()
+  let mut vals = 0
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s_h, i)
+    if c == 61 { break }
+    let v = u_b64_val(c)
+    if v >= 0 {
+      acc = (acc << 6) | v
+      vals = vals + 1
+      if vals == 4 {
+        buf_push_byte(b, shr(acc, 16) & 255)
+        buf_push_byte(b, shr(acc, 8) & 255)
+        buf_push_byte(b, acc & 255)
+        vals = 0
+        acc = 0
+      }
+    }
+    i = i + 1
+  }
+  if vals == 3 {
+    buf_push_byte(b, shr(acc, 10) & 255)
+    buf_push_byte(b, shr(acc, 2) & 255)
+  } else if vals == 2 {
+    buf_push_byte(b, shr(acc, 4) & 255)
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// --- Wildcard Matching (case-insensitive, '*' matches any sequence) ---
+
+//@needs heap
+fn wildcard_match_ci(input_h: Int, pat_h: Int) -> Int {
+  if pat_h <= 0 || r4_len(pat_h) == 0 { return 1 }
+  let plen = r4_len(pat_h)
+  if plen == 1 && r4_get8(pat_h, 0) == 42 { return 1 }
+  if s_find_byte_from(pat_h, 0, 42) < 0 {
+    return s_contains_ci(input_h, pat_h)
+  }
+  let ilen = if input_h > 0 { r4_len(input_h) } else { 0 }
+  let mut ii = 0
+  let mut pi = 0
+  let mut star = -1
+  let mut match_i = 0
+  while ii < ilen {
+    if pi < plen && r4_get8(pat_h, pi) == 42 {
+      star = pi
+      match_i = ii
+      pi = pi + 1
+    } else if pi < plen && s_ascii_lower_byte(r4_get8(pat_h, pi)) == s_ascii_lower_byte(r4_get8(input_h, ii)) {
+      ii = ii + 1
+      pi = pi + 1
+    } else if star >= 0 {
+      pi = star + 1
+      match_i = match_i + 1
+      ii = match_i
+    } else {
+      return 0
+    }
+  }
+  while pi < plen && r4_get8(pat_h, pi) == 42 {
+    pi = pi + 1
+  }
+  if pi == plen { return 1 }
+  return 0
+}
+
+// --- URL Helpers ---
+
+//@needs heap
+fn url_scheme_of(u: Int) -> Int {
+  let c = s_find_lit(u, "://")
+  if c <= 0 { return s_empty() }
+  let raw = s_slice(u, 0, c)
+  let low = s_lower(raw)
+  r4_free(raw)
+  return low
+}
+
+//@needs heap
+fn url_auth_of(u: Int) -> Int {
+  let c = s_find_lit(u, "://")
+  if c < 0 { return s_empty() }
+  let start = c + 3
+  let n = r4_len(u)
+  let mut i = start
+  while i < n {
+    let ch = r4_get8(u, i)
+    if ch == 47 || ch == 63 || ch == 35 { break }
+    i = i + 1
+  }
+  return s_slice(u, start, i)
+}
+
+//@needs heap
+fn url_origin_of(u: Int) -> Int {
+  if u <= 0 { return "null" }
+  let c = s_find_lit(u, "://")
+  if c <= 0 { return "null" }
+  let start = c + 3
+  let n = r4_len(u)
+  let mut i = start
+  while i < n {
+    let ch = r4_get8(u, i)
+    if ch == 47 || ch == 63 || ch == 35 { break }
+    i = i + 1
+  }
+  let sch = s_slice(u, 0, c)
+  let sch_l = s_lower(sch)
+  r4_free(sch)
+  let auth = s_slice(u, start, i)
+  let auth_l = s_lower(auth)
+  r4_free(auth)
+  let b = buf_new()
+  bp_owned(b, sch_l)
+  bp_lit(b, "://")
+  bp_owned(b, auth_l)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn url_host_of(u: Int) -> Int {
+  let auth = url_auth_of(u)
+  let at = s_last_byte(auth, 64)
+  let hp = if at >= 0 { s_slice(auth, at + 1, r4_len(auth)) } else { s_clone(auth) }
+  r4_free(auth)
+  if r4_len(hp) > 0 && r4_get8(hp, 0) == 91 {
+    let rb = s_find_byte_from(hp, 1, 93)
+    if rb > 0 {
+      let out = s_slice(hp, 0, rb + 1)
+      let low = s_lower(out)
+      r4_free(out)
+      r4_free(hp)
+      return low
+    }
+  }
+  let colon = s_last_byte(hp, 58)
+  if colon >= 0 {
+    let raw = s_slice(hp, 0, colon)
+    r4_free(hp)
+    let low = s_lower(raw)
+    r4_free(raw)
+    return low
+  }
+  let low = s_lower(hp)
+  r4_free(hp)
+  return low
+}
+
+//@needs heap
+fn url_port_of(u: Int) -> Int {
+  let auth = url_auth_of(u)
+  let at = s_last_byte(auth, 64)
+  let hp = if at >= 0 { s_slice(auth, at + 1, r4_len(auth)) } else { s_clone(auth) }
+  r4_free(auth)
+  let mut p_idx = -1
+  if r4_len(hp) > 0 && r4_get8(hp, 0) == 91 {
+    let rb = s_find_byte_from(hp, 1, 93)
+    if rb > 0 && rb + 1 < r4_len(hp) && r4_get8(hp, rb + 1) == 58 {
+      p_idx = rb + 2
+    }
+  } else {
+    let colon = s_last_byte(hp, 58)
+    if colon >= 0 { p_idx = colon + 1 }
+  }
+  if p_idx >= 0 {
+    let ps = s_slice(hp, p_idx, r4_len(hp))
+    let p = s_parse_uint_strict(ps)
+    r4_free(ps)
+    r4_free(hp)
+    if p > 0 && p <= 65535 { return p }
+  }
+  r4_free(hp)
+  let sch = url_scheme_of(u)
+  let def_p = if s_eq_lit(sch, "https") != 0 { 443 } else { 80 }
+  r4_free(sch)
+  return def_p
+}
+
+//@needs heap
+fn url_path_of(u: Int) -> Int {
+  let c = s_find_lit(u, "://")
+  if c < 0 { return "/" }
+  let start = c + 3
+  let n = r4_len(u)
+  let mut i = start
+  while i < n {
+    let ch = r4_get8(u, i)
+    if ch == 47 || ch == 63 || ch == 35 { break }
+    i = i + 1
+  }
+  if i >= n || r4_get8(u, i) != 47 { return "/" }
+  let pstart = i
+  while i < n {
+    let ch = r4_get8(u, i)
+    if ch == 63 || ch == 35 { break }
+    i = i + 1
+  }
+  return s_slice(u, pstart, i)
+}
+
+//@needs heap
+fn url_path_query_of(u: Int) -> Int {
+  let c = s_find_lit(u, "://")
+  if c < 0 { return "/" }
+  let start = c + 3
+  let n = r4_len(u)
+  let mut i = start
+  while i < n {
+    let ch = r4_get8(u, i)
+    if ch == 47 || ch == 63 || ch == 35 { break }
+    i = i + 1
+  }
+  if i >= n || r4_get8(u, i) == 35 { return "/" }
+  let b = buf_new()
+  if r4_get8(u, i) == 63 { buf_push_byte(b, 47) }
+  while i < n && r4_get8(u, i) != 35 {
+    buf_push_byte(b, r4_get8(u, i))
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn url_hash_of(u: Int) -> Int {
+  let h = s_find_byte_from(u, 0, 35)
+  if h < 0 { return s_empty() }
+  return s_slice(u, h, r4_len(u))
+}
+
+//@needs heap
+fn url_strip_hash(u: Int) -> Int {
+  let h = s_find_byte_from(u, 0, 35)
+  if h < 0 { return s_clone(u) }
+  return s_slice(u, 0, h)
+}
+
+//@needs heap
+fn url_resolve_rel(base_h: Int, rel_h: Int) -> Int {
+  if rel_h <= 0 || r4_len(rel_h) == 0 { return s_clone(base_h) }
+  if s_find_lit(rel_h, "://") > 0 { return s_clone(rel_h) }
+  if s_starts_ci_lit(rel_h, "about:") != 0 || s_starts_ci_lit(rel_h, "data:") != 0 || s_starts_ci_lit(rel_h, "javascript:") != 0 {
+    return s_clone(rel_h)
+  }
+  let b = buf_new()
+  if r4_get8(rel_h, 0) == 35 {
+    let no_h = url_strip_hash(base_h)
+    bp_owned(b, no_h)
+    buf_push_str(b, rel_h)
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  let orig = url_origin_of(base_h)
+  if s_eq_lit(orig, "null") != 0 {
+    r4_free(orig)
+    buf_free(b)
+    return s_clone(rel_h)
+  }
+  if r4_get8(rel_h, 0) == 47 {
+    if r4_len(rel_h) > 1 && r4_get8(rel_h, 1) == 47 {
+      let sch = url_scheme_of(base_h)
+      bp_owned(b, sch)
+      buf_push_byte(b, 58)
+      buf_push_str(b, rel_h)
+      r4_free(orig)
+      let out = buf_to_str(b)
+      buf_free(b)
+      return out
+    }
+    bp_owned(b, orig)
+    buf_push_str(b, rel_h)
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  bp_owned(b, orig)
+  let bp = url_path_of(base_h)
+  let sl = s_last_byte(bp, 47)
+  if sl >= 0 {
+    let dir = s_slice(bp, 0, sl + 1)
+    bp_owned(b, dir)
+  } else {
+    buf_push_byte(b, 47)
+  }
+  r4_free(bp)
+  buf_push_str(b, rel_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn url_has_userinfo(u: Int) -> Int {
+  let auth = url_auth_of(u)
+  let has = if s_find_byte_from(auth, 0, 64) >= 0 { 1 } else { 0 }
+  r4_free(auth)
+  return has
+}
+
+//@needs heap
+fn url_is_loopback_host(host_h: Int) -> Int {
+  if s_eq_ci_lit(host_h, "127.0.0.1") != 0 { return 1 }
+  if s_eq_ci_lit(host_h, "localhost") != 0 { return 1 }
+  if s_eq_ci_lit(host_h, "::1") != 0 { return 1 }
+  if s_eq_ci_lit(host_h, "[::1]") != 0 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn url_escape_form(s_h: Int) -> Int {
+  let b = buf_new()
+  let n = if s_h > 0 { r4_len(s_h) } else { 0 }
+  let hex = "0123456789ABCDEF"
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s_h, i)
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126 {
+      buf_push_byte(b, c)
+    } else if c == 32 {
+      buf_push_byte(b, 43)
+    } else {
+      buf_push_byte(b, 37)
+      buf_push_byte(b, r4_get8(hex, shr(c, 4) & 15))
+      buf_push_byte(b, r4_get8(hex, c & 15))
+    }
+    i = i + 1
+  }
+  r4_free(hex)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// --- Safe Ordered String->String Key-Value Store (immune to '__proto__') ---
+// Layout (8 bytes): [0]=keys_vec, [1]=vals_vec
+
+//@needs heap
+fn kv_new() -> Int {
+  let kv = r4_alloc(8)
+  r4_set32(kv, 0, vec_new())
+  r4_set32(kv, 1, vec_new())
+  return kv
+}
+
+//@needs heap
+fn kv_len(kv: Int) -> Int {
+  return vec_len(r4_get32(kv, 0))
+}
+
+//@needs heap
+fn kv_key_at(kv: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(kv, 0), idx)
+}
+
+//@needs heap
+fn kv_val_at(kv: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(kv, 1), idx)
+}
+
+//@needs heap
+fn kv_find_idx(kv: Int, key_h: Int) -> Int {
+  let ks = r4_get32(kv, 0)
+  let n = vec_len(ks)
+  let mut i = 0
+  while i < n {
+    if str_eq(vec_get(ks, i), key_h) != 0 { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn kv_find_ci_idx(kv: Int, key_h: Int) -> Int {
+  let ks = r4_get32(kv, 0)
+  let n = vec_len(ks)
+  let mut i = 0
+  while i < n {
+    if s_eq_ci(vec_get(ks, i), key_h) != 0 { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn kv_get(kv: Int, key_h: Int) -> Int {
+  let idx = kv_find_idx(kv, key_h)
+  if idx < 0 { return 0 }
+  return vec_get(r4_get32(kv, 1), idx)
+}
+
+//@needs heap
+fn kv_set_owned(kv: Int, key_h: Int, val_h: Int) -> Int {
+  let ks = r4_get32(kv, 0)
+  let vs = r4_get32(kv, 1)
+  let idx = kv_find_idx(kv, key_h)
+  if idx >= 0 {
+    r4_free(key_h)
+    r4_free(vec_get(vs, idx))
+    vec_set(vs, idx, val_h)
+    return idx
+  }
+  vec_push(ks, key_h)
+  vec_push(vs, val_h)
+  return vec_len(ks) - 1
+}
+
+//@needs heap
+fn kv_del(kv: Int, key_h: Int) -> Int {
+  let ks = r4_get32(kv, 0)
+  let vs = r4_get32(kv, 1)
+  let idx = kv_find_idx(kv, key_h)
+  if idx < 0 { return 0 }
+  r4_free(vec_get(ks, idx))
+  r4_free(vec_get(vs, idx))
+  let last = vec_len(ks) - 1
+  if idx < last {
+    vec_set(ks, idx, vec_get(ks, last))
+    vec_set(vs, idx, vec_get(vs, last))
+  }
+  r4_set32(ks, 1, last)
+  r4_set32(vs, 1, last)
+  return 1
+}
+
+//@needs heap
+fn kv_clear(kv: Int) -> Int {
+  let ks = r4_get32(kv, 0)
+  let vs = r4_get32(kv, 1)
+  let mut i = 0
+  while i < vec_len(ks) {
+    r4_free(vec_get(ks, i))
+    r4_free(vec_get(vs, i))
+    i = i + 1
+  }
+  vec_clear(ks)
+  vec_clear(vs)
+  return 0
+}
+
+//@needs heap
+fn kv_free(kv: Int) -> Int {
+  if kv <= 0 { return 0 }
+  kv_clear(kv)
+  vec_free(r4_get32(kv, 0))
+  vec_free(r4_get32(kv, 1))
+  return r4_free(kv)
+}

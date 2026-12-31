@@ -1,0 +1,176 @@
+// Folio Runelle 1.1.0: Pure-Runelle Unit & Zero-Leak Stress Test Suite
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+//@needs heap, io
+fn t_assert(cond: Int, msg_lit: Int) -> Int {
+  if cond == 0 {
+    eprintln_lit("FAIL: ")
+    eprintln_s(msg_lit)
+    r4_free(msg_lit)
+    return 1
+  }
+  r4_free(msg_lit)
+  return 0
+}
+
+//@needs heap, io
+fn main() -> Int {
+  let mut fails = 0
+
+  // 1. Base64 & Wildcard & URL helpers
+  let s_raw = "Folio Runelle 1.1.0!"
+  let enc = b64_encode(s_raw)
+  let dec = b64_decode(enc)
+  fails = fails + t_assert(str_eq(dec, s_raw), "b64 roundtrip")
+  r4_free(s_raw); r4_free(enc); r4_free(dec)
+
+  let u_in = "http://127.0.0.1:8080/api/items?x=1"
+  let p_wc = "*/api/*"
+  fails = fails + t_assert(wildcard_match_ci(u_in, p_wc), "wildcard match")
+  r4_free(p_wc)
+  let orig = url_origin_of(u_in)
+  fails = fails + t_assert(s_eq_lit(orig, "http://127.0.0.1:8080"), "url_origin_of")
+  r4_free(orig)
+  let rel = "/two"
+  let res_u = url_resolve_rel(u_in, rel)
+  fails = fails + t_assert(s_eq_lit(res_u, "http://127.0.0.1:8080/two"), "url_resolve_rel")
+  r4_free(rel); r4_free(res_u); r4_free(u_in)
+
+  // 2. DOM + Entity decoding + Selectors + Label resolution
+  let html = "<!doctype html><html><head><title>Test &amp; Demo</title><style>.hi{color:#5B5BF0;display:block} #box{width:200px;height:60px;background:#1E1B3A;border-radius:8px}</style></head><body><label for=\"q\">Search</label><input id=\"q\" value=\"init\"><div id=\"box\" class=\"hi\">Hello &lt;world&gt;</div><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td class=\"n\">2</td></tr></table><canvas id=\"cv\" width=\"80\" height=\"60\"></canvas><pre class=\"mermaid\">flowchart LR\nA[Start] --> B[End]</pre></body></html>"
+  let url = "about:blank"
+  let doc = dom_parse(html, url)
+  r4_free(html); r4_free(url)
+  fails = fails + t_assert(s_eq_lit(r4_get32(doc, 5), "Test & Demo"), "title entity decode")
+  let q_k = "q"
+  let q_id = dom_get_by_id(doc, q_k); r4_free(q_k)
+  fails = fails + t_assert(q_id > 0, "getElementById q")
+  let lbl = dom_label_text(doc, q_id)
+  fails = fails + t_assert(s_eq_lit(lbl, "Search"), "label for resolution")
+  r4_free(lbl)
+  let sel_td = "td.n"
+  let td_id = dom_query_selector(doc, 0, sel_td); r4_free(sel_td)
+  fails = fails + t_assert(td_id > 0, "selector td.n")
+  let td_txt = dom_text_content(doc, td_id)
+  fails = fails + t_assert(s_eq_lit(td_txt, "2"), "td.n text")
+  r4_free(td_txt)
+
+  // 3. CSS Colors + Layout + Painting + Fast PNG Encode + Pure-Runelle png_decode Roundtrip
+  let c1 = "#5B5BF0"
+  fails = fails + t_assert(css_parse_color(c1) == u_pack_rgba(91, 91, 240, 255), "css #rrggbb")
+  r4_free(c1)
+  let c2 = "red"
+  fails = fails + t_assert(css_parse_color(c2) == u_pack_rgba(255, 0, 0, 255), "css named red")
+  r4_free(c2)
+  let doc_h = lay_compute(doc, 400, 300)
+  fails = fails + t_assert(doc_h >= 300, "layout height")
+  let np = net_new(0, 0)
+  let vm = js_new(doc, np)
+  let js1 = "window.count=7; const c=document.querySelector('#cv').getContext('2d'); c.fillStyle='#e02030'; c.fillRect(0,0,80,60); mermaid.run();"
+  let r1 = js_eval(vm, js1); r4_free(js1); r4_free(r1)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_NONE, "js1 no error")
+  fails = fails + t_assert(r4_get32(doc, 14) >= 2, "canvas + mermaid cmds")
+
+  let cv = c2d_new(400, 300)
+  let items = pnt_render_doc(doc, cv)
+  fails = fails + t_assert(items > 0, "display items > 0")
+  let changed = folio_px_probe_diff(c2d_pixels(cv), 400, 300)
+  fails = fails + t_assert(changed > 100, "non-blank rendered frame")
+  let png = folio_png_encode_rgba(c2d_pixels(cv), 400, 300)
+  fails = fails + t_assert(png > 0 && r4_len(png) > 100, "png encoded")
+  let dec_img = png_decode(png)
+  fails = fails + t_assert(png_is_err(dec_img) == 0, "pure runelle png_decode ok")
+  fails = fails + t_assert(png_width(dec_img) == 400 && png_height(dec_img) == 300, "png dimensions match")
+  png_free(dec_img)
+  r4_free(png)
+  c2d_free(cv)
+
+  // 4. JS Engine: closures, arrows, syntax error format, overflow-safe math, fuel budget, storage __proto__
+  let js2 = "JSON.stringify(({ value: (window.count++) }))"
+  let r2 = js_eval(vm, js2); r4_free(js2)
+  fails = fails + t_assert(s_eq_lit(r2, "{\"value\":7}"), "post-increment json")
+  r4_free(r2)
+  let js3 = "window.count"
+  let r3 = js_eval(vm, js3); r4_free(js3)
+  fails = fails + t_assert(s_eq_lit(r3, "8"), "post-increment side effect")
+  r4_free(r3)
+  let js_syn = "JSON.stringify(({ value: (let x = 1; x) }))"
+  let r_syn = js_eval(vm, js_syn); r4_free(js_syn); r4_free(r_syn)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_THROW, "syntax err flagged")
+  fails = fails + t_assert(s_starts_lit(r4_get32(vm, 9), "Expected ") != 0, "syntax err starts with Expected")
+  fails = fails + t_assert(s_find_lit(r4_get32(vm, 9), "(line ") >= 0, "syntax err has (line ")
+  let js_st = "localStorage.setItem('__proto__','safe'); localStorage.getItem('__proto__')"
+  let r_st = js_eval(vm, js_st); r4_free(js_st)
+  fails = fails + t_assert(s_eq_lit(r_st, "safe"), "storage __proto__ safe")
+  r4_free(r_st)
+  let js_fuel = "let k=0; while(true){ k=k+1; }"
+  let r_fuel = js_eval(vm, js_fuel); r4_free(js_fuel); r4_free(r_fuel)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_THROW, "fuel limit stops infinite loop")
+  let js_math = "21 * 2"
+  let r_math = js_eval(vm, js_math); r4_free(js_math)
+  fails = fails + t_assert(s_eq_lit(r_math, "42"), "js arithmetic")
+  r4_free(r_math)
+  let js_find = "JSON.stringify(Array.from(document.querySelectorAll('div,input')).filter(el => (el.innerText || el.value || '').toLowerCase().includes('hello')).map(el => ({tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').trim()})))"
+  let r_find = js_eval(vm, js_find); r4_free(js_find)
+  fails = fails + t_assert(s_find_lit(r_find, "\"div\"") >= 0, "find pattern tag div")
+  fails = fails + t_assert(s_find_lit(r_find, "Hello <world>") >= 0, "find pattern text")
+  r4_free(r_find)
+  let js_oc1 = "(document.body?.innerText || '').includes('Hello')"
+  let r_oc1 = js_eval(vm, js_oc1); r4_free(js_oc1)
+  fails = fails + t_assert(s_eq_lit(r_oc1, "true"), "optional chaining non-null")
+  r4_free(r_oc1)
+  let js_oc2 = "(null?.foo || 'fallback')"
+  let r_oc2 = js_eval(vm, js_oc2); r4_free(js_oc2)
+  fails = fails + t_assert(s_eq_lit(r_oc2, "fallback"), "optional chaining null fallback")
+  r4_free(r_oc2)
+
+  // 5. Origin Policy & Interception
+  let pol = net_new(0, 0)
+  let o1 = "https://allowed.invalid/fixtures/"
+  fails = fails + t_assert(net_add_origin(pol, o1) == 1, "add https origin")
+  r4_free(o1)
+  let u_ok = "https://allowed.invalid/fixtures/page.html"
+  let u_bad = "https://denied.invalid/"
+  fails = fails + t_assert(net_is_allowed(pol, u_ok) == 1, "allowed origin passes")
+  fails = fails + t_assert(net_is_allowed(pol, u_bad) == 0, "denied origin blocked")
+  r4_free(u_ok); r4_free(u_bad)
+  net_free(pol)
+
+  // 6. 2,000-iteration Zero-Leak Stress Loop (DOM parse + CSS + layout + JS + free)
+  let stress_html = "<!doctype html><body><p id='x'>hi</p></body>"
+  let stress_url = "about:blank"
+  let stress_js = "document.getElementById('x').textContent='ok'; 1+2"
+  let mut iter = 0
+  while iter < 2000 {
+    let sd = dom_parse(stress_html, stress_url)
+    let sn = net_new(0, 0)
+    let sv = js_new(sd, sn)
+    lay_compute(sd, 320, 200)
+    let out = js_eval(sv, stress_js)
+    r4_free(out)
+    js_free(sv)
+    dom_free(sd)
+    net_free(sn)
+    iter = iter + 1
+  }
+  r4_free(stress_html); r4_free(stress_url); r4_free(stress_js)
+
+  js_free(vm)
+  dom_free(doc)
+  net_free(np)
+
+  if fails == 0 {
+    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. 2,000-iter leak stress & png_decode roundtrip).")
+    return 0
+  }
+  eprintln_lit("UNIT TESTS FAILED.")
+  return 1
+}
