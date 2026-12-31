@@ -35,6 +35,8 @@ extern fn folio_px_clear_clip() -> Int
 extern fn folio_px_begin(px_h: Int, w: Int, h: Int, bg_rgba: Int) -> Int
 extern fn folio_px_release(px_h: Int) -> Int
 extern fn folio_px_sync_r4(px_h: Int, w: Int, h: Int) -> Int
+extern fn folio_shm_close_cache() -> Int
+extern fn folio_shm_publish_fb(name_h: Int, px_h: Int, w: Int, h: Int) -> Int
 extern fn folio_px_get_rgba(px_h: Int, w: Int, h: Int, x: Int, y: Int) -> Int
 extern fn folio_px_hash(px_h: Int, w: Int, h: Int) -> Int
 extern fn folio_px_fill_rect(px_h: Int, w: Int, h: Int, x: Int, y: Int, rw: Int, rh: Int, rgba: Int) -> Int

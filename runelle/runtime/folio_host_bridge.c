@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -694,6 +695,204 @@ int32_t folio_px_sync_r4(int32_t px_h, int32_t w, int32_t h) {
         (void)r4_set32(px_h, (int32_t)i, (int32_t)fb->pix[i]);
     }
     return 1;
+}
+
+/* Direct C11 framebuffer -> R4SH shm_ring publish fast path (single memcpy,
+ * exact same 64-byte header & seqlock layout as runtime-stage4-synergy.c).
+ * Returns: >0 committed shmSeq, 0 if px_h has no native C11 FB (caller falls
+ * back to shm_ring.runelle), -1 on invalid name / missing segment / capacity error.
+ */
+enum {
+    FH_SHM_MAGIC = 0x52345348U,
+    FH_SHM_HDR_BYTES = 64U,
+    FH_SHM_MAX_CAP = 268435456U,
+    FH_SHM_MAX_NAME = 200U
+};
+
+typedef struct {
+    char name[256];
+    uint8_t *base;
+    size_t map_size;
+    uint32_t cap;
+#if defined(_WIN32)
+    HANDLE mapping;
+#endif
+    int active;
+} FhShmCache;
+
+static FhShmCache g_fh_shm;
+
+static uint32_t fh_atomic_load_acq(const uint32_t *p) {
+#if defined(_MSC_VER)
+    return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void fh_atomic_store_rel(uint32_t *p, uint32_t v) {
+#if defined(_MSC_VER)
+    (void)InterlockedExchange((volatile LONG *)p, (LONG)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+static int fh_normalize_shm_name(int32_t name_h, char *out, size_t out_cap) {
+    size_t raw_len = 0;
+    char *raw = fh_dup_cstr(name_h, &raw_len);
+    if (!raw || raw_len == 0U || raw_len > FH_SHM_MAX_NAME) {
+        free(raw);
+        return -1;
+    }
+    const char *body = (raw[0] == '/') ? (raw + 1) : raw;
+    size_t body_len = strlen(body);
+    if (body_len == 0U || body_len > FH_SHM_MAX_NAME) {
+        free(raw);
+        return -1;
+    }
+    for (size_t i = 0; i < body_len; i++) {
+        unsigned char c = (unsigned char)body[i];
+        if (c == '/' || c == '\\' || c < 32U || c == 127U) {
+            free(raw);
+            return -1;
+        }
+        if (c == '.' && i + 1U < body_len && body[i + 1U] == '.') {
+            free(raw);
+            return -1;
+        }
+    }
+#if defined(_WIN32)
+    int n = snprintf(out, out_cap, "Local\\%s", body);
+#else
+    int n = snprintf(out, out_cap, "/%s", body);
+#endif
+    free(raw);
+    if (n < 0 || (size_t)n >= out_cap) return -1;
+    return 0;
+}
+
+int32_t folio_shm_close_cache(void) {
+    if (!g_fh_shm.active) return 0;
+#if defined(_WIN32)
+    if (g_fh_shm.base) (void)UnmapViewOfFile(g_fh_shm.base);
+    if (g_fh_shm.mapping) (void)CloseHandle(g_fh_shm.mapping);
+    g_fh_shm.mapping = NULL;
+#else
+    if (g_fh_shm.base && g_fh_shm.map_size > 0U) {
+        (void)munmap(g_fh_shm.base, g_fh_shm.map_size);
+    }
+#endif
+    g_fh_shm.base = NULL;
+    g_fh_shm.map_size = 0U;
+    g_fh_shm.cap = 0U;
+    g_fh_shm.name[0] = '\0';
+    g_fh_shm.active = 0;
+    return 0;
+}
+
+static int fh_shm_open_cache(const char *norm) {
+    (void)folio_shm_close_cache();
+#if defined(_WIN32)
+    HANDLE hmap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, norm);
+    if (!hmap) return -1;
+    void *ptr = MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!ptr) {
+        (void)CloseHandle(hmap);
+        return -1;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < FH_SHM_HDR_BYTES) {
+        (void)UnmapViewOfFile(ptr);
+        (void)CloseHandle(hmap);
+        return -1;
+    }
+    uint8_t *base = (uint8_t *)ptr;
+    uint32_t *hdr = (uint32_t *)base;
+    uint32_t magic = fh_atomic_load_acq(&hdr[0]);
+    uint32_t cap = hdr[1];
+    if (magic != FH_SHM_MAGIC || cap == 0U || cap > FH_SHM_MAX_CAP ||
+        (size_t)FH_SHM_HDR_BYTES + (size_t)cap > mbi.RegionSize) {
+        (void)UnmapViewOfFile(ptr);
+        (void)CloseHandle(hmap);
+        return -1;
+    }
+    g_fh_shm.mapping = hmap;
+    g_fh_shm.base = base;
+    g_fh_shm.map_size = (size_t)FH_SHM_HDR_BYTES + (size_t)cap;
+    g_fh_shm.cap = cap;
+#else
+    int fd = shm_open(norm, O_RDWR, 0);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)FH_SHM_HDR_BYTES ||
+        (uint64_t)st.st_size > (uint64_t)FH_SHM_HDR_BYTES + (uint64_t)FH_SHM_MAX_CAP) {
+        (void)close(fd);
+        return -1;
+    }
+    size_t total = (size_t)st.st_size;
+    void *ptr = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void)close(fd);
+    if (ptr == MAP_FAILED) return -1;
+    uint8_t *base = (uint8_t *)ptr;
+    uint32_t *hdr = (uint32_t *)base;
+    uint32_t magic = fh_atomic_load_acq(&hdr[0]);
+    uint32_t cap = hdr[1];
+    if (magic != FH_SHM_MAGIC || cap == 0U || cap > FH_SHM_MAX_CAP ||
+        (size_t)FH_SHM_HDR_BYTES + (size_t)cap > total) {
+        (void)munmap(ptr, total);
+        return -1;
+    }
+    g_fh_shm.base = base;
+    g_fh_shm.map_size = total;
+    g_fh_shm.cap = cap;
+#endif
+    snprintf(g_fh_shm.name, sizeof(g_fh_shm.name), "%s", norm);
+    g_fh_shm.active = 1;
+    return 0;
+}
+
+int32_t folio_shm_publish_fb(int32_t name_h, int32_t px_h, int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return -1;
+    FhCanvas *fb = fh_fb_find(px_h, w, h);
+    if (!fb) return 0;
+    uint64_t pix_bytes64 = (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h * 4ULL;
+    if (pix_bytes64 > (uint64_t)FH_SHM_MAX_CAP) return -1;
+    size_t pix_bytes = (size_t)pix_bytes64;
+
+    char norm[256];
+    if (fh_normalize_shm_name(name_h, norm, sizeof(norm)) != 0) return -1;
+
+    int reused = 0;
+    if (g_fh_shm.active && strcmp(g_fh_shm.name, norm) == 0) {
+        reused = 1;
+    } else if (fh_shm_open_cache(norm) != 0) {
+        return -1;
+    }
+
+    uint32_t *hdr = (uint32_t *)g_fh_shm.base;
+    if (fh_atomic_load_acq(&hdr[0]) != FH_SHM_MAGIC || pix_bytes > (size_t)g_fh_shm.cap) {
+        if (!reused || fh_shm_open_cache(norm) != 0) return -1;
+        hdr = (uint32_t *)g_fh_shm.base;
+        if (fh_atomic_load_acq(&hdr[0]) != FH_SHM_MAGIC || pix_bytes > (size_t)g_fh_shm.cap) {
+            return -1;
+        }
+    }
+
+    uint32_t prev = fh_atomic_load_acq(&hdr[2]);
+    uint32_t next_seq = (prev < 2147483647U) ? (prev + 1U) : 1U;
+    uint32_t gen_odd = (hdr[8] & ~1U) + 1U;
+    fh_atomic_store_rel(&hdr[8], gen_odd);
+    hdr[3] = (uint32_t)w;
+    hdr[4] = (uint32_t)h;
+    hdr[5] = 1U; /* SHM_FMT_RGBA8 */
+    hdr[6] = (uint32_t)w * 4U;
+    hdr[7] = (uint32_t)pix_bytes;
+    memcpy(g_fh_shm.base + FH_SHM_HDR_BYTES, fb->pix, pix_bytes);
+    fh_atomic_store_rel(&hdr[2], next_seq);
+    fh_atomic_store_rel(&hdr[8], gen_odd + 1U);
+    return (int32_t)next_seq;
 }
 
 int32_t folio_px_get_rgba(int32_t px_h, int32_t w, int32_t h, int32_t x, int32_t y) {

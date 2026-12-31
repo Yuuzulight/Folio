@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -357,3 +358,207 @@ test('Native Runelle Arcana + Native Runelle Folio E2E: full lifecycle, WS scree
     await site.close();
   }
 });
+
+const SHM_MAGIC = 0x52345348;
+const SHM_HDR_BYTES = 64;
+
+function createPosixShmRing(name, capBytes) {
+  const shmPath = path.join('/dev/shm', name);
+  const fd = fs.openSync(shmPath, 'w+', 0o600);
+  fs.ftruncateSync(fd, SHM_HDR_BYTES + capBytes);
+  const hdr = Buffer.alloc(SHM_HDR_BYTES);
+  hdr.writeUInt32LE(SHM_MAGIC, 0);
+  hdr.writeUInt32LE(capBytes, 4);
+  fs.writeSync(fd, hdr, 0, SHM_HDR_BYTES, 0);
+  return {
+    name,
+    shmPath,
+    readFrame() {
+      const h1 = Buffer.alloc(SHM_HDR_BYTES);
+      fs.readSync(fd, h1, 0, SHM_HDR_BYTES, 0);
+      const magic = h1.readUInt32LE(0);
+      const cap = h1.readUInt32LE(4);
+      const seq1 = h1.readUInt32LE(8);
+      const width = h1.readUInt32LE(12);
+      const height = h1.readUInt32LE(16);
+      const fmt = h1.readUInt32LE(20);
+      const stride = h1.readUInt32LE(24);
+      const payloadLen = h1.readUInt32LE(28);
+      const lock1 = h1.readUInt32LE(32);
+      assert.equal(magic, SHM_MAGIC);
+      assert.equal(lock1 & 1, 0, 'Expected committed (even) seqlock');
+      const pixels = Buffer.alloc(payloadLen);
+      if (payloadLen > 0) fs.readSync(fd, pixels, 0, payloadLen, SHM_HDR_BYTES);
+      const h2 = Buffer.alloc(SHM_HDR_BYTES);
+      fs.readSync(fd, h2, 0, SHM_HDR_BYTES, 0);
+      assert.equal(h2.readUInt32LE(32), lock1, 'Concurrent write detected');
+      assert.equal(h2.readUInt32LE(8), seq1, 'Sequence changed during read');
+      return { magic, cap, seq: seq1, width, height, fmt, stride, payloadLen, pixels };
+    },
+    unlink() {
+      try { fs.closeSync(fd); } catch {}
+      fs.rmSync(shmPath, { force: true });
+    },
+  };
+}
+
+function decodeRgbaPng(png) {
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  let pos = 8;
+  let w = 0, h = 0;
+  const idats = [];
+  while (pos + 8 <= png.length) {
+    const len = png.readUInt32BE(pos);
+    const type = png.subarray(pos + 4, pos + 8).toString('ascii');
+    const data = png.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      assert.equal(data[8], 8);
+      assert.equal(data[9], 6);
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const stride = w * 4;
+  const out = Buffer.alloc(h * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+  };
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[srcOff + i];
+      const a = i >= 4 ? out[dstOff + i - 4] : 0;
+      const b = y > 0 ? out[dstOff - stride + i] : 0;
+      const c = (y > 0 && i >= 4) ? out[dstOff - stride + i - 4] : 0;
+      let v = x;
+      if (f === 1) v = (x + a) & 255;
+      else if (f === 2) v = (x + b) & 255;
+      else if (f === 3) v = (x + ((a + b) >> 1)) & 255;
+      else if (f === 4) v = (x + paeth(a, b, c)) & 255;
+      out[dstOff + i] = v;
+    }
+  }
+  return { width: w, height: h, rgba: out };
+}
+
+function median(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+
+test('Folio <-> Arcana zero-copy shm_ring RGBA delivery, error safety & 7-trial paired latency', async (t) => {
+  const tag = `${process.pid}-${Date.now()}`;
+  const ring = createPosixShmRing(`folio-e2e-${tag}`, 1280 * 720 * 4);
+  const tiny = createPosixShmRing(`folio-tiny-${tag}`, 64);
+  const br = createBrokerClient();
+  const api = await startArcanaWithRealFolio();
+  try {
+    const html = "<!doctype html><html><body style='margin:0;background:#142840'><div style='width:200px;height:120px;background:#e02030'>hi</div></body></html>";
+    await br.req('hello');
+    await br.req('load', { urlLabel: 'about:blank', html });
+
+    // Error safety: empty, traversal, missing, undersized (no path leaks)
+    const errEmpty = await br.req('screenshot', { shmName: '' });
+    assert.equal(errEmpty.ok, false);
+    assert.equal(errEmpty.error.code, 'invalid_request');
+    const errTrav = await br.req('screenshot', { shmName: '../escape' });
+    assert.equal(errTrav.ok, false);
+    assert.equal(errTrav.error.code, 'shm_error');
+    assert.equal(JSON.stringify(errTrav).includes('/dev/shm'), false);
+    assert.equal(JSON.stringify(errTrav).includes('..'), false);
+    const errMiss = await br.req('screenshot', { shmName: `folio-missing-${tag}` });
+    assert.equal(errMiss.ok, false);
+    assert.equal(errMiss.error.code, 'shm_error');
+    const errTiny = await br.req('screenshot', { shmName: tiny.name });
+    assert.equal(errTiny.ok, false);
+    assert.equal(errTiny.error.code, 'shm_error');
+
+    // Byte-exact RGBA delivery vs stdio PNG
+    const shotPng = await br.req('screenshot');
+    assert.equal(shotPng.ok, true);
+    const decoded = decodeRgbaPng(Buffer.from(shotPng.data, 'base64'));
+
+    const shotShm = await br.req('screenshot', { shmName: ring.name });
+    assert.equal(shotShm.ok, true);
+    assert.equal(shotShm.format, 'rgba');
+    assert.equal(shotShm.shmSeq, 1);
+    assert.equal(shotShm.width, decoded.width);
+    assert.equal(shotShm.height, decoded.height);
+    assert.equal(shotShm.bytes, decoded.rgba.length);
+    const f1 = ring.readFrame();
+    assert.equal(f1.seq, 1);
+    assert.equal(f1.fmt, 1);
+    assert.equal(f1.width, decoded.width);
+    assert.equal(f1.height, decoded.height);
+    assert.equal(f1.stride, decoded.width * 4);
+    assert.equal(f1.payloadLen, decoded.rgba.length);
+    assert.equal(Buffer.compare(f1.pixels, decoded.rgba), 0, 'SHM RGBA must match PNG-decoded RGBA byte-for-byte');
+
+    // Arcana HTTP GET /v1/pages/{id}/screenshot?shmName=... -> Folio -> /dev/shm
+    const created = await (await api.req('POST', '/v1/pages', { body: { html } })).json();
+    const arcShotRes = await api.req('GET', `/v1/pages/${created.pageId}/screenshot?shmName=${encodeURIComponent(ring.name)}&format=rgba`);
+    assert.equal(arcShotRes.status, 200);
+    const arcMeta = await arcShotRes.json();
+    assert.equal(arcMeta.ok, true);
+    assert.equal(arcMeta.format, 'rgba');
+    assert.equal(arcMeta.shmSeq, 2);
+    assert.equal(arcMeta.bytes, decoded.rgba.length);
+    const f2 = ring.readFrame();
+    assert.equal(f2.seq, 2);
+    assert.equal(Buffer.compare(f2.pixels, decoded.rgba), 0);
+    const arcBadFmt = await api.req('GET', `/v1/pages/${created.pageId}/screenshot?shmName=${encodeURIComponent(ring.name)}&format=bmp`);
+    assert.equal(arcBadFmt.status, 400);
+    await api.req('DELETE', `/v1/pages/${created.pageId}`);
+
+    // 7-trial paired latency comparison on folio-hero.html (1280x720)
+    await br.req('load', { urlLabel: 'about:blank', html: fs.readFileSync(HERO_HTML, 'utf8') });
+    await br.req('screenshot');
+    await br.req('screenshot', { shmName: ring.name });
+    const pngMs = [];
+    const pngDecMs = [];
+    const shmMs = [];
+    for (let i = 0; i < 7; i++) {
+      const t0 = performance.now();
+      const rp = await br.req('screenshot');
+      const pngBytes = Buffer.from(rp.data, 'base64');
+      pngMs.push(performance.now() - t0);
+      decodeRgbaPng(pngBytes);
+      pngDecMs.push(performance.now() - t0);
+
+      const t1 = performance.now();
+      const rs = await br.req('screenshot', { shmName: ring.name });
+      const fr = ring.readFrame();
+      shmMs.push(performance.now() - t1);
+      assert.equal(fr.seq, rs.shmSeq);
+      assert.equal(fr.payloadLen, 1280 * 720 * 4);
+    }
+    const medPng = Number(median(pngMs).toFixed(2));
+    const medPngDec = Number(median(pngDecMs).toFixed(2));
+    const medShm = Number(median(shmMs).toFixed(2));
+    t.diagnostic(JSON.stringify({
+      paired_trials: 7,
+      viewport: '1280x720',
+      stdio_b64_png_median_ms: medPng,
+      stdio_b64_png_plus_decode_median_ms: medPngDec,
+      shm_ring_rgba_median_ms: medShm,
+      speedup_vs_b64_png: Number((medPng / medShm).toFixed(2)),
+      speedup_vs_decoded_rgba: Number((medPngDec / medShm).toFixed(2)),
+    }));
+  } finally {
+    await br.close();
+    await api.stop();
+    ring.unlink();
+    tiny.unlink();
+  }
+});
+

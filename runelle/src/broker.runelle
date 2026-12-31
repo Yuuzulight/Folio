@@ -11,15 +11,16 @@ extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
 
 const BRK_MAX_LINE: Int = 8388608
 
-// Broker state (64 bytes = 16 words):
+// Broker state (72 bytes = 18 words):
 //   [0]=parent_pid, [1]=net, [2]=doc (0 or owned), [3]=vm (0 or owned),
 //   [4]=cv (0 or owned Canvas2D), [5]=vp_w, [6]=vp_h, [7]=seq, [8]=frame_seq,
 //   [9]=ref_prefix_h, [10]=ref_counter, [11]=pointer_x, [12]=pointer_y,
-//   [13]=closed, [14]=last_bc_hash, [15]=sandbox_ok
+//   [13]=closed, [14]=last_bc_hash, [15]=sandbox_ok,
+//   [16]=shm_h (0 or open shm_ring), [17]=shm_name_h (0 or owned)
 
 //@needs heap
 fn brk_new(parent_pid: Int, allow_priv: Int, stream_events: Int) -> Int {
-  let br = r4_alloc(64)
+  let br = r4_alloc(72)
   r4_set32(br, 0, parent_pid)
   r4_set32(br, 1, net_new(allow_priv, stream_events))
   r4_set32(br, 2, 0)
@@ -42,12 +43,17 @@ fn brk_new(parent_pid: Int, allow_priv: Int, stream_events: Int) -> Int {
   r4_set32(br, 13, 0)
   r4_set32(br, 14, 0)
   r4_set32(br, 15, 0)
+  r4_set32(br, 16, 0)
+  r4_set32(br, 17, 0)
   return br
 }
 
 //@needs heap
 fn brk_free(br: Int) -> Int {
   if br <= 0 { return 0 }
+  folio_shm_close_cache()
+  let shm_h = r4_get32(br, 16); if shm_h > 0 { shm_close(shm_h) }
+  let shm_nm = r4_get32(br, 17); if shm_nm > 0 { r4_free(shm_nm) }
   let vm = r4_get32(br, 3); if vm > 0 { js_free(vm) }
   let doc = r4_get32(br, 2); if doc > 0 { dom_free(doc) }
   let cv = r4_get32(br, 4); if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
@@ -746,6 +752,92 @@ fn brk_handle_cdp(br: Int, id_n: Int, req: Int) -> Int {
   return brk_write_err_lits(id_n, "unsupported", "CDP method is not supported by this Folio broker.")
 }
 
+//@needs heap
+fn brk_shm_clear(br: Int) -> Int {
+  folio_shm_close_cache()
+  let old_h = r4_get32(br, 16)
+  if old_h > 0 { shm_close(old_h); r4_set32(br, 16, 0) }
+  let old_nm = r4_get32(br, 17)
+  if old_nm > 0 { r4_free(old_nm); r4_set32(br, 17, 0) }
+  return 0
+}
+
+// Publishes raw RGBA8 pixels into a caller-created shared-memory ring segment.
+// Fast path writes directly from the native C11 framebuffer via a single memcpy;
+// unbound Canvas2D handles fall back to shm_open + shm_write_rgba.
+// Never falls back to creating an unowned segment or leaking OS paths in errors.
+//@needs heap
+fn brk_screenshot_shm(br: Int, id_n: Int, shm_name_h: Int) -> Int {
+  if r4_get32(br, 2) <= 0 || r4_get32(br, 7) == 0 {
+    return brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+  }
+  if r4_get32(r4_get32(br, 2), 11) != 0 || r4_get32(r4_get32(br, 2), 10) != 0 { brk_render_now(br) }
+  let cv = r4_get32(br, 4)
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  let px_h = c2d_pixels(cv)
+  let expected = w * h * 4
+
+  let fast_seq = folio_shm_publish_fb(shm_name_h, px_h, w, h)
+  let mut next_seq = 0
+  let mut wrote = 0
+  if fast_seq > 0 {
+    next_seq = fast_seq
+    wrote = expected
+  } else if fast_seq < 0 {
+    return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment is unavailable, too small, or invalid.")
+  } else {
+    let mut shm_h = r4_get32(br, 16)
+    let cached_nm = r4_get32(br, 17)
+    let mut reused = 0
+    if shm_h > 0 && cached_nm > 0 && str_eq(cached_nm, shm_name_h) != 0 {
+      reused = 1
+    } else {
+      brk_shm_clear(br)
+      shm_h = shm_open(shm_name_h)
+      if shm_h <= 0 {
+        return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment is unavailable or invalid.")
+      }
+      r4_set32(br, 16, shm_h)
+      r4_set32(br, 17, s_clone(shm_name_h))
+    }
+    folio_px_sync_r4(px_h, w, h)
+    let prev = shm_seq(shm_h)
+    next_seq = if prev >= 0 && prev < 2147483647 { prev + 1 } else { 1 }
+    wrote = shm_write_rgba(shm_h, w, h, next_seq, px_h)
+    if wrote != expected && reused != 0 {
+      brk_shm_clear(br)
+      shm_h = shm_open(shm_name_h)
+      if shm_h > 0 {
+        r4_set32(br, 16, shm_h)
+        r4_set32(br, 17, s_clone(shm_name_h))
+        let prev2 = shm_seq(shm_h)
+        next_seq = if prev2 >= 0 && prev2 < 2147483647 { prev2 + 1 } else { 1 }
+        wrote = shm_write_rgba(shm_h, w, h, next_seq, px_h)
+      }
+    }
+    if wrote != expected {
+      return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment capacity is insufficient or write failed.")
+    }
+  }
+  r4_set32(br, 7, r4_get32(br, 7) + 1)
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  jr_write_val(b, id_n)
+  bp_lit(b, ",\"ok\":true,\"shmSeq\":")
+  buf_push_i32(b, next_seq)
+  bp_lit(b, ",\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, h)
+  bp_lit(b, ",\"format\":\"rgba\",\"bytes\":")
+  buf_push_i32(b, wrote)
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b); buf_free(b)
+  brk_write_line(out); r4_free(out)
+  return 0
+}
+
 // --- Dispatch Single Broker JSON Request ---
 //@needs heap
 fn brk_dispatch(br: Int, line_h: Int) -> Int {
@@ -829,7 +921,14 @@ fn brk_dispatch(br: Int, line_h: Int) -> Int {
   } else if s_eq_ci_lit(op, "snapshot") != 0 {
     brk_handle_snapshot(br, id_n)
   } else if s_eq_ci_lit(op, "screenshot") != 0 {
-    if r4_get32(br, 2) <= 0 || r4_get32(br, 7) == 0 {
+    let shm_n = jr_obj_get_ci_lit(req, "shmName")
+    if shm_n > 0 && jr_kind(shm_n) != JR_NULL {
+      if jr_kind(shm_n) != JR_STR || r4_len(r4_get32(shm_n, 1)) == 0 {
+        brk_write_err_lits(id_n, "invalid_request", "shmName must be a non-empty string.")
+      } else {
+        brk_screenshot_shm(br, id_n, r4_get32(shm_n, 1))
+      }
+    } else if r4_get32(br, 2) <= 0 || r4_get32(br, 7) == 0 {
       brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
     } else {
       if r4_get32(r4_get32(br, 2), 11) != 0 || r4_get32(r4_get32(br, 2), 10) != 0 { brk_render_now(br) }
