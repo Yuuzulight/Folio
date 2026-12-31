@@ -20,6 +20,7 @@ export const DISP_TABLE: Int = 5
 export const DISP_TABLE_ROW: Int = 6
 export const DISP_TABLE_CELL: Int = 7
 export const DISP_TABLE_GROUP: Int = 8
+export const DISP_GRID: Int = 9
 
 export const POS_STATIC: Int = 0
 export const POS_REL: Int = 1
@@ -303,11 +304,14 @@ fn css_parse_stylesheet(d: Int, css_h: Int) -> Int {
 
 // --- Computed Style Struct ---
 
+// Computed style layout (192 bytes = 48 words):
+//   [40]=grid_cols_vec (0 or owned vec: >=0 px, -N = N fr, CSS_AUTO = auto)
+//   [41]=col_gap (-1 = use [33]), [42]=row_gap (-1 = use [33]), [43]=grid_col_span (>=1)
 //@needs heap
 fn css_style_new() -> Int {
-  let st = r4_alloc(160)
+  let st = r4_alloc(192)
   let mut i = 0
-  while i < 40 { r4_set32(st, i, 0); i = i + 1 }
+  while i < 48 { r4_set32(st, i, 0); i = i + 1 }
   r4_set32(st, 0, DISP_BLOCK)
   r4_set32(st, 3, CSS_AUTO)
   r4_set32(st, 4, CSS_AUTO)
@@ -318,7 +322,157 @@ fn css_style_new() -> Int {
   r4_set32(st, 26, 16)
   r4_set32(st, 27, 400)
   r4_set32(st, 28, 24)
+  r4_set32(st, 40, 0)
+  r4_set32(st, 41, -1)
+  r4_set32(st, 42, -1)
+  r4_set32(st, 43, 1)
   return st
+}
+
+//@needs heap
+fn css_style_free(st: Int) -> Int {
+  if st <= 0 { return 0 }
+  let gc = r4_get32(st, 40)
+  if gc > 0 { vec_free(gc) }
+  return r4_free(st)
+}
+
+//@needs heap
+fn css_parse_grid_track_tok(tok_h: Int) -> Int {
+  let tr = s_trim(tok_h)
+  let mut res = CSS_AUTO
+  if s_ends_ci_lit(tr, "fr") != 0 {
+    let f = u_clamp(s_parse_i32_prefix(tr, 1), 1, 1000)
+    res = -f
+  } else if s_eq_ci_lit(tr, "auto") != 0 {
+    res = CSS_AUTO
+  } else {
+    res = u_max(0, s_parse_i32_prefix(tr, 0))
+  }
+  r4_free(tr)
+  return res
+}
+
+//@needs heap
+fn css_parse_grid_tracks_into(out_vec: Int, raw_h: Int) -> Int {
+  let n = r4_len(raw_h)
+  let mut i = 0
+  while i < n && vec_len(out_vec) < 64 {
+    while i < n && s_is_ws_byte(r4_get8(raw_h, i)) != 0 { i = i + 1 }
+    if i >= n { break }
+    let s = i
+    let mut depth = 0
+    while i < n {
+      let c = r4_get8(raw_h, i)
+      if c == 40 { depth = depth + 1 }
+      else if c == 41 { if depth > 0 { depth = depth - 1 } }
+      else if depth == 0 && s_is_ws_byte(c) != 0 { break }
+      i = i + 1
+    }
+    let tk = s_slice(raw_h, s, i)
+    if s_starts_ci_lit(tk, "repeat(") != 0 {
+      let lp = s_find_byte_from(tk, 0, 40)
+      let cm = s_find_byte_from(tk, lp + 1, 44)
+      let rp = s_last_byte(tk, 41)
+      if lp >= 0 && cm > lp && rp > cm {
+        let cnt_s = s_slice(tk, lp + 1, cm)
+        let cnt = u_clamp(s_parse_i32_prefix(cnt_s, 1), 1, 64)
+        r4_free(cnt_s)
+        let body_r = s_slice(tk, cm + 1, rp)
+        let body = s_trim(body_r)
+        r4_free(body_r)
+        let sub = vec_new()
+        let bn = r4_len(body)
+        let mut bi = 0
+        while bi < bn && vec_len(sub) < 16 {
+          while bi < bn && s_is_ws_byte(r4_get8(body, bi)) != 0 { bi = bi + 1 }
+          let bs = bi
+          let mut bd = 0
+          while bi < bn {
+            let bc = r4_get8(body, bi)
+            if bc == 40 { bd = bd + 1 }
+            else if bc == 41 { if bd > 0 { bd = bd - 1 } }
+            else if bd == 0 && s_is_ws_byte(bc) != 0 { break }
+            bi = bi + 1
+          }
+          if bi > bs {
+            let stk = s_slice(body, bs, bi)
+            if s_starts_ci_lit(stk, "minmax(") != 0 {
+              let mc = s_find_byte_from(stk, 7, 44)
+              let mr = s_last_byte(stk, 41)
+              if mc > 0 && mr > mc {
+                let mx = s_slice(stk, mc + 1, mr)
+                vec_push(sub, css_parse_grid_track_tok(mx))
+                r4_free(mx)
+              } else {
+                vec_push(sub, -1)
+              }
+            } else {
+              vec_push(sub, css_parse_grid_track_tok(stk))
+            }
+            r4_free(stk)
+          }
+        }
+        r4_free(body)
+        let mut r = 0
+        while r < cnt && vec_len(out_vec) < 64 {
+          let mut si = 0
+          while si < vec_len(sub) && vec_len(out_vec) < 64 {
+            vec_push(out_vec, vec_get(sub, si))
+            si = si + 1
+          }
+          r = r + 1
+        }
+        vec_free(sub)
+      }
+    } else if s_starts_ci_lit(tk, "minmax(") != 0 {
+      let mc = s_find_byte_from(tk, 7, 44)
+      let mr = s_last_byte(tk, 41)
+      if mc > 0 && mr > mc {
+        let mx = s_slice(tk, mc + 1, mr)
+        vec_push(out_vec, css_parse_grid_track_tok(mx))
+        r4_free(mx)
+      } else {
+        vec_push(out_vec, -1)
+      }
+    } else if r4_len(tk) > 0 {
+      vec_push(out_vec, css_parse_grid_track_tok(tk))
+    }
+    r4_free(tk)
+  }
+  return vec_len(out_vec)
+}
+
+//@needs heap
+fn css_parse_grid_span(val_h: Int) -> Int {
+  let tr = s_trim(val_h)
+  let mut sp = 1
+  if s_starts_ci_lit(tr, "span ") != 0 {
+    let rest = s_slice(tr, 5, r4_len(tr))
+    sp = u_clamp(s_parse_i32_prefix(rest, 1), 1, 64)
+    r4_free(rest)
+  } else {
+    let sl = s_find_byte_from(tr, 0, 47)
+    if sl > 0 {
+      let a_s = s_slice(tr, 0, sl)
+      let b_r = s_slice(tr, sl + 1, r4_len(tr))
+      let b_s = s_trim(b_r)
+      r4_free(b_r)
+      if s_starts_ci_lit(b_s, "span ") != 0 {
+        let rest = s_slice(b_s, 5, r4_len(b_s))
+        sp = u_clamp(s_parse_i32_prefix(rest, 1), 1, 64)
+        r4_free(rest)
+      } else {
+        let a = s_parse_i32_prefix(a_s, 1)
+        let b = s_parse_i32_prefix(b_s, a + 1)
+        sp = u_clamp(b - a, 1, 64)
+      }
+      r4_free(a_s)
+      r4_free(b_s)
+    }
+  }
+  r4_free(tr)
+  return sp
 }
 
 //@needs heap
@@ -460,6 +614,7 @@ fn css_apply_prop(st: Int, k: Int, v: Int) -> Int {
     else if s_eq_ci_lit(v, "inline") != 0 { r4_set32(st, 0, DISP_INLINE) }
     else if s_eq_ci_lit(v, "inline-block") != 0 { r4_set32(st, 0, DISP_INLINE_BLOCK) }
     else if s_eq_ci_lit(v, "flex") != 0 { r4_set32(st, 0, DISP_FLEX) }
+    else if s_eq_ci_lit(v, "grid") != 0 { r4_set32(st, 0, DISP_GRID) }
     else if s_eq_ci_lit(v, "table") != 0 { r4_set32(st, 0, DISP_TABLE) }
     else if s_eq_ci_lit(v, "table-row") != 0 { r4_set32(st, 0, DISP_TABLE_ROW) }
     else if s_eq_ci_lit(v, "table-cell") != 0 { r4_set32(st, 0, DISP_TABLE_CELL) }
@@ -535,7 +690,36 @@ fn css_apply_prop(st: Int, k: Int, v: Int) -> Int {
   } else if s_eq_ci_lit(k, "flex") != 0 {
     r4_set32(st, 32, u_max(0, s_parse_i32_prefix(v, 1)))
   } else if s_eq_ci_lit(k, "gap") != 0 {
-    r4_set32(st, 33, u_max(0, css_parse_px(v, 0)))
+    let tr = s_trim(v)
+    let sp = s_find_byte_from(tr, 0, 32)
+    if sp > 0 {
+      let s0 = s_slice(tr, 0, sp)
+      let s1 = s_slice(tr, sp + 1, r4_len(tr))
+      let rg = u_max(0, css_parse_px(s0, 0))
+      let cg = u_max(0, css_parse_px(s1, rg))
+      r4_free(s0); r4_free(s1)
+      r4_set32(st, 33, rg)
+      r4_set32(st, 42, rg)
+      r4_set32(st, 41, cg)
+    } else {
+      let g = u_max(0, css_parse_px(tr, 0))
+      r4_set32(st, 33, g)
+      r4_set32(st, 41, g)
+      r4_set32(st, 42, g)
+    }
+    r4_free(tr)
+  } else if s_eq_ci_lit(k, "column-gap") != 0 || s_eq_ci_lit(k, "grid-column-gap") != 0 {
+    r4_set32(st, 41, u_max(0, css_parse_px(v, 0)))
+  } else if s_eq_ci_lit(k, "row-gap") != 0 || s_eq_ci_lit(k, "grid-row-gap") != 0 {
+    r4_set32(st, 42, u_max(0, css_parse_px(v, 0)))
+  } else if s_eq_ci_lit(k, "grid-template-columns") != 0 {
+    let old_gc = r4_get32(st, 40)
+    if old_gc > 0 { vec_free(old_gc) }
+    let gv = vec_new()
+    css_parse_grid_tracks_into(gv, v)
+    r4_set32(st, 40, gv)
+  } else if s_eq_ci_lit(k, "grid-column") != 0 || s_eq_ci_lit(k, "grid-column-end") != 0 {
+    r4_set32(st, 43, css_parse_grid_span(v))
   } else if s_eq_ci_lit(k, "justify-content") != 0 {
     if s_eq_ci_lit(v, "space-between") != 0 { r4_set32(st, 34, 1) }
     else if s_eq_ci_lit(v, "center") != 0 { r4_set32(st, 34, 2) }
@@ -637,7 +821,7 @@ fn css_apply_ua(d: Int, nid: Int, st: Int) -> Int {
     r4_set32(st, 22, u_pack_rgba(180, 180, 200, 255))
     r4_set32(st, 24, if s_eq_ci_lit(tag, "button") != 0 { u_pack_rgba(235, 235, 245, 255) } else { u_pack_rgba(255, 255, 255, 255) })
     r4_set32(st, 23, 4)
-  } else if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "iframe") != 0 {
+  } else if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "svg") != 0 {
     r4_set32(st, 0, DISP_INLINE_BLOCK)
   }
   if dom_has_attr_lit(d, nid, "hidden") != 0 || dom_has_attr_lit(d, nid, "inert") != 0 {
@@ -751,7 +935,7 @@ fn css_compute_rec(d: Int, nid: Int, parent_st: Int) -> Int {
     }
 
     let old = r4_get32(nd, 18)
-    if old > 0 { r4_free(old) }
+    if old > 0 { css_style_free(old) }
     r4_set32(nd, 18, st)
 
     if r4_get32(st, 0) != DISP_NONE {

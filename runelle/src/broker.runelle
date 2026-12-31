@@ -50,7 +50,7 @@ fn brk_free(br: Int) -> Int {
   if br <= 0 { return 0 }
   let vm = r4_get32(br, 3); if vm > 0 { js_free(vm) }
   let doc = r4_get32(br, 2); if doc > 0 { dom_free(doc) }
-  let cv = r4_get32(br, 4); if cv > 0 { c2d_free(cv) }
+  let cv = r4_get32(br, 4); if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
   net_free(r4_get32(br, 1))
   r4_free(r4_get32(br, 9))
   return r4_free(br)
@@ -89,11 +89,11 @@ fn brk_maybe_broadcast_frame(br: Int, force: Int) -> Int {
   if r4_get32(np, 9) == 0 || r4_get32(br, 13) != 0 { return 0 }
   let cv = r4_get32(br, 4)
   if cv <= 0 { return 0 }
-  let h = c2d_hash(cv)
-  if force == 0 && h == r4_get32(br, 14) { return 0 }
-  r4_set32(br, 14, h)
   let w = c2d_width(cv)
   let ht = c2d_height(cv)
+  let h = folio_px_hash(c2d_pixels(cv), w, ht)
+  if force == 0 && h == r4_get32(br, 14) { return 0 }
+  r4_set32(br, 14, h)
   let png = folio_png_encode_rgba(c2d_pixels(cv), w, ht)
   if png <= 0 { return 0 }
   let b64 = b64_encode(png)
@@ -161,7 +161,7 @@ fn brk_render_now(br: Int) -> Int {
   let h = r4_get32(br, 6)
   let mut cv = r4_get32(br, 4)
   if cv <= 0 || c2d_width(cv) != w || c2d_height(cv) != h {
-    if cv > 0 { c2d_free(cv) }
+    if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
     cv = c2d_new(w, h)
     r4_set32(br, 4, cv)
   }
@@ -556,6 +556,196 @@ fn brk_dispatch_click_at(br: Int, x: Int, y: Int, btn: Int, count: Int) -> Int {
   return 0
 }
 
+// Serialize DOM subtree for CDP DOM.getDocument (bounded depth & node count).
+//@needs heap
+fn brk_write_dom_node_cdp(b: Int, doc: Int, nid: Int, depth: Int, budget: Int) -> Int {
+  let rem = r4_get32(budget, 0)
+  if rem <= 0 { return 0 }
+  r4_set32(budget, 0, rem - 1)
+  let nd = dom_node(doc, nid)
+  if nd <= 0 { return 0 }
+  let kind = r4_get32(nd, 0)
+  let ch = r4_get32(nd, 3)
+  let nch = if ch > 0 { vec_len(ch) } else { 0 }
+  bp_lit(b, "{\"nodeId\":"); buf_push_i32(b, nid + 1)
+  bp_lit(b, ",\"backendNodeId\":"); buf_push_i32(b, nid + 1)
+  if kind == NODE_DOC {
+    bp_lit(b, ",\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"documentURL\":")
+    jr_write_escaped_str(b, r4_get32(doc, 6))
+  } else if kind == NODE_ELEM {
+    let tag = r4_get32(nd, 1)
+    let utag = s_upper(tag)
+    bp_lit(b, ",\"nodeType\":1,\"nodeName\":"); jr_write_escaped_str(b, utag)
+    r4_free(utag)
+    bp_lit(b, ",\"localName\":"); jr_write_escaped_str(b, tag)
+    bp_lit(b, ",\"nodeValue\":\"\"")
+  } else {
+    bp_lit(b, ",\"nodeType\":3,\"nodeName\":\"#text\",\"localName\":\"\",\"nodeValue\":")
+    let tx = r4_get32(nd, 5)
+    if tx > 0 { jr_write_escaped_str(b, tx) } else { bp_lit(b, "\"\"") }
+  }
+  bp_lit(b, ",\"childNodeCount\":"); buf_push_i32(b, nch)
+  if ch > 0 && nch > 0 && depth > 0 && r4_get32(budget, 0) > 0 {
+    bp_lit(b, ",\"children\":[")
+    let mut i = 0
+    let mut wrote = 0
+    while i < nch && r4_get32(budget, 0) > 0 {
+      if wrote > 0 { buf_push_byte(b, 44) }
+      brk_write_dom_node_cdp(b, doc, vec_get(ch, i), depth - 1, budget)
+      wrote = wrote + 1
+      i = i + 1
+    }
+    buf_push_byte(b, 93)
+  }
+  buf_push_byte(b, 125)
+  return 0
+}
+
+//@needs heap
+fn brk_handle_cdp(br: Int, id_n: Int, req: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  if doc <= 0 || r4_get32(br, 7) == 0 {
+    return brk_write_err_lits(id_n, "invalid_state", "Load a document before sending CDP commands.")
+  }
+  let meth = jr_obj_get_str_ci(req, "method")
+  if meth <= 0 || r4_len(meth) == 0 {
+    return brk_write_err_lits(id_n, "invalid_request", "CDP method is required.")
+  }
+  let mut params = jr_obj_get_ci_lit(req, "params")
+  if params <= 0 || jr_kind(params) != JR_OBJ {
+    params = jr_obj_get_ci_lit(req, "parameters")
+  }
+  let has_p = if params > 0 && jr_kind(params) == JR_OBJ { 1 } else { 0 }
+
+  if s_eq_ci_lit(meth, "Page.getLayoutMetrics") != 0 {
+    if r4_get32(doc, 10) != 0 { lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6)) }
+    let vpw = r4_get32(br, 5)
+    let vph = r4_get32(br, 6)
+    let cw = u_max(vpw, r4_get32(doc, 12))
+    let ch = u_max(vph, r4_get32(doc, 13))
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"contentSize\":{\"x\":0,\"y\":0,\"width\":")
+    buf_push_i32(b, cw)
+    bp_lit(b, ",\"height\":"); buf_push_i32(b, ch)
+    bp_lit(b, "},\"layoutViewport\":{\"pageX\":0,\"pageY\":0,\"clientWidth\":")
+    buf_push_i32(b, vpw)
+    bp_lit(b, ",\"clientHeight\":"); buf_push_i32(b, vph)
+    bp_lit(b, "},\"cssVisualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":0,\"pageY\":0,\"clientWidth\":")
+    buf_push_i32(b, vpw)
+    bp_lit(b, ",\"clientHeight\":"); buf_push_i32(b, vph)
+    bp_lit(b, ",\"scale\":1}}}")
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Runtime.evaluate") != 0 {
+    let expr = if has_p != 0 { jr_obj_get_str_ci(params, "expression") } else { 0 }
+    if expr <= 0 {
+      return brk_write_err_lits(id_n, "invalid_request", "Runtime.evaluate requires params.expression.")
+    }
+    let vm = r4_get32(br, 3)
+    let val = js_eval(vm, expr)
+    brk_flush_events(br)
+    if r4_get32(vm, 10) == SIG_THROW {
+      r4_free(val)
+      let em = r4_get32(vm, 9)
+      if em > 0 { brk_write_err(id_n, "Runtime", em) }
+      else { brk_write_err_lits(id_n, "Runtime", "Script evaluation failed.") }
+    } else {
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      let b = buf_new()
+      bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"result\":{\"result\":{\"type\":\"string\",\"value\":")
+      jr_write_escaped_str(b, val)
+      bp_lit(b, "}}}")
+      r4_free(val)
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+    return 0
+  }
+  if s_eq_ci_lit(meth, "DOM.getDocument") != 0 {
+    let max_depth = if has_p != 0 { u_clamp(jr_obj_get_i32_ci(params, "depth", 4), 0, 8) } else { 4 }
+    let budget = r4_alloc(4)
+    r4_set32(budget, 0, 128)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"root\":")
+    brk_write_dom_node_cdp(b, doc, 0, max_depth, budget)
+    bp_lit(b, "}}")
+    r4_free(budget)
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Page.captureScreenshot") != 0 {
+    if r4_get32(doc, 11) != 0 || r4_get32(doc, 10) != 0 { brk_render_now(br) }
+    let cv = r4_get32(br, 4)
+    let png = folio_png_encode_rgba(c2d_pixels(cv), c2d_width(cv), c2d_height(cv))
+    let b64 = b64_encode(png); r4_free(png)
+    r4_set32(br, 7, r4_get32(br, 7) + 1)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"data\":\"")
+    bp_owned(b, b64)
+    bp_lit(b, "\"}}")
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Page.navigate") != 0 {
+    let url = if has_p != 0 { jr_obj_get_str_ci(params, "url") } else { 0 }
+    if url <= 0 || r4_len(url) == 0 {
+      return brk_write_err_lits(id_n, "invalid_request", "Page.navigate requires params.url.")
+    }
+    if brk_ensure_sandbox(br, id_n) == 0 { return 0 }
+    let m_get = "GET"
+    let res = net_fetch(r4_get32(br, 1), url, m_get, 0, 0, "document")
+    r4_free(m_get)
+    brk_flush_events(br)
+    if r4_get32(res, 0) == 0 {
+      brk_write_err(id_n, s_clone(r4_get32(res, 2)), r4_get32(res, 3))
+    } else {
+      let ct = r4_get32(res, 6)
+      let body = r4_get32(res, 5)
+      let final_u = r4_get32(res, 4)
+      let html = if s_eq_ci_lit(ct, "application/json") != 0 {
+        let pb = buf_new()
+        bp_lit(pb, "<!doctype html><meta charset=\"utf-8\"><pre>")
+        buf_push_str(pb, body)
+        bp_lit(pb, "</pre>")
+        let ps = buf_to_str(pb); buf_free(pb); ps
+      } else { s_clone(body) }
+      let old_vm = r4_get32(br, 3); if old_vm > 0 { js_free(old_vm) }
+      let old_doc = r4_get32(br, 2); if old_doc > 0 { dom_free(old_doc) }
+      let ndoc = dom_parse(html, final_u)
+      r4_free(html)
+      dom_set_ref_prefix(ndoc, r4_get32(br, 9))
+      r4_set32(ndoc, 9, r4_get32(br, 10))
+      r4_set32(br, 2, ndoc)
+      r4_set32(br, 7, 1)
+      let nvm = js_new(ndoc, r4_get32(br, 1))
+      r4_set32(br, 3, nvm)
+      lay_compute(ndoc, r4_get32(br, 5), r4_get32(br, 6))
+      js_run_inline_scripts(nvm)
+      brk_render_now(br)
+      brk_flush_events(br)
+      let b = buf_new()
+      bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"result\":{\"frameId\":\"main\",\"loaderId\":\"1\"}}")
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+      brk_maybe_broadcast_frame(br, 1)
+    }
+    net_res_free(res)
+    return 0
+  }
+  return brk_write_err_lits(id_n, "unsupported", "CDP method is not supported by this Folio broker.")
+}
+
 // --- Dispatch Single Broker JSON Request ---
 //@needs heap
 fn brk_dispatch(br: Int, line_h: Int) -> Int {
@@ -581,7 +771,9 @@ fn brk_dispatch(br: Int, line_h: Int) -> Int {
     return 0
   }
 
-  if s_eq_ci_lit(op, "hello") != 0 {
+  if s_eq_ci_lit(op, "cdp") != 0 {
+    brk_handle_cdp(br, id_n, req)
+  } else if s_eq_ci_lit(op, "hello") != 0 {
     if brk_ensure_sandbox(br, id_n) != 0 {
       let net_en = net_has_policy(r4_get32(br, 1))
       let b = buf_new()

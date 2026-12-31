@@ -124,9 +124,13 @@ fn dom_free(d: Int) -> Int {
       if at > 0 { kv_free(at) }
       if tx > 0 { r4_free(tx) }
       if vl > 0 { r4_free(vl) }
-      if cv > 0 { c2d_free(cv) }
+      if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
       if cdoc > 0 { dom_free(cdoc) }
-      if st > 0 { r4_free(st) }
+      if st > 0 {
+        let gc = r4_get32(st, 40)
+        if gc > 0 { vec_free(gc) }
+        r4_free(st)
+      }
       if ikv > 0 { kv_free(ikv) }
       if fj > 0 { r4_free(fj) }
       r4_free(nd)

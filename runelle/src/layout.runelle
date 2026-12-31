@@ -18,30 +18,76 @@ fn lay_font_scale(fs: Int) -> Int {
   return 1
 }
 
-// Estimate wrapped text height inside inner_w pixels.
+// Select TrueType font slot from computed style: 0=sans, 1=bold, 2=mono.
 //@needs heap
-fn lay_measure_text_h(txt_h: Int, fs: Int, lh: Int, inner_w: Int, preserve_nl: Int) -> Int {
+fn lay_font_slot(st: Int) -> Int {
+  if st <= 0 { return 0 }
+  if r4_get32(st, 37) != 0 { return 2 }
+  if r4_get32(st, 27) >= 600 { return 1 }
+  return 0
+}
+
+// Measure single-line string width in pixels using TrueType if loaded, else 8*scale bitmap fallback.
+//@needs heap
+fn lay_measure_str_w(txt_h: Int, fs: Int, slot: Int) -> Int {
+  if txt_h <= 0 || r4_len(txt_h) == 0 { return 0 }
+  let tw = folio_ttf_measure_w(txt_h, fs, slot)
+  if tw >= 0 { return tw }
+  return r4_len(txt_h) * 8 * lay_font_scale(fs)
+}
+
+// Estimate wrapped text height inside inner_w pixels using TrueType or bitmap metrics.
+//@needs heap
+fn lay_measure_text_h_slot(txt_h: Int, fs: Int, lh: Int, inner_w: Int, preserve_nl: Int, slot: Int) -> Int {
   let n = if txt_h > 0 { r4_len(txt_h) } else { 0 }
   if n == 0 { return 0 }
+  let use_ttf = folio_ttf_ready(slot)
   let sc = lay_font_scale(fs)
-  let gw = 8 * sc
-  let line_h = u_max(8 * sc + 2, lh)
-  let max_cols = u_max(1, inner_w / gw)
+  let line_h = if use_ttf != 0 { u_max(fs + 2, lh) } else { u_max(8 * sc + 2, lh) }
   if preserve_nl != 0 {
     let mut lines = 1
-    let mut col = 0
     let mut i = 0
     while i < n {
-      let c = r4_get8(txt_h, i)
-      if c == 10 { lines = lines + 1; col = 0 }
-      else if c != 13 { col = col + 1 }
+      if r4_get8(txt_h, i) == 10 { lines = lines + 1 }
       i = i + 1
     }
     return lines * line_h
   }
-  // Word wrap
+  if use_ttf == 0 {
+    let gw = 8 * sc
+    let max_cols = u_max(1, inner_w / gw)
+    let mut lines = 0
+    let mut col = 0
+    let mut i = 0
+    let mut saw_any = 0
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(txt_h, i)) != 0 { i = i + 1 }
+      if i >= n { break }
+      let s = i
+      while i < n && s_is_ws_byte(r4_get8(txt_h, i)) == 0 { i = i + 1 }
+      let wlen = i - s
+      saw_any = 1
+      if col == 0 {
+        col = wlen
+        lines = lines + 1
+        while col > max_cols { col = col - max_cols; lines = lines + 1 }
+      } else if col + 1 + wlen <= max_cols {
+        col = col + 1 + wlen
+      } else {
+        lines = lines + 1
+        col = wlen
+        while col > max_cols { col = col - max_cols; lines = lines + 1 }
+      }
+    }
+    if saw_any == 0 { return 0 }
+    return lines * line_h
+  }
+  let sp = " "
+  let sp_w = u_max(2, folio_ttf_measure_w(sp, fs, slot))
+  r4_free(sp)
+  let max_w = u_max(1, inner_w)
   let mut lines = 0
-  let mut col = 0
+  let mut cur_w = 0
   let mut i = 0
   let mut saw_any = 0
   while i < n {
@@ -49,22 +95,52 @@ fn lay_measure_text_h(txt_h: Int, fs: Int, lh: Int, inner_w: Int, preserve_nl: I
     if i >= n { break }
     let s = i
     while i < n && s_is_ws_byte(r4_get8(txt_h, i)) == 0 { i = i + 1 }
-    let wlen = i - s
+    let word = s_slice(txt_h, s, i)
+    let ww = folio_ttf_measure_w(word, fs, slot)
+    r4_free(word)
     saw_any = 1
-    if col == 0 {
-      col = wlen
+    if cur_w == 0 {
+      cur_w = ww
       lines = lines + 1
-      while col > max_cols { col = col - max_cols; lines = lines + 1 }
-    } else if col + 1 + wlen <= max_cols {
-      col = col + 1 + wlen
+    } else if cur_w + sp_w + ww <= max_w {
+      cur_w = cur_w + sp_w + ww
     } else {
       lines = lines + 1
-      col = wlen
-      while col > max_cols { col = col - max_cols; lines = lines + 1 }
+      cur_w = ww
     }
   }
   if saw_any == 0 { return 0 }
   return lines * line_h
+}
+
+//@needs heap
+fn lay_measure_text_h(txt_h: Int, fs: Int, lh: Int, inner_w: Int, preserve_nl: Int) -> Int {
+  return lay_measure_text_h_slot(txt_h, fs, lh, inner_w, preserve_nl, 0)
+}
+
+//@needs heap
+fn lay_parse_svg_vb_wh(vb_h: Int, out_wh: Int) -> Int {
+  r4_set32(out_wh, 0, 0)
+  r4_set32(out_wh, 1, 0)
+  if vb_h <= 0 { return 0 }
+  let n = r4_len(vb_h)
+  let mut i = 0
+  let mut idx = 0
+  while i < n && idx < 4 {
+    while i < n && (s_is_ws_byte(r4_get8(vb_h, i)) != 0 || r4_get8(vb_h, i) == 44) { i = i + 1 }
+    if i >= n { break }
+    let s = i
+    while i < n && s_is_ws_byte(r4_get8(vb_h, i)) == 0 && r4_get8(vb_h, i) != 44 { i = i + 1 }
+    if idx == 2 || idx == 3 {
+      let tk = s_slice(vb_h, s, i)
+      let v = u_max(0, s_parse_i32_prefix(tk, 0))
+      r4_free(tk)
+      r4_set32(out_wh, idx - 2, v)
+    }
+    idx = idx + 1
+  }
+  if idx >= 4 && r4_get32(out_wh, 0) > 0 && r4_get32(out_wh, 1) > 0 { return 1 }
+  return 0
 }
 
 //@needs heap
@@ -78,21 +154,34 @@ fn lay_is_inline_elem(d: Int, nid: Int) -> Int {
 
 //@needs heap
 fn lay_measure_inline_w(d: Int, nid: Int, fs: Int) -> Int {
-  let sc = lay_font_scale(fs)
-  let gw = 8 * sc
   let nd = dom_node(d, nid)
+  let st = r4_get32(nd, 18)
+  let slot = lay_font_slot(st)
   if r4_get32(nd, 0) == NODE_TEXT {
     let tx = r4_get32(nd, 5)
     if tx <= 0 { return 0 }
-    return r4_len(tx) * gw
+    return lay_measure_str_w(tx, fs, slot)
   }
   if r4_get32(nd, 0) != NODE_ELEM { return 0 }
   let tag = r4_get32(nd, 1)
-  let st = r4_get32(nd, 18)
   if st > 0 && r4_get32(st, 0) == DISP_NONE { return 0 }
   if s_eq_ci_lit(tag, "canvas") != 0 {
     let wa = dom_get_attr_lit(d, nid, "width")
     if wa > 0 { return s_parse_i32_prefix(wa, 300) }
+    return 300
+  }
+  if s_eq_ci_lit(tag, "svg") != 0 {
+    if st > 0 && r4_get32(st, 5) != CSS_AUTO { return r4_get32(st, 5) }
+    let wa = dom_get_attr_lit(d, nid, "width")
+    if wa > 0 { return u_max(1, s_parse_i32_prefix(wa, 300)) }
+    let vb = dom_get_attr_lit(d, nid, "viewbox")
+    if vb > 0 {
+      let wh = r4_alloc(8)
+      let ok = lay_parse_svg_vb_wh(vb, wh)
+      let vw = r4_get32(wh, 0)
+      r4_free(wh)
+      if ok != 0 { return vw }
+    }
     return 300
   }
   if s_eq_ci_lit(tag, "input") != 0 {
@@ -107,13 +196,13 @@ fn lay_measure_inline_w(d: Int, nid: Int, fs: Int) -> Int {
   }
   if s_eq_ci_lit(tag, "button") != 0 {
     let txt = dom_text_content(d, nid)
-    let w = u_max(64, r4_len(txt) * gw + 20)
+    let w = u_max(64, lay_measure_str_w(txt, fs, slot) + 20)
     r4_free(txt)
     if st > 0 && r4_get32(st, 5) != CSS_AUTO { return r4_get32(st, 5) }
     return w
   }
   let txt = dom_text_content(d, nid)
-  let w = r4_len(txt) * gw
+  let w = lay_measure_str_w(txt, fs, slot)
   r4_free(txt)
   return w
 }
@@ -122,7 +211,7 @@ fn lay_measure_inline_w(d: Int, nid: Int, fs: Int) -> Int {
 fn lay_box_control_wh(d: Int, nid: Int, st: Int, out_wh: Int) -> Int {
   let tag = dom_tag(d, nid)
   let fs = r4_get32(st, 26)
-  let sc = lay_font_scale(fs)
+  let slot = lay_font_slot(st)
   let mut w = r4_get32(st, 5)
   let mut h = r4_get32(st, 6)
   if s_eq_ci_lit(tag, "canvas") != 0 {
@@ -135,6 +224,25 @@ fn lay_box_control_wh(d: Int, nid: Int, st: Int, out_wh: Int) -> Int {
       if w == CSS_AUTO { w = c2d_width(cv) }
       if h == CSS_AUTO { h = c2d_height(cv) }
     }
+  } else if s_eq_ci_lit(tag, "svg") != 0 {
+    let vb = dom_get_attr_lit(d, nid, "viewbox")
+    let vb_wh = r4_alloc(8)
+    let has_vb = lay_parse_svg_vb_wh(vb, vb_wh)
+    let vbw = r4_get32(vb_wh, 0)
+    let vbh = r4_get32(vb_wh, 1)
+    r4_free(vb_wh)
+    let wa = dom_get_attr_lit(d, nid, "width")
+    let ha = dom_get_attr_lit(d, nid, "height")
+    if w == CSS_AUTO && wa > 0 && s_ends_ci_lit(wa, "%") == 0 {
+      w = u_max(1, s_parse_i32_prefix(wa, 300))
+    }
+    if h == CSS_AUTO && ha > 0 && s_ends_ci_lit(ha, "%") == 0 {
+      h = u_max(1, s_parse_i32_prefix(ha, 150))
+    }
+    if w == CSS_AUTO && h != CSS_AUTO && has_vb != 0 { w = u_max(1, (h * vbw) / vbh) }
+    if h == CSS_AUTO && w != CSS_AUTO && has_vb != 0 { h = u_max(1, (w * vbh) / vbw) }
+    if w == CSS_AUTO { w = if has_vb != 0 { vbw } else { 300 } }
+    if h == CSS_AUTO { h = if has_vb != 0 { vbh } else { 150 } }
   } else if s_eq_ci_lit(tag, "iframe") != 0 {
     if w == CSS_AUTO {
       let wa = dom_get_attr_lit(d, nid, "width")
@@ -164,10 +272,13 @@ fn lay_box_control_wh(d: Int, nid: Int, st: Int, out_wh: Int) -> Int {
   } else if s_eq_ci_lit(tag, "button") != 0 {
     if w == CSS_AUTO {
       let txt = dom_text_content(d, nid)
-      w = u_max(64, r4_len(txt) * 8 * sc + 20)
+      w = u_max(64, lay_measure_str_w(txt, fs, slot) + 20)
       r4_free(txt)
     }
-    if h == CSS_AUTO { h = u_max(28, 8 * sc + 14) }
+    let use_ttf = folio_ttf_ready(slot)
+    if h == CSS_AUTO {
+      h = if use_ttf != 0 { u_max(28, fs + 12) } else { u_max(28, 8 * lay_font_scale(fs) + 14) }
+    }
   }
   r4_set32(out_wh, 0, w)
   r4_set32(out_wh, 1, h)
@@ -378,6 +489,152 @@ fn lay_flex(d: Int, nid: Int, ix: Int, iy: Int, iw: Int) -> Int {
   return max_h
 }
 
+//@needs heap
+fn lay_grid(d: Int, nid: Int, ix: Int, iy: Int, iw: Int) -> Int {
+  let nd = dom_node(d, nid)
+  let st = r4_get32(nd, 18)
+  let cgap = if r4_get32(st, 41) >= 0 { r4_get32(st, 41) } else { r4_get32(st, 33) }
+  let rgap = if r4_get32(st, 42) >= 0 { r4_get32(st, 42) } else { r4_get32(st, 33) }
+  let ch = r4_get32(nd, 3)
+
+  let items = vec_new()
+  let mut i = 0
+  while i < vec_len(ch) {
+    let cid = vec_get(ch, i)
+    if dom_kind(d, cid) == NODE_ELEM {
+      let cst = css_style_of(d, cid)
+      if cst > 0 && r4_get32(cst, 0) != DISP_NONE {
+        let cpos = r4_get32(cst, 2)
+        if cpos == POS_FIXED || cpos == POS_ABS {
+          lay_node(d, cid, 0, 0, iw, 0)
+        } else {
+          vec_push(items, cid)
+        }
+      }
+    }
+    i = i + 1
+  }
+  let ni = vec_len(items)
+  if ni == 0 { vec_free(items); return 0 }
+
+  let gc = r4_get32(st, 40)
+  let ncols = if gc > 0 && vec_len(gc) > 0 { vec_len(gc) } else { 1 }
+  let total_cgap = if ncols > 1 { cgap * (ncols - 1) } else { 0 }
+
+  let col_w = vec_new()
+  let mut fixed_sum = 0
+  let mut fr_sum = 0
+  let mut last_fr = -1
+  i = 0
+  while i < ncols {
+    let spec = if gc > 0 && vec_len(gc) > 0 { vec_get(gc, i) } else { -1 }
+    if spec < 0 && spec != CSS_AUTO {
+      let fr = -spec
+      fr_sum = fr_sum + fr
+      last_fr = i
+      vec_push(col_w, 0)
+    } else if spec == CSS_AUTO {
+      fr_sum = fr_sum + 1
+      last_fr = i
+      vec_push(col_w, 0)
+    } else {
+      fixed_sum = fixed_sum + spec
+      vec_push(col_w, spec)
+    }
+    i = i + 1
+  }
+  let rem_w = u_max(0, iw - fixed_sum - total_cgap)
+  if fr_sum > 0 {
+    let mut used_fr = 0
+    i = 0
+    while i < ncols {
+      let spec = if gc > 0 && vec_len(gc) > 0 { vec_get(gc, i) } else { -1 }
+      if spec < 0 || spec == CSS_AUTO {
+        let fr = if spec == CSS_AUTO { 1 } else { -spec }
+        let w_i = if i == last_fr { u_max(0, rem_w - used_fr) } else { (rem_w * fr) / fr_sum }
+        vec_set(col_w, i, w_i)
+        used_fr = used_fr + w_i
+      }
+      i = i + 1
+    }
+  }
+
+  let col_x = vec_new()
+  let mut acc_x = ix
+  i = 0
+  while i < ncols {
+    vec_push(col_x, acc_x)
+    acc_x = acc_x + vec_get(col_w, i) + cgap
+    i = i + 1
+  }
+
+  let row_items = vec_new()
+  let mut cy = iy
+  let mut col = 0
+  let mut row_h = 0
+  let mut rows = 0
+  i = 0
+  while i < ni {
+    let cid = vec_get(items, i)
+    let cst = css_style_of(d, cid)
+    let span = u_clamp(r4_get32(cst, 43), 1, ncols)
+    if col > 0 && col + span > ncols {
+      // Equalize heights across completed row
+      let mut rk = 0
+      while rk < vec_len(row_items) {
+        let rnd = dom_node(d, vec_get(row_items, rk))
+        if r4_get32(rnd, 15) < row_h { r4_set32(rnd, 15, row_h) }
+        rk = rk + 1
+      }
+      vec_clear(row_items)
+      cy = cy + row_h + rgap
+      col = 0
+      row_h = 0
+      rows = rows + 1
+    }
+    let mut item_w = cgap * (span - 1)
+    let mut s_i = 0
+    while s_i < span {
+      item_w = item_w + vec_get(col_w, col + s_i)
+      s_i = s_i + 1
+    }
+    let cx = vec_get(col_x, col)
+    let h = lay_node(d, cid, cx, cy, item_w, 0)
+    if h > row_h { row_h = h }
+    vec_push(row_items, cid)
+    col = col + span
+    if col >= ncols {
+      let mut rk = 0
+      while rk < vec_len(row_items) {
+        let rnd = dom_node(d, vec_get(row_items, rk))
+        if r4_get32(rnd, 15) < row_h { r4_set32(rnd, 15, row_h) }
+        rk = rk + 1
+      }
+      vec_clear(row_items)
+      col = 0
+      if i + 1 < ni { cy = cy + row_h + rgap; row_h = 0 }
+      else { cy = cy + row_h; row_h = 0 }
+      rows = rows + 1
+    }
+    i = i + 1
+  }
+  if vec_len(row_items) > 0 {
+    let mut rk = 0
+    while rk < vec_len(row_items) {
+      let rnd = dom_node(d, vec_get(row_items, rk))
+      if r4_get32(rnd, 15) < row_h { r4_set32(rnd, 15, row_h) }
+      rk = rk + 1
+    }
+    cy = cy + row_h
+  }
+  let _ = rows
+  vec_free(row_items)
+  vec_free(col_x)
+  vec_free(col_w)
+  vec_free(items)
+  return cy - iy
+}
+
 // Returns total vertical height consumed (including vertical margins when in_flow).
 //@needs heap
 fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> Int {
@@ -391,8 +648,9 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
     let pst = if pid >= 0 { css_style_of(d, pid) } else { 0 }
     let fs = if pst > 0 { r4_get32(pst, 26) } else { 16 }
     let lh = if pst > 0 { r4_get32(pst, 28) } else { 24 }
+    let slot = lay_font_slot(pst)
     let is_pre = if pid >= 0 && dom_kind(d, pid) == NODE_ELEM && dom_is_tag(d, pid, "pre") != 0 { 1 } else { 0 }
-    let th = lay_measure_text_h(tx, fs, lh, avail_w, is_pre)
+    let th = lay_measure_text_h_slot(tx, fs, lh, avail_w, is_pre, slot)
     r4_set32(nd, 12, x)
     r4_set32(nd, 13, y)
     r4_set32(nd, 14, avail_w)
@@ -441,7 +699,7 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
   let b_box = r4_get32(st, 9)
 
   let tag = r4_get32(nd, 1)
-  let is_ctrl = if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "select") != 0 || s_eq_ci_lit(tag, "textarea") != 0 { 1 } else { 0 }
+  let is_ctrl = if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "svg") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "select") != 0 || s_eq_ci_lit(tag, "textarea") != 0 { 1 } else { 0 }
 
   let mut outer_w = u_max(0, avail_w - ml - mr)
   if r4_get32(st, 5) != CSS_AUTO {
@@ -487,9 +745,11 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
     }
   } else if disp == DISP_FLEX {
     content_h = lay_flex(d, nid, ix, iy, iw)
+  } else if disp == DISP_GRID {
+    content_h = lay_grid(d, nid, ix, iy, iw)
   } else if s_eq_ci_lit(tag, "pre") != 0 && dom_has_class(d, nid, "mermaid") == 0 {
     let txt = dom_text_content(d, nid)
-    content_h = lay_measure_text_h(txt, r4_get32(st, 26), r4_get32(st, 28), iw, 1)
+    content_h = lay_measure_text_h_slot(txt, r4_get32(st, 26), r4_get32(st, 28), iw, 1, lay_font_slot(st))
     r4_free(txt)
   } else if s_eq_ci_lit(tag, "pre") != 0 && dom_has_class(d, nid, "mermaid") != 0 {
     let cv = r4_get32(nd, 10)
@@ -500,6 +760,7 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
     let mut inline_x = ix
     let mut inline_row_h = 0
     let mut i = 0
+    let slot = lay_font_slot(st)
     while i < vec_len(ch) {
       let cid = vec_get(ch, i)
       let cnd = dom_node(d, cid)
@@ -507,7 +768,7 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
       if ck == NODE_TEXT {
         let tx = r4_get32(cnd, 5)
         if s_is_blank(tx) == 0 {
-          let th = lay_measure_text_h(tx, r4_get32(st, 26), r4_get32(st, 28), iw, 0)
+          let th = lay_measure_text_h_slot(tx, r4_get32(st, 26), r4_get32(st, 28), iw, 0, slot)
           if inline_x > ix { cy = cy + inline_row_h; inline_x = ix; inline_row_h = 0 }
           r4_set32(cnd, 12, ix)
           r4_set32(cnd, 13, cy)

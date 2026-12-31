@@ -167,8 +167,98 @@ fn main() -> Int {
   dom_free(doc)
   net_free(np)
 
+  // 7. TrueType Glyph Rasterization & Measurement (auto-discovered system TTF)
+  let ttf_ok = folio_ttf_ready(0)
+  fails = fails + t_assert(ttf_ok == 1, "ttf auto-discovery ready")
+  if ttf_ok != 0 {
+    let t_str = "Quarterly report"
+    let w16 = folio_ttf_measure_w(t_str, 16, 0)
+    let w32 = folio_ttf_measure_w(t_str, 32, 0)
+    fails = fails + t_assert(w16 > 40 && w32 > w16, "ttf width scales with px_size")
+    let tcv = c2d_new(300, 60)
+    let tpx = c2d_pixels(tcv)
+    folio_px_begin(tpx, 300, 60, u_pack_rgba(255, 255, 255, 255))
+    let sp = (24 & 65535) | (1 << 16)
+    let adv = folio_ttf_draw_text(tpx, 300, 60, 10, 10, t_str, u_pack_rgba(30, 27, 58, 255), sp)
+    fails = fails + t_assert(adv > 40, "ttf draw_text returns advance")
+    let tdiff = folio_px_probe_diff(tpx, 300, 60)
+    fails = fails + t_assert(tdiff > 50, "ttf rendered non-bg pixels")
+    let tpng = folio_png_encode_rgba(tpx, 300, 60)
+    let tdec = png_decode(tpng)
+    fails = fails + t_assert(png_is_err(tdec) == 0 && png_width(tdec) == 300 && png_height(tdec) == 60, "sub+rle png decode ok")
+    png_free(tdec)
+    r4_free(tpng)
+    folio_px_release(tpx)
+    c2d_free(tcv)
+    r4_free(t_str)
+  }
+
+  // 8. SVG Path & Shape Rasterizer (<path>, <circle>, <rect>, <line>, <polygon>, viewBox)
+  let svg_html = "<!doctype html><body style=\"margin:0\"><svg id=\"s\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\"><rect x=\"5\" y=\"5\" width=\"30\" height=\"25\" rx=\"4\" fill=\"#5B5BF0\"/><circle cx=\"65\" cy=\"40\" r=\"18\" fill=\"#2F8F5B\" stroke=\"#1E1B3A\" stroke-width=\"2\"/><path d=\"M90 10 L115 25 Q110 60 90 70 C80 55 85 30 90 10 Z\" fill=\"#e02030\"/></svg></body>"
+  let svg_u = "about:blank"
+  let sdoc = dom_parse(svg_html, svg_u)
+  r4_free(svg_html); r4_free(svg_u)
+  lay_compute(sdoc, 120, 80)
+  let scv = c2d_new(120, 80)
+  let spx = c2d_pixels(scv)
+  let sitems = pnt_render_doc(sdoc, scv)
+  fails = fails + t_assert(sitems >= 3, "svg painted 3+ vector shapes")
+  let p_rect = folio_px_get_rgba(spx, 120, 80, 20, 17)
+  let p_circ = folio_px_get_rgba(spx, 120, 80, 65, 40)
+  let p_path = folio_px_get_rgba(spx, 120, 80, 96, 35)
+  fails = fails + t_assert(p_rect == u_pack_rgba(91, 91, 240, 255), "svg rect fill exact")
+  fails = fails + t_assert(p_circ == u_pack_rgba(47, 143, 91, 255), "svg circle fill exact")
+  fails = fails + t_assert(p_path == u_pack_rgba(224, 32, 48, 255), "svg path fill exact")
+  folio_px_release(spx)
+  c2d_free(scv)
+  dom_free(sdoc)
+
+  // 9. CSS Grid Layout (repeat(3, 1fr), gap, grid-column: span 2, fixed + fr tracks)
+  let grid_html = "<!doctype html><body style=\"margin:0\"><div id=\"g1\" style=\"display:grid;grid-template-columns:repeat(3, 1fr);gap:10px;width:320px\"><div id=\"a\" style=\"height:20px\"></div><div id=\"b\" style=\"height:20px\"></div><div id=\"c\" style=\"height:20px\"></div><div id=\"d\" style=\"grid-column:span 2;height:30px\"></div><div id=\"e\" style=\"height:30px\"></div></div><div id=\"g2\" style=\"display:grid;grid-template-columns:100px 1fr 2fr;column-gap:20px;width:440px\"><div id=\"f1\" style=\"height:10px\"></div><div id=\"f2\" style=\"height:10px\"></div><div id=\"f3\" style=\"height:10px\"></div></div></body>"
+  let grid_u = "about:blank"
+  let gdoc = dom_parse(grid_html, grid_u)
+  r4_free(grid_html); r4_free(grid_u)
+  lay_compute(gdoc, 500, 200)
+  let ka = "a"; let kb = "b"; let kc = "c"; let kd = "d"; let ke = "e"
+  let na = dom_node(gdoc, dom_get_by_id(gdoc, ka))
+  let nb = dom_node(gdoc, dom_get_by_id(gdoc, kb))
+  let nc = dom_node(gdoc, dom_get_by_id(gdoc, kc))
+  let nd = dom_node(gdoc, dom_get_by_id(gdoc, kd))
+  let ne = dom_node(gdoc, dom_get_by_id(gdoc, ke))
+  r4_free(ka); r4_free(kb); r4_free(kc); r4_free(kd); r4_free(ke)
+  fails = fails + t_assert(r4_get32(na, 12) == 0 && r4_get32(na, 14) == 100, "grid col 0 x=0 w=100")
+  fails = fails + t_assert(r4_get32(nb, 12) == 110 && r4_get32(nb, 14) == 100, "grid col 1 x=110 w=100")
+  fails = fails + t_assert(r4_get32(nc, 12) == 220 && r4_get32(nc, 14) == 100, "grid col 2 x=220 w=100")
+  fails = fails + t_assert(r4_get32(nd, 12) == 0 && r4_get32(nd, 13) == 30 && r4_get32(nd, 14) == 210, "grid span 2 x=0 y=30 w=210")
+  fails = fails + t_assert(r4_get32(ne, 12) == 220 && r4_get32(ne, 13) == 30 && r4_get32(ne, 14) == 100, "grid item e x=220 y=30 w=100")
+  let kf1 = "f1"; let kf2 = "f2"; let kf3 = "f3"
+  let nf1 = dom_node(gdoc, dom_get_by_id(gdoc, kf1))
+  let nf2 = dom_node(gdoc, dom_get_by_id(gdoc, kf2))
+  let nf3 = dom_node(gdoc, dom_get_by_id(gdoc, kf3))
+  r4_free(kf1); r4_free(kf2); r4_free(kf3)
+  fails = fails + t_assert(r4_get32(nf1, 14) == 100 && r4_get32(nf2, 12) == 120 && r4_get32(nf2, 14) == 100 && r4_get32(nf3, 12) == 240 && r4_get32(nf3, 14) == 200, "grid 100px 1fr 2fr geometry")
+  dom_free(gdoc)
+
+  // 10. Broker CDP Page.getLayoutMetrics handler
+  let br = brk_new(0, 0, 0)
+  let bh = "<!doctype html><body style=\"margin:0\"><div style=\"width:1200px;height:900px\"></div></body>"
+  let bu = "about:blank"
+  let bdoc = dom_parse(bh, bu)
+  r4_free(bh); r4_free(bu)
+  r4_set32(br, 2, bdoc)
+  r4_set32(br, 3, js_new(bdoc, r4_get32(br, 1)))
+  r4_set32(br, 7, 1)
+  let creq_s = "{\"id\":\"cdp1\",\"op\":\"cdp\",\"method\":\"Page.getLayoutMetrics\",\"params\":{}}"
+  let creq = jr_parse(creq_s); r4_free(creq_s)
+  let cid_k = "id"
+  let cid_n = jr_obj_get_lit(creq, cid_k)
+  let crc = brk_handle_cdp(br, cid_n, creq)
+  fails = fails + t_assert(crc == 0 && r4_get32(bdoc, 13) >= 900, "broker cdp Page.getLayoutMetrics ok")
+  jr_free(creq)
+  brk_free(br)
+
   if fails == 0 {
-    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. 2,000-iter leak stress & png_decode roundtrip).")
+    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. TTF, SVG, Grid, CDP, 2,000-iter leak stress & png_decode roundtrip).")
     return 0
   }
   eprintln_lit("UNIT TESTS FAILED.")

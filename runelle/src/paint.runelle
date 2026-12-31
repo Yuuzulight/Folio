@@ -44,6 +44,23 @@ fn pnt_draw_text_clipped(cv: Int, x: Int, y: Int, txt_h: Int, col: Int, sc: Int,
 }
 
 //@needs heap
+fn pnt_draw_text_ttf(cv: Int, x: Int, y: Int, txt_h: Int, col: Int, fs: Int, slot: Int, clip: Int) -> Int {
+  let n = r4_len(txt_h)
+  if n == 0 { return 0 }
+  let cx0 = r4_get32(clip, 0)
+  let cy0 = r4_get32(clip, 1)
+  let cx1 = r4_get32(clip, 2)
+  let cy1 = r4_get32(clip, 3)
+  if x >= cx1 || y >= cy1 || y + fs + 8 <= cy0 { return 0 }
+  let sp = (fs & 65535) | ((slot & 255) << 16)
+  let adv = folio_ttf_draw_text(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), x, y, txt_h, col, sp)
+  if adv >= 0 { return adv }
+  let sc = lay_font_scale(fs)
+  pnt_draw_text_clipped(cv, x, y, txt_h, col, sc, clip)
+  return n * 8 * sc
+}
+
+//@needs heap
 fn pnt_transform_text(txt_h: Int, tt: Int) -> Int {
   if tt == 1 { return s_upper(txt_h) }
   if tt == 2 { return s_lower(txt_h) }
@@ -57,24 +74,42 @@ fn pnt_draw_wrapped_text(cv: Int, x: Int, y: Int, max_w: Int, txt_h: Int, st: In
   let col = r4_get32(st, 25)
   let align = r4_get32(st, 29)
   let tt = r4_get32(st, 30)
+  let slot = lay_font_slot(st)
+  let use_ttf = folio_ttf_ready(slot)
   let sc = lay_font_scale(fs)
-  let gw = 8 * sc
-  let line_h = u_max(8 * sc + 2, lh)
-  let max_cols = u_max(1, max_w / gw)
+  let line_h = if use_ttf != 0 { u_max(fs + 2, lh) } else { u_max(8 * sc + 2, lh) }
+  let y_off = if use_ttf != 0 { u_max(0, (line_h - fs) / 2 - 2) } else { 0 }
   let src = pnt_transform_text(txt_h, tt)
   let n = r4_len(src)
   let mut items = 0
   let line_buf = buf_new()
   let mut cur_y = y
   let mut i = 0
-  while i < n {
-    while i < n && s_is_ws_byte(r4_get8(src, i)) != 0 { i = i + 1 }
-    if i >= n { break }
-    let s = i
-    while i < n && s_is_ws_byte(r4_get8(src, i)) == 0 { i = i + 1 }
-    let wlen = i - s
-    let cur_len = buf_len(line_buf)
-    if cur_len > 0 && cur_len + 1 + wlen > max_cols {
+  if use_ttf == 0 {
+    let gw = 8 * sc
+    let max_cols = u_max(1, max_w / gw)
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(src, i)) != 0 { i = i + 1 }
+      if i >= n { break }
+      let s = i
+      while i < n && s_is_ws_byte(r4_get8(src, i)) == 0 { i = i + 1 }
+      let wlen = i - s
+      let cur_len = buf_len(line_buf)
+      if cur_len > 0 && cur_len + 1 + wlen > max_cols {
+        let ls = buf_to_str(line_buf)
+        let lw = r4_len(ls) * gw
+        let lx = if align == 2 { x + u_max(0, max_w - lw) }
+          else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+          else { x }
+        items = items + pnt_draw_text_clipped(cv, lx, cur_y, ls, col, sc, clip)
+        r4_free(ls)
+        buf_clear(line_buf)
+        cur_y = cur_y + line_h
+      }
+      if buf_len(line_buf) > 0 { buf_push_byte(line_buf, 32) }
+      buf_push_slice(line_buf, src, s, i)
+    }
+    if buf_len(line_buf) > 0 {
       let ls = buf_to_str(line_buf)
       let lw = r4_len(ls) * gw
       let lx = if align == 2 { x + u_max(0, max_w - lw) }
@@ -82,20 +117,48 @@ fn pnt_draw_wrapped_text(cv: Int, x: Int, y: Int, max_w: Int, txt_h: Int, st: In
         else { x }
       items = items + pnt_draw_text_clipped(cv, lx, cur_y, ls, col, sc, clip)
       r4_free(ls)
-      buf_clear(line_buf)
-      cur_y = cur_y + line_h
     }
-    if buf_len(line_buf) > 0 { buf_push_byte(line_buf, 32) }
-    buf_push_slice(line_buf, src, s, i)
-  }
-  if buf_len(line_buf) > 0 {
-    let ls = buf_to_str(line_buf)
-    let lw = r4_len(ls) * gw
-    let lx = if align == 2 { x + u_max(0, max_w - lw) }
-      else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
-      else { x }
-    items = items + pnt_draw_text_clipped(cv, lx, cur_y, ls, col, sc, clip)
-    r4_free(ls)
+  } else {
+    let sp_s = " "
+    let sp_w = u_max(2, folio_ttf_measure_w(sp_s, fs, slot))
+    r4_free(sp_s)
+    let lim_w = u_max(1, max_w)
+    let mut cur_w = 0
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(src, i)) != 0 { i = i + 1 }
+      if i >= n { break }
+      let s = i
+      while i < n && s_is_ws_byte(r4_get8(src, i)) == 0 { i = i + 1 }
+      let word = s_slice(src, s, i)
+      let ww = folio_ttf_measure_w(word, fs, slot)
+      r4_free(word)
+      if cur_w > 0 && cur_w + sp_w + ww > lim_w {
+        let ls = buf_to_str(line_buf)
+        let lw = folio_ttf_measure_w(ls, fs, slot)
+        let lx = if align == 2 { x + u_max(0, max_w - lw) }
+          else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+          else { x }
+        pnt_draw_text_ttf(cv, lx, cur_y + y_off, ls, col, fs, slot, clip)
+        items = items + 1
+        r4_free(ls)
+        buf_clear(line_buf)
+        cur_y = cur_y + line_h
+        cur_w = 0
+      }
+      if buf_len(line_buf) > 0 { buf_push_byte(line_buf, 32); cur_w = cur_w + sp_w }
+      buf_push_slice(line_buf, src, s, i)
+      cur_w = cur_w + ww
+    }
+    if buf_len(line_buf) > 0 {
+      let ls = buf_to_str(line_buf)
+      let lw = folio_ttf_measure_w(ls, fs, slot)
+      let lx = if align == 2 { x + u_max(0, max_w - lw) }
+        else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+        else { x }
+      pnt_draw_text_ttf(cv, lx, cur_y + y_off, ls, col, fs, slot, clip)
+      items = items + 1
+      r4_free(ls)
+    }
   }
   buf_free(line_buf)
   r4_free(src)
@@ -109,9 +172,11 @@ fn pnt_pre_rec(d: Int, nid: Int, cv: Int, x0: Int, st: Int, cur_xy: Int, clip: I
   let kind = r4_get32(nd, 0)
   let fs = r4_get32(st, 26)
   let lh = r4_get32(st, 28)
+  let slot = lay_font_slot(st)
+  let use_ttf = folio_ttf_ready(slot)
   let sc = lay_font_scale(fs)
-  let gw = 8 * sc
-  let line_h = u_max(8 * sc + 2, lh)
+  let line_h = if use_ttf != 0 { u_max(fs + 2, lh) } else { u_max(8 * sc + 2, lh) }
+  let y_off = if use_ttf != 0 { u_max(0, (line_h - fs) / 2 - 2) } else { 0 }
   let mut items = 0
   if kind == NODE_TEXT {
     let tx = r4_get32(nd, 5)
@@ -125,8 +190,16 @@ fn pnt_pre_rec(d: Int, nid: Int, cv: Int, x0: Int, st: Int, cur_xy: Int, clip: I
       let end = if nl >= 0 { nl } else { n }
       if end > i {
         let seg = s_slice(tx, i, end)
-        items = items + pnt_draw_text_clipped(cv, cx, cy, seg, col, sc, clip)
-        cx = cx + r4_len(seg) * gw
+        let adv = if use_ttf != 0 {
+          let sp = (fs & 65535) | ((slot & 255) << 16)
+          let w_ret = folio_ttf_draw_text(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), cx, cy + y_off, seg, col, sp)
+          items = items + 1
+          if w_ret >= 0 { w_ret } else { r4_len(seg) * 8 * sc }
+        } else {
+          items = items + pnt_draw_text_clipped(cv, cx, cy, seg, col, sc, clip)
+          r4_len(seg) * 8 * sc
+        }
+        cx = cx + adv
         r4_free(seg)
       }
       if nl >= 0 {
@@ -204,7 +277,6 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
   let vis = r4_get32(st, 1)
 
   if vis == 0 && bw > 0 && bh > 0 {
-    // Paint background & rounded border
     let cx0 = r4_get32(clip, 0)
     let cy0 = r4_get32(clip, 1)
     let cx1 = r4_get32(clip, 2)
@@ -236,6 +308,12 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
 
   let tag = r4_get32(nd, 1)
   if vis == 0 {
+    // Paint <svg> vector paths & shapes
+    if s_eq_ci_lit(tag, "svg") != 0 {
+      let scnt = diag_paint_svg(d, nid, cv, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb))
+      if scnt > 0 { items = items + scnt }
+      return items
+    }
     // Paint <canvas> surface
     if s_eq_ci_lit(tag, "canvas") != 0 {
       let ecv = r4_get32(nd, 10)
@@ -284,7 +362,9 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
           buf_free(mb)
           ms
         } else { s_clone(val) }
-        pnt_draw_text_clipped(cv, bx + 6, by + (bh - 8) / 2, disp_s, u_pack_rgba(30, 27, 58, 255), 1, clip)
+        let fs = u_min(r4_get32(st, 26), 14)
+        let ty_off = if folio_ttf_ready(0) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
+        pnt_draw_text_ttf(cv, bx + 6, by + ty_off, disp_s, u_pack_rgba(30, 27, 58, 255), fs, 0, clip)
         r4_free(disp_s)
       }
       r4_free(val)
@@ -292,12 +372,14 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
     }
     if s_eq_ci_lit(tag, "select") != 0 {
       let val = dom_get_value(d, nid)
+      let fs = u_min(r4_get32(st, 26), 14)
+      let ty_off = if folio_ttf_ready(0) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
       if r4_len(val) > 0 {
-        pnt_draw_text_clipped(cv, bx + 6, by + (bh - 8) / 2, val, u_pack_rgba(30, 27, 58, 255), 1, clip)
+        pnt_draw_text_ttf(cv, bx + 6, by + ty_off, val, u_pack_rgba(30, 27, 58, 255), fs, 0, clip)
       }
       r4_free(val)
       let caret = "v"
-      pnt_draw_text_clipped(cv, bx + bw - 14, by + (bh - 8) / 2, caret, u_pack_rgba(90, 90, 120, 255), 1, clip)
+      pnt_draw_text_ttf(cv, bx + bw - 14, by + ty_off, caret, u_pack_rgba(90, 90, 120, 255), fs, 0, clip)
       r4_free(caret)
       return items + 1
     }
@@ -305,8 +387,11 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
       let txt = dom_text_content(d, nid)
       let tr = s_trim(txt)
       r4_free(txt)
-      let tw = r4_len(tr) * 8
-      pnt_draw_text_clipped(cv, bx + u_max(4, (bw - tw) / 2), by + (bh - 8) / 2, tr, r4_get32(st, 25), 1, clip)
+      let fs = u_min(r4_get32(st, 26), 15)
+      let slot = lay_font_slot(st)
+      let tw = lay_measure_str_w(tr, fs, slot)
+      let ty_off = if folio_ttf_ready(slot) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
+      pnt_draw_text_ttf(cv, bx + u_max(4, (bw - tw) / 2), by + ty_off, tr, r4_get32(st, 25), fs, slot, clip)
       r4_free(tr)
       return items + 1
     }
@@ -376,7 +461,7 @@ fn pnt_render_doc(d: Int, cv: Int) -> Int {
     if bst > 0 && r4_get32(bst, 24) != 0 { root_bg = r4_get32(bst, 24) }
   }
   folio_px_clear_clip()
-  folio_px_fill_rect(c2d_pixels(cv), w, h, 0, 0, w, h, root_bg)
+  folio_px_begin(c2d_pixels(cv), w, h, root_bg)
   let clip = r4_alloc(16)
   r4_set32(clip, 0, 0); r4_set32(clip, 1, 0); r4_set32(clip, 2, w); r4_set32(clip, 3, h)
   folio_px_set_clip(0, 0, w, h)
@@ -397,19 +482,19 @@ fn pnt_append_pixel_probe(b: Int, cv: Int) -> Int {
   let iy = u_clamp(16, 0, h - 1)
   let ox = u_clamp(100, 0, w - 1)
   let oy = u_clamp(100, 0, h - 1)
-  let ioff = (iy * w + ix) * 4
-  let ooff = (oy * w + ox) * 4
+  let ip = folio_px_get_rgba(px, w, h, ix, iy)
+  let op = folio_px_get_rgba(px, w, h, ox, oy)
   let changed = folio_px_probe_diff(px, w, h)
   bp_lit(b, "{\"inside\":[")
-  buf_push_i32(b, r4_get8(px, ioff)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ioff + 1)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ioff + 2)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ioff + 3))
+  buf_push_i32(b, shr(ip, 24) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(ip, 16) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(ip, 8) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, ip & 255)
   bp_lit(b, "],\"outside\":[")
-  buf_push_i32(b, r4_get8(px, ooff)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ooff + 1)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ooff + 2)); buf_push_byte(b, 44)
-  buf_push_i32(b, r4_get8(px, ooff + 3))
+  buf_push_i32(b, shr(op, 24) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(op, 16) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(op, 8) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, op & 255)
   bp_lit(b, "],\"changedPixels\":")
   buf_push_i32(b, changed)
   buf_push_byte(b, 125)

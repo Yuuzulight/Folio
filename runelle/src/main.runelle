@@ -30,6 +30,7 @@ fn folio_cmd_render(args_vec: Int) -> Int {
   let mut width = 1200
   let mut height = 0
   let mut run_scripts = 1
+  let mut profile = 0
   let mut i = 4
   while i < vec_len(args_vec) {
     let a = vec_get(args_vec, i)
@@ -43,18 +44,23 @@ fn folio_cmd_render(args_vec: Int) -> Int {
       r4_free(s)
     } else if s_eq_ci_lit(a, "--no-scripts") != 0 {
       run_scripts = 0
+    } else if s_eq_ci_lit(a, "--profile") != 0 {
+      profile = 1
     }
     i = i + 1
   }
+  let t0 = folio_clock_ms()
   let html = folio_file_read_max(in_path, 26214400)
   if html < 0 {
     eprintln_lit("Folio: unable to read input HTML file.")
     return 1
   }
+  let t1 = folio_clock_ms()
   let url = "about:blank"
   let doc = dom_parse(html, url)
   r4_free(url)
   r4_free(html)
+  let t2 = folio_clock_ms()
 
   let np = net_new(0, 0)
   let vm = js_new(doc, np)
@@ -63,16 +69,40 @@ fn folio_cmd_render(args_vec: Int) -> Int {
   if run_scripts != 0 {
     js_run_inline_scripts(vm)
   }
+  let t3 = folio_clock_ms()
   let final_h = if height > 0 { height } else { u_clamp(lay_compute(doc, width, 0), 64, 8192) }
+  let t4 = folio_clock_ms()
   let cv = c2d_new(width, final_h)
   pnt_render_doc(doc, cv)
+  let t5 = folio_clock_ms()
   let png = folio_png_encode_rgba(c2d_pixels(cv), width, final_h)
+  let t6 = folio_clock_ms()
   let mut rc = 0
   if png <= 0 || folio_file_write(out_path, png) != 0 {
     eprintln_lit("Folio: failed to encode or write output PNG.")
     rc = 1
   }
+  let t7 = folio_clock_ms()
+  if profile != 0 {
+    let pb = buf_new()
+    bp_lit(pb, "profile w="); buf_push_i32(pb, width)
+    bp_lit(pb, " h="); buf_push_i32(pb, final_h)
+    bp_lit(pb, " read="); buf_push_i32(pb, u_elapsed_ms(t0, t1))
+    bp_lit(pb, "ms dom="); buf_push_i32(pb, u_elapsed_ms(t1, t2))
+    bp_lit(pb, "ms js="); buf_push_i32(pb, u_elapsed_ms(t2, t3))
+    bp_lit(pb, "ms lay="); buf_push_i32(pb, u_elapsed_ms(t3, t4))
+    bp_lit(pb, "ms paint="); buf_push_i32(pb, u_elapsed_ms(t4, t5))
+    bp_lit(pb, "ms png="); buf_push_i32(pb, u_elapsed_ms(t5, t6))
+    bp_lit(pb, "ms write="); buf_push_i32(pb, u_elapsed_ms(t6, t7))
+    bp_lit(pb, "ms total="); buf_push_i32(pb, u_elapsed_ms(t0, t7))
+    bp_lit(pb, "ms bytes="); buf_push_i32(pb, if png > 0 { r4_len(png) } else { 0 })
+    let ps = buf_to_str(pb)
+    buf_free(pb)
+    eprintln_s(ps)
+    r4_free(ps)
+  }
   if png > 0 { r4_free(png) }
+  folio_px_release(c2d_pixels(cv))
   c2d_free(cv)
   js_free(vm)
   dom_free(doc)

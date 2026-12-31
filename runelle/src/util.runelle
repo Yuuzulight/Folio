@@ -32,9 +32,23 @@ extern fn folio_rand_hex12() -> Int
 extern fn folio_png_encode_rgba(pix_h: Int, width: Int, height: Int) -> Int
 extern fn folio_px_set_clip(x0: Int, y0: Int, x1: Int, y1: Int) -> Int
 extern fn folio_px_clear_clip() -> Int
+extern fn folio_px_begin(px_h: Int, w: Int, h: Int, bg_rgba: Int) -> Int
+extern fn folio_px_release(px_h: Int) -> Int
+extern fn folio_px_sync_r4(px_h: Int, w: Int, h: Int) -> Int
+extern fn folio_px_get_rgba(px_h: Int, w: Int, h: Int, x: Int, y: Int) -> Int
+extern fn folio_px_hash(px_h: Int, w: Int, h: Int) -> Int
 extern fn folio_px_fill_rect(px_h: Int, w: Int, h: Int, x: Int, y: Int, rw: Int, rh: Int, rgba: Int) -> Int
+extern fn folio_px_fill_round_rect(px_h: Int, wh_pack: Int, x: Int, y: Int, rw: Int, rh: Int, rad: Int, rgba: Int) -> Int
 extern fn folio_px_blit(dst_h: Int, dw: Int, dh: Int, src_h: Int, sw: Int, sh: Int, dx: Int, dy: Int) -> Int
 extern fn folio_px_probe_diff(px_h: Int, w: Int, h: Int) -> Int
+extern fn folio_ttf_load(slot: Int, path_h: Int) -> Int
+extern fn folio_ttf_ready(slot: Int) -> Int
+extern fn folio_ttf_measure_w(txt_h: Int, px_size: Int, font_slot: Int) -> Int
+extern fn folio_ttf_draw_text(px_h: Int, cw: Int, ch: Int, x: Int, y: Int, txt_h: Int, rgba: Int, style_pack: Int) -> Int
+extern fn folio_svg_begin(px_h: Int, cw: Int, ch: Int, ox: Int, oy: Int, dw: Int, dh: Int) -> Int
+extern fn folio_svg_set_viewbox(vb_h: Int) -> Int
+extern fn folio_svg_draw_path(d_h: Int, fill_rgba: Int, stroke_rgba: Int, stroke_w_q8: Int, fill_rule: Int) -> Int
+extern fn folio_svg_end() -> Int
 
 // --- Math / Color Helpers ---
 
