@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
+
+const execFileAsync = promisify(execFile);
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -562,3 +565,260 @@ test('Folio <-> Arcana zero-copy shm_ring RGBA delivery, error safety & 7-trial 
   }
 });
 
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const t = Buffer.from(type, 'ascii');
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+
+function makeSolidPng(w, h, r, g, b, a = 255) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.alloc(h * (1 + w * 4));
+  for (let y = 0; y < h; y++) {
+    const off = y * (1 + w * 4);
+    raw[off] = 0;
+    for (let x = 0; x < w; x++) {
+      raw[off + 1 + x * 4] = r;
+      raw[off + 1 + x * 4 + 1] = g;
+      raw[off + 1 + x * 4 + 2] = b;
+      raw[off + 1 + x * 4 + 3] = a;
+    }
+  }
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+function makeSolidGif2x2(r, g, b) {
+  const codes = [4, 0, 4, 0, 4, 0, 4, 0, 5];
+  let bits = 0;
+  let bpos = 0;
+  for (const c of codes) {
+    bits |= (c << bpos);
+    bpos += 3;
+  }
+  const nbytes = Math.ceil(bpos / 8);
+  const lzw = Buffer.alloc(nbytes);
+  for (let i = 0; i < nbytes; i++) lzw[i] = (bits >>> (i * 8)) & 255;
+  return Buffer.concat([
+    Buffer.from('GIF89a', 'ascii'),
+    Buffer.from([2, 0, 2, 0, 0x80, 0, 0]),
+    Buffer.from([r, g, b, 0, 0, 0]),
+    Buffer.from([0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0]),
+    Buffer.from([2, lzw.length]),
+    lzw,
+    Buffer.from([0x00, 0x3b]),
+  ]);
+}
+
+function makeSolidBmp2x2(r, g, b) {
+  const rowStride = 8; // 2*3 = 6 padded to 4
+  const pixSize = rowStride * 2;
+  const buf = Buffer.alloc(54 + pixSize);
+  buf.write('BM', 0, 'ascii');
+  buf.writeUInt32LE(54 + pixSize, 2);
+  buf.writeUInt32LE(54, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(2, 18);
+  buf.writeInt32LE(2, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(24, 28);
+  buf.writeUInt32LE(pixSize, 34);
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 2; x++) {
+      const o = 54 + y * rowStride + x * 3;
+      buf[o] = b;
+      buf[o + 1] = g;
+      buf[o + 2] = r;
+    }
+  }
+  return buf;
+}
+
+test('Folio subresource loader: external CSS, JS, PNG/GIF/BMP + fail-closed denied origin + render CLI flags', async () => {
+  const pngBuf = makeSolidPng(2, 2, 0x22, 0x66, 0xcc);
+  const gifBuf = makeSolidGif2x2(0xdd, 0x88, 0x11);
+  const bmpBuf = makeSolidBmp2x2(0x33, 0xcc, 0x99);
+  const deniedHits = [];
+  const deniedSrv = http.createServer((req, res) => {
+    deniedHits.push(req.url);
+    if (req.url === '/evil.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css' });
+      res.end('#extbox{background:#ff0000 !important}');
+      return;
+    }
+    if (req.url === '/evil.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('window.__deniedJsRan = true;');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(makeSolidPng(2, 2, 255, 0, 0));
+  });
+  deniedSrv.listen(0, '127.0.0.1');
+  await once(deniedSrv, 'listening');
+  const deniedOrigin = `http://127.0.0.1:${deniedSrv.address().port}`;
+
+  const allowedHits = [];
+  const allowedSrv = http.createServer((req, res) => {
+    allowedHits.push(req.url);
+    if (req.url === '/style.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css' });
+      res.end('#extbox{width:100px;height:20px;background:#11aa55;} img{display:block;}');
+      return;
+    }
+    if (req.url === '/app.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('window.__extJs = "loaded-ok"; document.querySelector("#msg").textContent = "from-ext-js";');
+      return;
+    }
+    if (req.url === '/dot.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(pngBuf);
+      return;
+    }
+    if (req.url === '/dot.gif') {
+      res.writeHead(200, { 'Content-Type': 'image/gif' });
+      res.end(gifBuf);
+      return;
+    }
+    if (req.url === '/dot.bmp') {
+      res.writeHead(200, { 'Content-Type': 'image/bmp' });
+      res.end(bmpBuf);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      '<!doctype html><html><head>' +
+      '<link rel="stylesheet" href="/style.css">' +
+      `<link rel="stylesheet" href="${deniedOrigin}/evil.css">` +
+      '</head><body style="margin:0;background:#ffffff">' +
+      '<div id="extbox"></div>' +
+      '<img id="ip" src="/dot.png" width="40" height="20">' +
+      '<img id="ig" src="/dot.gif" width="40" height="20">' +
+      '<img id="ib" src="/dot.bmp" width="40" height="20">' +
+      `<img id="ie" src="${deniedOrigin}/evil.png" width="40" height="20">` +
+      '<p id="msg">initial</p>' +
+      '<script src="/app.js"></script>' +
+      `<script src="${deniedOrigin}/evil.js"></script>` +
+      '</body></html>'
+    );
+  });
+  allowedSrv.listen(0, '127.0.0.1');
+  await once(allowedSrv, 'listening');
+  const allowedOrigin = `http://127.0.0.1:${allowedSrv.address().port}`;
+
+  const br = createBrokerClient(['--stream-events', '--allow-private-network', `--allow-origin=${allowedOrigin}`]);
+  const tmpHtml = path.join(os.tmpdir(), `folio-subres-${Date.now()}.html`);
+  const tmpPng = path.join(os.tmpdir(), `folio-subres-${Date.now()}.png`);
+  try {
+    await br.req('hello');
+    await br.req('load', { urlLabel: 'about:blank', html: '<!doctype html><body></body>' });
+    const nav = await br.req('cdp', { method: 'Page.navigate', params: { url: `${allowedOrigin}/` } });
+    assert.equal(nav.ok, true);
+
+    const extVal = await br.req('evaluate', { expression: 'window.__extJs || "missing"' });
+    assert.equal(extVal.value, 'loaded-ok');
+    const deniedVal = await br.req('evaluate', { expression: 'window.__deniedJsRan ? "ran" : "blocked"' });
+    assert.equal(deniedVal.value, 'blocked');
+    const snap = await br.req('snapshot');
+    assert.match(snap.snapshot.text, /from-ext-js/);
+
+    assert.equal(deniedHits.length, 0, `Denied origin must not receive requests, got ${JSON.stringify(deniedHits)}`);
+    assert.ok(allowedHits.includes('/style.css'));
+    assert.ok(allowedHits.includes('/app.js'));
+    assert.ok(allowedHits.includes('/dot.png'));
+    assert.ok(allowedHits.includes('/dot.gif'));
+    assert.ok(allowedHits.includes('/dot.bmp'));
+
+    const shot = await br.req('screenshot');
+    assert.equal(shot.ok, true);
+    const img = decodeRgbaPng(Buffer.from(shot.data, 'base64'));
+    const px = (x, y) => {
+      const o = (y * img.width + x) * 4;
+      return [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2]];
+    };
+    assert.deepEqual(px(20, 10), [0x11, 0xaa, 0x55], 'external CSS background painted');
+    assert.deepEqual(px(20, 30), [0x22, 0x66, 0xcc], 'external PNG painted');
+    assert.deepEqual(px(20, 50), [0xdd, 0x88, 0x11], 'external GIF painted');
+    assert.deepEqual(px(20, 70), [0x33, 0xcc, 0x99], 'external BMP painted');
+
+    // Verify folio render CLI accepts --allow-private-network and --allow-origin
+    const deniedHitsBeforeCli = deniedHits.length;
+    fs.writeFileSync(
+      tmpHtml,
+      `<!doctype html><body style="margin:0;background:#ffffff">` +
+      `<link rel="stylesheet" href="${allowedOrigin}/style.css">` +
+      `<link rel="stylesheet" href="${deniedOrigin}/evil.css">` +
+      `<div id="extbox"></div>` +
+      `<img src="${allowedOrigin}/dot.png" width="40" height="20">` +
+      `</body>`
+    );
+    await execFileAsync(FOLIO_BIN, [
+      'render', tmpHtml, tmpPng, '--width=120', '--height=80',
+      '--allow-private-network', `--allow-origin=${allowedOrigin}`,
+    ]);
+    assert.equal(deniedHits.length, deniedHitsBeforeCli, 'CLI render must refuse unlisted origin');
+    const cliImg = decodeRgbaPng(fs.readFileSync(tmpPng));
+    const cpx = (x, y) => {
+      const o = (y * cliImg.width + x) * 4;
+      return [cliImg.rgba[o], cliImg.rgba[o + 1], cliImg.rgba[o + 2]];
+    };
+    assert.deepEqual(cpx(20, 10), [0x11, 0xaa, 0x55], 'CLI render applied allowed external CSS');
+    assert.deepEqual(cpx(20, 30), [0x22, 0x66, 0xcc], 'CLI render painted allowed external PNG');
+  } finally {
+    await br.close();
+    allowedSrv.closeAllConnections?.();
+    deniedSrv.closeAllConnections?.();
+    await new Promise((r) => allowedSrv.close(r));
+    await new Promise((r) => deniedSrv.close(r));
+    fs.rmSync(tmpHtml, { force: true });
+    fs.rmSync(tmpPng, { force: true });
+  }
+});
+
+test('Folio view --headless-ppm writes valid P6 PPM with exact RGB channel order', () => {
+  const tmpHtml = path.join(os.tmpdir(), `folio-view-${Date.now()}.html`);
+  const tmpPpm = path.join(os.tmpdir(), `folio-view-${Date.now()}.ppm`);
+  try {
+    fs.writeFileSync(
+      tmpHtml,
+      '<!doctype html><body style="margin:0;background:#102030">' +
+      '<div style="width:120px;height:60px;background:#e04020"></div>' +
+      '</body>'
+    );
+    execFileSync(FOLIO_BIN, ['view', tmpHtml, '--width=200', '--height=100', '--headless-ppm', tmpPpm]);
+    const raw = fs.readFileSync(tmpPpm);
+    const hdrText = raw.subarray(0, 32).toString('ascii');
+    const m = /^P6\n(\d+) (\d+)\n255\n/.exec(hdrText);
+    assert.ok(m, `Expected valid P6 header, got ${JSON.stringify(hdrText)}`);
+    assert.equal(Number(m[1]), 200);
+    assert.equal(Number(m[2]), 100);
+    const hdrLen = m[0].length;
+    assert.equal(raw.length, hdrLen + 200 * 100 * 3);
+    const px = (x, y) => {
+      const o = hdrLen + (y * 200 + x) * 3;
+      return [raw[o], raw[o + 1], raw[o + 2]];
+    };
+    assert.deepEqual(px(20, 20), [0xe0, 0x40, 0x20]);
+    assert.deepEqual(px(160, 80), [0x10, 0x20, 0x30]);
+  } finally {
+    fs.rmSync(tmpHtml, { force: true });
+    fs.rmSync(tmpPpm, { force: true });
+  }
+});

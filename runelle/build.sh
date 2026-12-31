@@ -37,6 +37,7 @@ STDLIB_MODS=(
   "$STDLIB/canvas2d.runelle"
   "$STDLIB/png.runelle"
   "$STDLIB/shm_ring.runelle"
+  "$STDLIB/gui.runelle"
 )
 
 APP_LIBS=(
@@ -97,17 +98,10 @@ compile_rt() {
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -c "$1" -o "$2"
 }
 
-# runtime-stage4-synergy.c and runtime-stage4-agent-portable.c both define
-# r4_proc_* with distinct signatures; Folio uses neither r4_proc_* API, so
-# rename synergy's unused r4_proc_* definitions to link r4_shm_* cleanly.
+# runtime-stage4-synergy.c exports only r4_shm_* when compiled with
+# -DR4_SYNERGY_SHM_ONLY, avoiding r4_proc_* collisions with agent-portable.c.
 compile_rt_synergy() {
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-    -Dr4_proc_spawn=r4_syn_proc_spawn \
-    -Dr4_proc_write=r4_syn_proc_write \
-    -Dr4_proc_close_stdin=r4_syn_proc_close_stdin \
-    -Dr4_proc_kill=r4_syn_proc_kill \
-    -Dr4_proc_wait=r4_syn_proc_wait \
-    -c "$1" -o "$2"
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DR4_SYNERGY_SHM_ONLY -c "$1" -o "$2"
 }
 
 build_binary() {
@@ -122,6 +116,7 @@ build_binary() {
   compile_rt "$RT/runtime-stage4-durable.c" "$TMP_DIR/rt_durable.o"
   compile_rt "$RT/runtime-stage4-agent-portable.c" "$TMP_DIR/rt_agent.o"
   compile_rt_synergy "$RT/runtime-stage4-synergy.c" "$TMP_DIR/rt_synergy.o"
+  compile_rt "$RT/runtime-stage4-gui.c" "$TMP_DIR/rt_gui.o"
   compile_rt "$ROOT/runtime/folio_host_bridge.c" "$TMP_DIR/rt_bridge.o"
   echo "[build] linking $out_bin..."
   "$CC" -O2 \
@@ -129,6 +124,7 @@ build_binary() {
     "$TMP_DIR/rt_durable.o" \
     "$TMP_DIR/rt_agent.o" \
     "$TMP_DIR/rt_synergy.o" \
+    "$TMP_DIR/rt_gui.o" \
     "$TMP_DIR/rt_bridge.o" \
     "$TMP_DIR/app.o" \
     -Wl,-z,noexecstack \

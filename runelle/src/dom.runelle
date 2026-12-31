@@ -26,7 +26,7 @@ export const NF_MERMAID: Int = 64
 
 //@needs heap
 fn dom_new_doc(url_h: Int) -> Int {
-  let d = r4_alloc(64)
+  let d = r4_alloc(72)
   let nodes = vec_new()
   r4_set32(d, 0, nodes)
   r4_set32(d, 1, 0)
@@ -44,6 +44,8 @@ fn dom_new_doc(url_h: Int) -> Int {
   r4_set32(d, 13, 0)
   r4_set32(d, 14, 0)
   r4_set32(d, 15, vec_new())
+  r4_set32(d, 16, vec_new())
+  r4_set32(d, 17, kv_new())
   let root = dom_alloc_node(d, NODE_DOC, 0, 0)
   let _ = root
   return d
@@ -98,6 +100,8 @@ fn dom_free_styles(d: Int) -> Int {
     i = i + 1
   }
   vec_clear(rules)
+  let vars = r4_get32(d, 17)
+  if vars > 0 { kv_clear(vars) }
   return 0
 }
 
@@ -119,6 +123,7 @@ fn dom_free(d: Int) -> Int {
       let st = r4_get32(nd, 18)
       let ikv = r4_get32(nd, 19)
       let fj = r4_get32(nd, 20)
+      let img_id = r4_get32(nd, 25)
       if tag > 0 { r4_free(tag) }
       if ch > 0 { vec_free(ch) }
       if at > 0 { kv_free(at) }
@@ -129,10 +134,15 @@ fn dom_free(d: Int) -> Int {
       if st > 0 {
         let gc = r4_get32(st, 40)
         if gc > 0 { vec_free(gc) }
+        let cw_s = r4_get32(st, 60)
+        if cw_s > 0 { r4_free(cw_s) }
+        let ch_s = r4_get32(st, 61)
+        if ch_s > 0 { r4_free(ch_s) }
         r4_free(st)
       }
       if ikv > 0 { kv_free(ikv) }
       if fj > 0 { r4_free(fj) }
+      if img_id > 0 { folio_img_free(img_id) }
       r4_free(nd)
     }
     i = i + 1
@@ -140,6 +150,18 @@ fn dom_free(d: Int) -> Int {
   vec_free(nodes)
   dom_free_styles(d)
   vec_free(r4_get32(d, 15))
+  let ext_css = r4_get32(d, 16)
+  if ext_css > 0 {
+    let mut ci = 0
+    while ci < vec_len(ext_css) {
+      let cs = vec_get(ext_css, ci)
+      if cs > 0 { r4_free(cs) }
+      ci = ci + 1
+    }
+    vec_free(ext_css)
+  }
+  let vars = r4_get32(d, 17)
+  if vars > 0 { kv_free(vars) }
   let t = r4_get32(d, 5)
   let u = r4_get32(d, 6)
   let rp = r4_get32(d, 8)
@@ -426,6 +448,157 @@ fn dom_remove_node(d: Int, nid: Int) -> Int {
     r4_set32(nd, 7, f | NF_REMOVED)
   }
   return 0
+}
+
+//@needs heap
+fn dom_insert_before(d: Int, parent_id: Int, new_id: Int, ref_id: Int) -> Int {
+  if ref_id < 0 { return dom_append_child(d, parent_id, new_id) }
+  let p = dom_node(d, parent_id)
+  let c = dom_node(d, new_id)
+  if p <= 0 || c <= 0 { return 0 }
+  let ch = r4_get32(p, 3)
+  if ch <= 0 { return 0 }
+  if r4_get32(c, 2) >= 0 { dom_detach_from_parent(d, new_id) }
+  let n = vec_len(ch)
+  let mut idx = -1
+  let mut i = 0
+  while i < n {
+    if vec_get(ch, i) == ref_id { idx = i; break }
+    i = i + 1
+  }
+  if idx < 0 { return dom_append_child(d, parent_id, new_id) }
+  r4_set32(c, 2, parent_id)
+  r4_set32(c, 7, r4_get32(c, 7) & (NF_REMOVED ^ 0x7fffffff))
+  vec_push(ch, new_id)
+  let mut j = n
+  while j > idx {
+    vec_set(ch, j, vec_get(ch, j - 1))
+    j = j - 1
+  }
+  vec_set(ch, idx, new_id)
+  dom_mark_dirty(d)
+  return new_id
+}
+
+//@needs heap
+fn dom_clone_node(d: Int, nid: Int, deep: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return -1 }
+  let kind = r4_get32(nd, 0)
+  let tag = r4_get32(nd, 1)
+  let tx = r4_get32(nd, 5)
+  let cid = dom_alloc_node(
+    d,
+    kind,
+    if tag > 0 { s_clone(tag) } else { 0 },
+    if tx > 0 { s_clone(tx) } else { 0 }
+  )
+  let cnd = dom_node(d, cid)
+  r4_set32(cnd, 7, r4_get32(nd, 7) & (NF_REMOVED ^ 0x7fffffff))
+  let vl = r4_get32(nd, 6)
+  if vl > 0 { r4_set32(cnd, 6, s_clone(vl)) }
+  let at = r4_get32(nd, 4)
+  let cat = r4_get32(cnd, 4)
+  if at > 0 && cat > 0 {
+    let mut i = 0
+    while i < kv_len(at) {
+      kv_set_owned(cat, s_clone(kv_key_at(at, i)), s_clone(kv_val_at(at, i)))
+      i = i + 1
+    }
+  }
+  if deep != 0 {
+    let ch = r4_get32(nd, 3)
+    if ch > 0 {
+      let mut i = 0
+      while i < vec_len(ch) {
+        let sub = dom_clone_node(d, vec_get(ch, i), 1)
+        if sub >= 0 { dom_append_child(d, cid, sub) }
+        i = i + 1
+      }
+    }
+  }
+  return cid
+}
+
+//@needs heap
+fn dom_prev_elem_sibling(d: Int, nid: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return -1 }
+  let pid = r4_get32(nd, 2)
+  if pid < 0 { return -1 }
+  let p = dom_node(d, pid)
+  if p <= 0 { return -1 }
+  let ch = r4_get32(p, 3)
+  if ch <= 0 { return -1 }
+  let mut prev = -1
+  let mut i = 0
+  while i < vec_len(ch) {
+    let cid = vec_get(ch, i)
+    if cid == nid { return prev }
+    let cnd = dom_node(d, cid)
+    if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM && (r4_get32(cnd, 7) & NF_REMOVED) == 0 {
+      prev = cid
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+//@needs heap
+fn dom_next_elem_sibling(d: Int, nid: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return -1 }
+  let pid = r4_get32(nd, 2)
+  if pid < 0 { return -1 }
+  let p = dom_node(d, pid)
+  if p <= 0 { return -1 }
+  let ch = r4_get32(p, 3)
+  if ch <= 0 { return -1 }
+  let mut seen = 0
+  let mut i = 0
+  while i < vec_len(ch) {
+    let cid = vec_get(ch, i)
+    if seen != 0 {
+      let cnd = dom_node(d, cid)
+      if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM && (r4_get32(cnd, 7) & NF_REMOVED) == 0 {
+        return cid
+      }
+    } else if cid == nid {
+      seen = 1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+// Writes 1-based element index into out_ic[0] and total element siblings into out_ic[1].
+//@needs heap
+fn dom_elem_siblings_info(d: Int, nid: Int, out_ic: Int) -> Int {
+  r4_set32(out_ic, 0, 0)
+  r4_set32(out_ic, 1, 0)
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return 0 }
+  let pid = r4_get32(nd, 2)
+  if pid < 0 { return 0 }
+  let p = dom_node(d, pid)
+  if p <= 0 { return 0 }
+  let ch = r4_get32(p, 3)
+  if ch <= 0 { return 0 }
+  let mut cnt = 0
+  let mut idx = 0
+  let mut i = 0
+  while i < vec_len(ch) {
+    let cid = vec_get(ch, i)
+    let cnd = dom_node(d, cid)
+    if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM && (r4_get32(cnd, 7) & NF_REMOVED) == 0 {
+      cnt = cnt + 1
+      if cid == nid { idx = cnt }
+    }
+    i = i + 1
+  }
+  r4_set32(out_ic, 0, idx)
+  r4_set32(out_ic, 1, cnt)
+  return idx
 }
 
 //@needs heap
@@ -1118,9 +1291,61 @@ fn dom_has_class(d: Int, nid: Int, cls_h: Int) -> Int {
   return 0
 }
 
-// Match a single compound selector (e.g. "td.n", "input[type=\"password\"]", "#id", "*").
 //@needs heap
-fn dom_match_simple(d: Int, nid: Int, sel_h: Int) -> Int {
+fn dom_match_nth_expr(idx: Int, raw_arg: Int) -> Int {
+  if idx <= 0 || raw_arg <= 0 { return 0 }
+  let tr = s_trim(raw_arg)
+  let lw = s_lower(tr)
+  r4_free(tr)
+  let mut ok = 0
+  if s_eq_lit(lw, "odd") != 0 {
+    ok = if (idx & 1) == 1 { 1 } else { 0 }
+  } else if s_eq_lit(lw, "even") != 0 {
+    ok = if (idx & 1) == 0 { 1 } else { 0 }
+  } else {
+    let np = s_find_byte_from(lw, 0, 110)
+    if np < 0 {
+      let n_val = s_parse_i32_prefix(lw, -1)
+      ok = if n_val > 0 && idx == n_val { 1 } else { 0 }
+    } else {
+      let a_str = s_slice(lw, 0, np)
+      let a_tr = s_trim(a_str); r4_free(a_str)
+      let a = if r4_len(a_tr) == 0 || s_eq_lit(a_tr, "+") != 0 { 1 }
+        else if s_eq_lit(a_tr, "-") != 0 { -1 }
+        else { s_parse_i32_prefix(a_tr, 1) }
+      r4_free(a_tr)
+      let b_raw = s_slice(lw, np + 1, r4_len(lw))
+      let b_buf = buf_new()
+      let mut bi = 0
+      while bi < r4_len(b_raw) {
+        let ch = r4_get8(b_raw, bi)
+        if s_is_ws_byte(ch) == 0 { buf_push_byte(b_buf, ch) }
+        bi = bi + 1
+      }
+      r4_free(b_raw)
+      let b_s = buf_to_str(b_buf); buf_free(b_buf)
+      let b = if r4_len(b_s) > 0 { s_parse_i32_prefix(b_s, 0) } else { 0 }
+      r4_free(b_s)
+      if a == 0 {
+        ok = if idx == b { 1 } else { 0 }
+      } else {
+        let diff = idx - b
+        if a > 0 {
+          ok = if diff >= 0 && (diff % a) == 0 { 1 } else { 0 }
+        } else {
+          let na = -a
+          ok = if diff <= 0 && ((-diff) % na) == 0 { 1 } else { 0 }
+        }
+      }
+    }
+  }
+  r4_free(lw)
+  return ok
+}
+
+// Match a single compound selector (e.g. "td.n", "input[type=\"password\"]", "li:nth-child(2n+1):not(.skip)").
+//@needs heap
+fn dom_match_simple_core(d: Int, nid: Int, sel_h: Int, depth: Int) -> Int {
   if dom_kind(d, nid) != NODE_ELEM { return 0 }
   let n = r4_len(sel_h)
   if n == 0 { return 0 }
@@ -1193,8 +1418,78 @@ fn dom_match_simple(d: Int, nid: Int, sel_h: Int) -> Int {
       if val > 0 { r4_free(val) }
       if ok == 0 { return 0 }
     } else if c == 58 {
-      // Pseudo-classes: skip cleanly (fail match for :hover/:focus/:before/:after)
-      return 0
+      i = i + 1
+      if i < n && r4_get8(sel_h, i) == 58 { return 0 } // pseudo-element
+      let ps = i
+      while i < n {
+        let c2 = r4_get8(sel_h, i)
+        if c2 == 40 || c2 == 46 || c2 == 35 || c2 == 91 || c2 == 58 { break }
+        i = i + 1
+      }
+      let pname = s_slice(sel_h, ps, i)
+      let mut parg = 0
+      if i < n && r4_get8(sel_h, i) == 40 {
+        i = i + 1
+        let a_s = i
+        let mut pd = 1
+        while i < n && pd > 0 {
+          let c3 = r4_get8(sel_h, i)
+          if c3 == 40 { pd = pd + 1 }
+          else if c3 == 41 { pd = pd - 1 }
+          if pd > 0 { i = i + 1 }
+        }
+        parg = s_slice(sel_h, a_s, i)
+        if i < n { i = i + 1 }
+      }
+      let mut ok = 0
+      if s_eq_ci_lit(pname, "root") != 0 {
+        ok = if dom_is_tag(d, nid, "html") != 0 { 1 } else { 0 }
+      } else if s_eq_ci_lit(pname, "first-child") != 0 {
+        let ic = r4_alloc(8)
+        dom_elem_siblings_info(d, nid, ic)
+        ok = if r4_get32(ic, 0) == 1 { 1 } else { 0 }
+        r4_free(ic)
+      } else if s_eq_ci_lit(pname, "last-child") != 0 {
+        let ic = r4_alloc(8)
+        dom_elem_siblings_info(d, nid, ic)
+        ok = if r4_get32(ic, 0) > 0 && r4_get32(ic, 0) == r4_get32(ic, 1) { 1 } else { 0 }
+        r4_free(ic)
+      } else if s_eq_ci_lit(pname, "nth-child") != 0 && parg > 0 {
+        let ic = r4_alloc(8)
+        dom_elem_siblings_info(d, nid, ic)
+        ok = dom_match_nth_expr(r4_get32(ic, 0), parg)
+        r4_free(ic)
+      } else if s_eq_ci_lit(pname, "not") != 0 && parg > 0 && depth < 4 {
+        let alen = r4_len(parg)
+        let mut ai = 0
+        let mut a0 = 0
+        let mut apd = 0
+        let mut abr = 0
+        let mut any_hit = 0
+        while ai <= alen {
+          let end_a = if ai == alen { 1 } else { 0 }
+          let ch = if end_a == 0 { r4_get8(parg, ai) } else { 44 }
+          if ch == 91 { abr = 1 }
+          else if ch == 93 { abr = 0 }
+          else if ch == 40 { apd = apd + 1 }
+          else if ch == 41 && apd > 0 { apd = apd - 1 }
+          if end_a != 0 || (ch == 44 && apd == 0 && abr == 0) {
+            let sub_r = s_slice(parg, a0, ai)
+            let sub_t = s_trim(sub_r); r4_free(sub_r)
+            if r4_len(sub_t) > 0 && dom_match_simple_core(d, nid, sub_t, depth + 1) != 0 {
+              any_hit = 1
+            }
+            r4_free(sub_t)
+            if any_hit != 0 { break }
+            a0 = ai + 1
+          }
+          ai = ai + 1
+        }
+        ok = if any_hit == 0 { 1 } else { 0 }
+      }
+      r4_free(pname)
+      if parg > 0 { r4_free(parg) }
+      if ok == 0 { return 0 }
     } else {
       let s = i
       while i < n {
@@ -1211,28 +1506,44 @@ fn dom_match_simple(d: Int, nid: Int, sel_h: Int) -> Int {
   return 1
 }
 
-// Match single selector chain (no commas) right-to-left: handles "A B" and "A > B".
+//@needs heap
+fn dom_match_simple(d: Int, nid: Int, sel_h: Int) -> Int {
+  return dom_match_simple_core(d, nid, sel_h, 0)
+}
+
+// Match single selector chain (no top-level commas) right-to-left:
+// handles "A B" (0), "A > B" (1), "A + B" (2), and "A ~ B" (3).
 //@needs heap
 fn dom_match_chain(d: Int, nid: Int, chain_h: Int) -> Int {
   let parts = vec_new()
-  let coms = vec_new() // 0 = descendant, 1 = child '>'
+  let coms = vec_new() // 0=descendant, 1=child '>', 2=adjacent '+', 3=general '~'
   let n = r4_len(chain_h)
   let mut i = 0
   let mut next_com = 0
   while i < n {
     while i < n && s_is_ws_byte(r4_get8(chain_h, i)) != 0 { i = i + 1 }
     if i >= n { break }
-    if r4_get8(chain_h, i) == 62 {
+    let ch = r4_get8(chain_h, i)
+    if ch == 62 {
       next_com = 1
+      i = i + 1
+    } else if ch == 43 {
+      next_com = 2
+      i = i + 1
+    } else if ch == 126 {
+      next_com = 3
       i = i + 1
     } else {
       let s = i
       let mut in_br = 0
+      let mut pd = 0
       while i < n {
         let c = r4_get8(chain_h, i)
         if c == 91 { in_br = 1 }
         else if c == 93 { in_br = 0 }
-        else if in_br == 0 && (s_is_ws_byte(c) != 0 || c == 62) { break }
+        else if c == 40 && in_br == 0 { pd = pd + 1 }
+        else if c == 41 && in_br == 0 && pd > 0 { pd = pd - 1 }
+        else if in_br == 0 && pd == 0 && (s_is_ws_byte(c) != 0 || c == 62 || c == 43 || c == 126) { break }
         i = i + 1
       }
       vec_push(parts, s_slice(chain_h, s, i))
@@ -1248,11 +1559,23 @@ fn dom_match_chain(d: Int, nid: Int, chain_h: Int) -> Int {
       let mut cur = nid
       let mut idx = np - 2
       while idx >= 0 {
-        let need_child = vec_get(coms, idx + 1)
+        let comb = vec_get(coms, idx + 1)
         let part = vec_get(parts, idx)
-        if need_child != 0 {
+        if comb == 1 {
           cur = dom_parent(d, cur)
           if cur < 0 || dom_match_simple(d, cur, part) == 0 { ok = 0; break }
+        } else if comb == 2 {
+          cur = dom_prev_elem_sibling(d, cur)
+          if cur < 0 || dom_match_simple(d, cur, part) == 0 { ok = 0; break }
+        } else if comb == 3 {
+          let mut sib = dom_prev_elem_sibling(d, cur)
+          let mut found = -1
+          while sib >= 0 {
+            if dom_match_simple(d, sib, part) != 0 { found = sib; break }
+            sib = dom_prev_elem_sibling(d, sib)
+          }
+          if found < 0 { ok = 0; break }
+          cur = found
         } else {
           let mut p = dom_parent(d, cur)
           let mut found = -1
@@ -1277,20 +1600,23 @@ fn dom_match_chain(d: Int, nid: Int, chain_h: Int) -> Int {
   return ok
 }
 
-// Match selector list (comma separated).
+// Match selector list (comma separated, respecting brackets and parens).
 //@needs heap
 fn dom_matches(d: Int, nid: Int, sel_h: Int) -> Int {
   if dom_kind(d, nid) != NODE_ELEM || sel_h <= 0 { return 0 }
   let n = r4_len(sel_h)
   let mut i = 0
   let mut in_br = 0
+  let mut pd = 0
   let mut start = 0
   while i <= n {
     let is_end = if i == n { 1 } else { 0 }
     let ch = if is_end == 0 { r4_get8(sel_h, i) } else { 44 }
     if ch == 91 { in_br = 1 }
     else if ch == 93 { in_br = 0 }
-    if (is_end != 0 || (ch == 44 && in_br == 0)) {
+    else if ch == 40 && in_br == 0 { pd = pd + 1 }
+    else if ch == 41 && in_br == 0 && pd > 0 { pd = pd - 1 }
+    if is_end != 0 || (ch == 44 && in_br == 0 && pd == 0) {
       let raw = s_slice(sel_h, start, i)
       let tr = s_trim(raw)
       r4_free(raw)

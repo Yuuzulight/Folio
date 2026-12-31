@@ -26,6 +26,9 @@ const JV_FN: Int = 7
 const JV_ELEM: Int = 8
 const JV_SPEC: Int = 9
 const JV_PROMISE: Int = 10
+const JV_MAP: Int = 11
+const JV_SET: Int = 12
+const JV_USP: Int = 13
 
 // Special host object kinds
 const SP_WINDOW: Int = 1
@@ -43,6 +46,9 @@ const SP_MATH: Int = 12
 const SP_MERMAID: Int = 13
 const SP_FILES: Int = 14
 const SP_DATE: Int = 15
+const SP_PROMISE: Int = 16
+const SP_CLASSLIST: Int = 17
+const SP_DATASET: Int = 18
 
 // Token kinds
 const TK_EOF: Int = 0
@@ -82,6 +88,9 @@ const AK_CONT: Int = 30
 const AK_EXPR: Int = 31
 const AK_COMMA: Int = 32
 const AK_TPL: Int = 33
+const AK_ARR_PAT: Int = 34
+const AK_OBJ_PAT: Int = 35
+const AK_SWITCH: Int = 36
 
 // Flow signals in vm[10]: 0=none, 1=return, 2=break, 3=continue, 4=throw
 const SIG_NONE: Int = 0
@@ -190,6 +199,57 @@ fn jv_elem(vm: Int, doc: Int, nid: Int) -> Int {
 fn jv_spec(vm: Int, sp_kind: Int, extra: Int) -> Int { return jv_alloc(vm, JV_SPEC, sp_kind, extra) }
 //@needs heap
 fn jv_promise(vm: Int, val: Int) -> Int { return jv_alloc(vm, JV_PROMISE, val, 0) }
+//@needs heap
+fn jv_promise_rej(vm: Int, reason: Int) -> Int { return jv_alloc(vm, JV_PROMISE, reason, 1) }
+//@needs heap
+fn jv_map(vm: Int) -> Int { return jv_alloc(vm, JV_MAP, vec_new(), vec_new()) }
+//@needs heap
+fn jv_set(vm: Int) -> Int { return jv_alloc(vm, JV_SET, vec_new(), 0) }
+//@needs heap
+fn jv_usp(vm: Int) -> Int { return jv_alloc(vm, JV_USP, vec_new(), vec_new()) }
+
+//@needs heap
+fn jv_usp_parse(usp: Int, raw_h: Int) -> Int {
+  if raw_h <= 0 { return 0 }
+  let ks = r4_get32(usp, 1)
+  let vs = r4_get32(usp, 2)
+  let n = r4_len(raw_h)
+  let mut i = if n > 0 && r4_get8(raw_h, 0) == 63 { 1 } else { 0 }
+  while i < n {
+    let amp = s_find_byte_from(raw_h, i, 38)
+    let end = if amp >= 0 { amp } else { n }
+    if end > i {
+      let part = s_slice(raw_h, i, end)
+      let eq = s_find_byte_from(part, 0, 61)
+      let rk = if eq >= 0 { s_slice(part, 0, eq) } else { s_clone(part) }
+      let rv = if eq >= 0 { s_slice(part, eq + 1, r4_len(part)) } else { s_empty() }
+      r4_free(part)
+      vec_push(ks, url_unescape_form(rk))
+      vec_push(vs, url_unescape_form(rv))
+      r4_free(rk); r4_free(rv)
+    }
+    i = end + 1
+  }
+  return 0
+}
+
+//@needs heap
+fn jv_usp_to_str(usp: Int) -> Int {
+  let ks = r4_get32(usp, 1)
+  let vs = r4_get32(usp, 2)
+  let b = buf_new()
+  let mut i = 0
+  while i < vec_len(ks) {
+    if i > 0 { buf_push_byte(b, 38) }
+    bp_owned(b, url_escape_form(vec_get(ks, i)))
+    buf_push_byte(b, 61)
+    bp_owned(b, url_escape_form(vec_get(vs, i)))
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
 
 //@needs heap
 fn jv_obj_find(obj: Int, key_h: Int) -> Int {
@@ -402,6 +462,9 @@ fn jv_to_str(v: Int) -> Int {
     }
     return "[object Object]"
   }
+  if k == JV_USP {
+    return jv_usp_to_str(v)
+  }
   return s_empty()
 }
 
@@ -579,18 +642,51 @@ fn js_lex(src: Int) -> Int {
       let b = buf_new()
       while i < n && r4_get8(src, i) != q {
         let ch = r4_get8(src, i)
-        if ch == 92 && i + 1 < n {
+        if q == 96 && ch == 36 && i + 1 < n && r4_get8(src, i + 1) == 123 {
+          // Copy ${...} verbatim balancing braces & nested quotes/backticks
+          buf_push_byte(b, 36); buf_push_byte(b, 123)
+          i = i + 2; col = col + 2
+          let mut bdepth = 1
+          let mut inq = 0
+          while i < n && bdepth > 0 {
+            let tc = r4_get8(src, i)
+            if tc == 10 { line = line + 1; col = 0 }
+            if inq != 0 {
+              if tc == 92 && i + 1 < n {
+                buf_push_byte(b, tc); i = i + 1; col = col + 1
+                buf_push_byte(b, r4_get8(src, i))
+              } else {
+                if tc == inq { inq = 0 }
+                buf_push_byte(b, tc)
+              }
+            } else if tc == 34 || tc == 39 || tc == 96 {
+              inq = tc
+              buf_push_byte(b, tc)
+            } else if tc == 123 {
+              bdepth = bdepth + 1
+              buf_push_byte(b, tc)
+            } else if tc == 125 {
+              bdepth = bdepth - 1
+              buf_push_byte(b, tc)
+            } else {
+              buf_push_byte(b, tc)
+            }
+            i = i + 1; col = col + 1
+          }
+        } else if ch == 92 && i + 1 < n {
           i = i + 1; col = col + 1
           let esc = r4_get8(src, i)
-          if esc == 110 { buf_push_byte(b, 10) }
+          if q == 96 && esc == 36 { buf_push_byte(b, 92); buf_push_byte(b, 36) }
+          else if esc == 110 { buf_push_byte(b, 10) }
           else if esc == 114 { buf_push_byte(b, 13) }
           else if esc == 116 { buf_push_byte(b, 9) }
           else { buf_push_byte(b, esc) }
+          i = i + 1; col = col + 1
         } else {
           if ch == 10 { line = line + 1; col = 0 }
           buf_push_byte(b, ch)
+          i = i + 1; col = col + 1
         }
-        i = i + 1; col = col + 1
       }
       if i < n { i = i + 1; col = col + 1 }
       js_push_tok(toks, if q == 96 { TK_TPL } else { TK_STR }, buf_to_str(b), sl, sc)
@@ -645,7 +741,7 @@ fn jp_free_ast_pool(pool: Int) -> Int {
     let v2 = r4_get32(n, 7)
     let k = r4_get32(n, 0)
     if v1 > 0 {
-      if k == AK_OBJ || k == AK_FN || k == AK_TPL {
+      if k == AK_OBJ || k == AK_FN || k == AK_TPL || k == AK_OBJ_PAT {
         let mut j = 0
         while j < vec_len(v1) { r4_free(vec_get(v1, j)); j = j + 1 }
       }
@@ -822,8 +918,71 @@ fn jp_parse_primary(p: Int) -> Int {
   }
   if tk == TK_TPL {
     jp_adv(p)
+    let raw = r4_get32(t, 1)
     let n = jp_node(p, AK_TPL, 0, 0, 0)
-    r4_set32(n, 5, s_clone(r4_get32(t, 1)))
+    if s_find_lit(raw, "${") < 0 {
+      r4_set32(n, 5, s_clone(raw))
+      return n
+    }
+    let parts = vec_new()
+    let exprs = vec_new()
+    let rl = r4_len(raw)
+    let mut i = 0
+    let b = buf_new()
+    while i < rl {
+      let c = r4_get8(raw, i)
+      if c == 92 && i + 1 < rl && r4_get8(raw, i + 1) == 36 {
+        buf_push_byte(b, 36)
+        i = i + 2
+      } else if c == 36 && i + 1 < rl && r4_get8(raw, i + 1) == 123 {
+        vec_push(parts, buf_to_str(b))
+        buf_clear(b)
+        i = i + 2
+        let es = i
+        let mut bd = 1
+        let mut inq = 0
+        while i < rl && bd > 0 {
+          let tc = r4_get8(raw, i)
+          if inq != 0 {
+            if tc == 92 && i + 1 < rl { i = i + 1 }
+            else if tc == inq { inq = 0 }
+          } else if tc == 34 || tc == 39 || tc == 96 {
+            inq = tc
+          } else if tc == 123 {
+            bd = bd + 1
+          } else if tc == 125 {
+            bd = bd - 1
+          }
+          if bd > 0 { i = i + 1 }
+        }
+        let esrc = s_slice(raw, es, i)
+        if i < rl { i = i + 1 }
+        let stoks = js_lex(esrc)
+        r4_free(esrc)
+        let sp = r4_alloc(20)
+        r4_set32(sp, 0, stoks)
+        r4_set32(sp, 1, 0)
+        r4_set32(sp, 2, 0)
+        r4_set32(sp, 3, r4_get32(p, 3))
+        r4_set32(sp, 4, r4_get32(p, 4))
+        let ex_node = jp_parse_expr(sp)
+        js_tok_free(stoks)
+        let serr = r4_get32(sp, 2)
+        if r4_get32(sp, 4) != 0 { r4_set32(p, 4, 1) }
+        r4_free(sp)
+        if serr != 0 {
+          if r4_get32(p, 2) == 0 { r4_set32(p, 2, serr) } else { r4_free(serr) }
+        }
+        vec_push(exprs, ex_node)
+      } else {
+        buf_push_byte(b, c)
+        i = i + 1
+      }
+    }
+    vec_push(parts, buf_to_str(b))
+    buf_free(b)
+    r4_set32(n, 6, parts)
+    r4_set32(n, 7, exprs)
     return n
   }
   if tk == TK_IDENT {
@@ -1190,16 +1349,88 @@ fn jp_parse_block(p: Int) -> Int {
 }
 
 //@needs heap
+fn jp_parse_pattern(p: Int) -> Int {
+  if jp_eat(p, TK_PUNCT, "[") != 0 {
+    let elems = vec_new()
+    while r4_get32(p, 2) == 0 && jp_is(p, TK_PUNCT, "]") == 0 && r4_get32(jp_cur(p), 0) != TK_EOF {
+      if jp_is(p, TK_PUNCT, ",") != 0 {
+        vec_push(elems, 0)
+        jp_adv(p)
+        continue
+      }
+      let elem_p = jp_parse_pattern(p)
+      if jp_eat(p, TK_PUNCT, "=") != 0 {
+        r4_set32(elem_p, 1, jp_parse_assign(p))
+      }
+      vec_push(elems, elem_p)
+      if jp_eat(p, TK_PUNCT, ",") == 0 { break }
+    }
+    jp_expect(p, TK_PUNCT, "]")
+    let n = jp_node(p, AK_ARR_PAT, 0, 0, 0)
+    r4_set32(n, 7, elems)
+    return n
+  }
+  if jp_eat(p, TK_PUNCT, "{") != 0 {
+    let keys = vec_new()
+    let targets = vec_new()
+    while r4_get32(p, 2) == 0 && jp_is(p, TK_PUNCT, "}") == 0 && r4_get32(jp_cur(p), 0) != TK_EOF {
+      let kt = jp_cur(p)
+      if r4_get32(kt, 0) != TK_IDENT && r4_get32(kt, 0) != TK_STR {
+        jp_err(p, "property name")
+        break
+      }
+      let k_s = s_clone(r4_get32(kt, 1))
+      jp_adv(p)
+      let tgt = if jp_eat(p, TK_PUNCT, ":") != 0 {
+        jp_parse_pattern(p)
+      } else {
+        let idn = jp_node(p, AK_IDENT, 0, 0, 0)
+        r4_set32(idn, 5, s_clone(k_s))
+        idn
+      }
+      if jp_eat(p, TK_PUNCT, "=") != 0 {
+        r4_set32(tgt, 1, jp_parse_assign(p))
+      }
+      vec_push(keys, k_s)
+      vec_push(targets, tgt)
+      if jp_eat(p, TK_PUNCT, ",") == 0 { break }
+    }
+    jp_expect(p, TK_PUNCT, "}")
+    let n = jp_node(p, AK_OBJ_PAT, 0, 0, 0)
+    r4_set32(n, 6, keys)
+    r4_set32(n, 7, targets)
+    return n
+  }
+  let nm = jp_cur(p)
+  if r4_get32(nm, 0) != TK_IDENT {
+    jp_err(p, "variable name")
+    return 0
+  }
+  let name_s = s_clone(r4_get32(nm, 1))
+  jp_adv(p)
+  let idn = jp_node(p, AK_IDENT, 0, 0, 0)
+  r4_set32(idn, 5, name_s)
+  return idn
+}
+
+//@needs heap
 fn jp_parse_var_decl(p: Int, eat_end: Int) -> Int {
   let stmts = vec_new()
   while r4_get32(p, 2) == 0 {
-    let nm = jp_cur(p)
-    if r4_get32(nm, 0) != TK_IDENT { jp_err(p, "variable name"); break }
-    let name_s = s_clone(r4_get32(nm, 1))
-    jp_adv(p)
+    let mut name_s = 0
+    let mut pat_n = 0
+    if jp_is(p, TK_PUNCT, "[") != 0 || jp_is(p, TK_PUNCT, "{") != 0 {
+      pat_n = jp_parse_pattern(p)
+    } else {
+      let nm = jp_cur(p)
+      if r4_get32(nm, 0) != TK_IDENT { jp_err(p, "variable name"); break }
+      name_s = s_clone(r4_get32(nm, 1))
+      jp_adv(p)
+    }
     let init = if jp_eat(p, TK_PUNCT, "=") != 0 { jp_parse_assign(p) } else { 0 }
     let vn = jp_node(p, AK_VAR, init, 0, 0)
-    r4_set32(vn, 5, name_s)
+    if name_s > 0 { r4_set32(vn, 5, name_s) }
+    if pat_n > 0 { r4_set32(vn, 4, pat_n) }
     vec_push(stmts, vn)
     if jp_eat(p, TK_PUNCT, ",") == 0 { break }
   }
@@ -1237,11 +1468,68 @@ fn jp_parse_stmt(p: Int) -> Int {
     let body = jp_parse_stmt(p)
     return jp_node(p, AK_WHILE, c, body, 0)
   }
+  if jp_eat(p, TK_IDENT, "switch") != 0 {
+    jp_expect(p, TK_PUNCT, "(")
+    let disc = jp_parse_expr(p)
+    jp_expect(p, TK_PUNCT, ")")
+    jp_expect(p, TK_PUNCT, "{")
+    let c_exprs = vec_new()
+    let c_blocks = vec_new()
+    while r4_get32(p, 2) == 0 && jp_is(p, TK_PUNCT, "}") == 0 && r4_get32(jp_cur(p), 0) != TK_EOF {
+      let mut ce = 0
+      if jp_eat(p, TK_IDENT, "case") != 0 {
+        ce = jp_parse_expr(p)
+        jp_expect(p, TK_PUNCT, ":")
+      } else if jp_eat(p, TK_IDENT, "default") != 0 {
+        ce = 0
+        jp_expect(p, TK_PUNCT, ":")
+      } else {
+        jp_err(p, "case or default")
+        break
+      }
+      let cstmts = vec_new()
+      while r4_get32(p, 2) == 0 && jp_is(p, TK_IDENT, "case") == 0 && jp_is(p, TK_IDENT, "default") == 0 && jp_is(p, TK_PUNCT, "}") == 0 && r4_get32(jp_cur(p), 0) != TK_EOF {
+        vec_push(cstmts, jp_parse_stmt(p))
+      }
+      let blk = jp_node(p, AK_BLOCK, 0, 0, 0)
+      r4_set32(blk, 7, cstmts)
+      vec_push(c_exprs, ce)
+      vec_push(c_blocks, blk)
+    }
+    jp_expect(p, TK_PUNCT, "}")
+    let sn = jp_node(p, AK_SWITCH, disc, 0, 0)
+    r4_set32(sn, 6, c_exprs)
+    r4_set32(sn, 7, c_blocks)
+    return sn
+  }
   if jp_eat(p, TK_IDENT, "for") != 0 {
     jp_expect(p, TK_PUNCT, "(")
     let mut init = 0
     if jp_eat(p, TK_IDENT, "let") != 0 || jp_eat(p, TK_IDENT, "const") != 0 || jp_eat(p, TK_IDENT, "var") != 0 {
-      init = jp_parse_var_decl(p, 0)
+      let pat = jp_parse_pattern(p)
+      if jp_eat(p, TK_IDENT, "of") != 0 {
+        let iter = jp_parse_expr(p)
+        jp_expect(p, TK_PUNCT, ")")
+        let body = jp_parse_stmt(p)
+        return jp_node(p, AK_FOROF, pat, iter, body)
+      }
+      let first_init = if jp_eat(p, TK_PUNCT, "=") != 0 { jp_parse_assign(p) } else { 0 }
+      let vn0 = jp_node(p, AK_VAR, first_init, 0, 0)
+      if r4_get32(pat, 0) == AK_IDENT {
+        r4_set32(vn0, 5, s_clone(r4_get32(pat, 5)))
+      } else {
+        r4_set32(vn0, 4, pat)
+      }
+      if jp_eat(p, TK_PUNCT, ",") != 0 {
+        let more = jp_parse_var_decl(p, 0)
+        let bstmts = vec_new()
+        vec_push(bstmts, vn0)
+        vec_push(bstmts, more)
+        init = jp_node(p, AK_BLOCK, 0, 0, 0)
+        r4_set32(init, 7, bstmts)
+      } else {
+        init = vn0
+      }
     } else if jp_is(p, TK_PUNCT, ";") == 0 {
       init = jp_parse_expr(p)
     }
@@ -1371,6 +1659,67 @@ const BI_ARR_FILTER: Int = 80
 const BI_ARR_MAP: Int = 81
 const BI_STR_INCLUDES: Int = 82
 const BI_ARRAY_IS_ARR: Int = 83
+const BI_ARR_FOREACH: Int = 84
+const BI_ARR_FIND: Int = 85
+const BI_ARR_FIND_IDX: Int = 86
+const BI_ARR_SOME: Int = 87
+const BI_ARR_EVERY: Int = 88
+const BI_ARR_REDUCE: Int = 89
+const BI_ARR_SLICE: Int = 90
+const BI_ARR_CONCAT: Int = 91
+const BI_ARR_INCLUDES: Int = 92
+const BI_ARR_INDEXOF: Int = 93
+const BI_ARR_REVERSE: Int = 94
+const BI_ARR_FLAT: Int = 95
+const BI_OBJ_ENTRIES: Int = 96
+const BI_OBJ_FROM_ENTRIES: Int = 97
+const BI_OBJ_ASSIGN: Int = 98
+const BI_OBJ_VALUES: Int = 99
+const BI_STR_SPLIT: Int = 100
+const BI_STR_REPLACE: Int = 101
+const BI_STR_STARTS: Int = 102
+const BI_STR_ENDS: Int = 103
+const BI_STR_SUBSTR: Int = 104
+const BI_STR_UPPER: Int = 105
+const BI_STR_REPEAT: Int = 106
+const BI_STR_PADSTART: Int = 107
+const BI_MATH_FLOOR: Int = 108
+const BI_MATH_CEIL: Int = 109
+const BI_MATH_ROUND: Int = 110
+const BI_MATH_ABS: Int = 111
+const BI_MATH_MIN: Int = 112
+const BI_MATH_MAX: Int = 113
+const BI_MATH_SQRT: Int = 114
+const BI_MATH_POW: Int = 115
+const BI_MAP_GET: Int = 116
+const BI_MAP_SET: Int = 117
+const BI_MAP_HAS: Int = 118
+const BI_MAP_DEL: Int = 119
+const BI_MAP_CLR: Int = 120
+const BI_MAP_FOREACH: Int = 121
+const BI_SET_ADD: Int = 122
+const BI_SET_HAS: Int = 123
+const BI_SET_DEL: Int = 124
+const BI_SET_CLR: Int = 125
+const BI_SET_FOREACH: Int = 126
+const BI_PROM_RESOLVE: Int = 127
+const BI_PROM_REJECT: Int = 128
+const BI_PROM_THEN: Int = 129
+const BI_PROM_CATCH: Int = 130
+const BI_PROM_FINALLY: Int = 131
+const BI_USP_GET: Int = 132
+const BI_USP_SET: Int = 133
+const BI_USP_HAS: Int = 134
+const BI_USP_DEL: Int = 135
+const BI_USP_APPEND: Int = 136
+const BI_USP_TOSTR: Int = 137
+const BI_USP_GETALL: Int = 138
+const BI_CL_ADD: Int = 139
+const BI_CL_REM: Int = 140
+const BI_CL_TOGGLE: Int = 141
+const BI_CL_CONTAINS: Int = 142
+const BI_EL_INSERT_BEFORE: Int = 143
+const BI_EL_CLONE: Int = 144
 
 //@needs heap
 fn jv_builtin(vm: Int, bi_id: Int, extra: Int) -> Int {
@@ -1383,9 +1732,9 @@ fn jv_builtin(vm: Int, bi_id: Int, extra: Int) -> Int {
 
 //@needs heap
 fn js_new(doc: Int, net: Int) -> Int {
-  let vm = r4_alloc(128)
+  let vm = r4_alloc(132)
   let mut i = 0
-  while i < 32 { r4_set32(vm, i, 0); i = i + 1 }
+  while i < 33 { r4_set32(vm, i, 0); i = i + 1 }
   r4_set32(vm, 0, doc)
   r4_set32(vm, 1, net)
   r4_set32(vm, 2, vec_new())
@@ -1415,6 +1764,7 @@ fn js_new(doc: Int, net: Int) -> Int {
   r4_set32(vm, 28, jv_spec(vm, SP_MATH, 0))
   r4_set32(vm, 29, jv_spec(vm, SP_MERMAID, 0))
   r4_set32(vm, 30, jv_spec(vm, SP_DATE, 0))
+  r4_set32(vm, 32, jv_spec(vm, SP_PROMISE, 0))
 
   // Register globals in global env
   let ge = r4_get32(vm, 5)
@@ -1431,6 +1781,7 @@ fn js_new(doc: Int, net: Int) -> Int {
   let g11 = "Math"; js_env_def(vm, ge, g11, r4_get32(vm, 28)); r4_free(g11)
   let g12 = "mermaid"; js_env_def(vm, ge, g12, r4_get32(vm, 29)); r4_free(g12)
   let g13 = "Date"; js_env_def(vm, ge, g13, r4_get32(vm, 30)); r4_free(g13)
+  let g13b = "Promise"; js_env_def(vm, ge, g13b, r4_get32(vm, 32)); r4_free(g13b)
   let g14 = "String"; js_env_def(vm, ge, g14, jv_builtin(vm, BI_STR_FN, 0)); r4_free(g14)
   let g15 = "Number"; js_env_def(vm, ge, g15, jv_builtin(vm, BI_NUM_FN, 0)); r4_free(g15)
   let g16 = "Boolean"; js_env_def(vm, ge, g16, jv_builtin(vm, BI_BOOL_FN, 0)); r4_free(g16)
@@ -1453,8 +1804,16 @@ fn js_free(vm: Int) -> Int {
     let k = r4_get32(v, 0)
     if k == JV_STR { r4_free(r4_get32(v, 1)) }
     else if k == JV_NUM && r4_get32(v, 2) > 0 { r4_free(r4_get32(v, 2)) }
-    else if k == JV_ARR { vec_free(r4_get32(v, 1)) }
-    else if k == JV_OBJ {
+    else if k == JV_ARR || k == JV_SET { vec_free(r4_get32(v, 1)) }
+    else if k == JV_MAP {
+      vec_free(r4_get32(v, 1)); vec_free(r4_get32(v, 2))
+    } else if k == JV_USP {
+      let ks = r4_get32(v, 1)
+      let vs = r4_get32(v, 2)
+      let mut j = 0
+      while j < vec_len(ks) { r4_free(vec_get(ks, j)); r4_free(vec_get(vs, j)); j = j + 1 }
+      vec_free(ks); vec_free(vs)
+    } else if k == JV_OBJ {
       let ks = r4_get32(v, 1)
       let mut j = 0
       while j < vec_len(ks) { r4_free(vec_get(ks, j)); j = j + 1 }
@@ -1554,6 +1913,29 @@ fn js_get_elem_prop(vm: Int, doc: Int, nid: Int, prop: Int) -> Int {
     return jv_num(vm, if ha > 0 { s_parse_i32_prefix(ha, r4_get32(nd, 15)) } else { r4_get32(nd, 15) })
   }
   if s_eq_lit(prop, "style") != 0 { return jv_spec(vm, SP_STYLE, nid) }
+  if s_eq_lit(prop, "classList") != 0 { return jv_spec(vm, SP_CLASSLIST, nid) }
+  if s_eq_lit(prop, "dataset") != 0 { return jv_spec(vm, SP_DATASET, nid) }
+  if s_eq_lit(prop, "children") != 0 {
+    let arr = jv_arr(vm)
+    let av = r4_get32(arr, 1)
+    let ch = r4_get32(nd, 3)
+    if ch > 0 {
+      let mut i = 0
+      while i < vec_len(ch) {
+        let cid = vec_get(ch, i)
+        let cnd = dom_node(doc, cid)
+        if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM && (r4_get32(cnd, 7) & NF_REMOVED) == 0 {
+          vec_push(av, jv_elem(vm, doc, cid))
+        }
+        i = i + 1
+      }
+    }
+    return arr
+  }
+  if s_eq_lit(prop, "nextElementSibling") != 0 {
+    let sid = dom_next_elem_sibling(doc, nid)
+    return if sid >= 0 { jv_elem(vm, doc, sid) } else { jv_null(vm) }
+  }
   if s_eq_lit(prop, "parentElement") != 0 {
     let pid = r4_get32(nd, 2)
     return if pid >= 0 && dom_kind(doc, pid) == NODE_ELEM { jv_elem(vm, doc, pid) } else { jv_null(vm) }
@@ -1590,6 +1972,8 @@ fn js_get_elem_prop(vm: Int, doc: Int, nid: Int, prop: Int) -> Int {
   if s_eq_lit(prop, "closest") != 0 { return jv_builtin(vm, BI_EL_CLOSEST, nid) }
   if s_eq_lit(prop, "remove") != 0 { return jv_builtin(vm, BI_EL_REMOVE, nid) }
   if s_eq_lit(prop, "appendChild") != 0 { return jv_builtin(vm, BI_EL_APPEND, nid) }
+  if s_eq_lit(prop, "insertBefore") != 0 { return jv_builtin(vm, BI_EL_INSERT_BEFORE, nid) }
+  if s_eq_lit(prop, "cloneNode") != 0 { return jv_builtin(vm, BI_EL_CLONE, nid) }
   if s_eq_lit(prop, "getBoundingClientRect") != 0 { return jv_builtin(vm, BI_EL_RECT, nid) }
   if s_eq_lit(prop, "getContext") != 0 { return jv_builtin(vm, BI_EL_GETCTX, nid) }
   if s_eq_lit(prop, "addEventListener") != 0 { return jv_builtin(vm, BI_EL_ADD_EV, nid) }
@@ -1682,6 +2066,18 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
     if s_eq_lit(prop, "join") != 0 { return jv_builtin(vm, BI_ARR_JOIN, obj) }
     if s_eq_lit(prop, "filter") != 0 { return jv_builtin(vm, BI_ARR_FILTER, obj) }
     if s_eq_lit(prop, "map") != 0 { return jv_builtin(vm, BI_ARR_MAP, obj) }
+    if s_eq_lit(prop, "forEach") != 0 { return jv_builtin(vm, BI_ARR_FOREACH, obj) }
+    if s_eq_lit(prop, "find") != 0 { return jv_builtin(vm, BI_ARR_FIND, obj) }
+    if s_eq_lit(prop, "findIndex") != 0 { return jv_builtin(vm, BI_ARR_FIND_IDX, obj) }
+    if s_eq_lit(prop, "some") != 0 { return jv_builtin(vm, BI_ARR_SOME, obj) }
+    if s_eq_lit(prop, "every") != 0 { return jv_builtin(vm, BI_ARR_EVERY, obj) }
+    if s_eq_lit(prop, "reduce") != 0 { return jv_builtin(vm, BI_ARR_REDUCE, obj) }
+    if s_eq_lit(prop, "slice") != 0 { return jv_builtin(vm, BI_ARR_SLICE, obj) }
+    if s_eq_lit(prop, "concat") != 0 { return jv_builtin(vm, BI_ARR_CONCAT, obj) }
+    if s_eq_lit(prop, "includes") != 0 { return jv_builtin(vm, BI_ARR_INCLUDES, obj) }
+    if s_eq_lit(prop, "indexOf") != 0 { return jv_builtin(vm, BI_ARR_INDEXOF, obj) }
+    if s_eq_lit(prop, "reverse") != 0 { return jv_builtin(vm, BI_ARR_REVERSE, obj) }
+    if s_eq_lit(prop, "flat") != 0 { return jv_builtin(vm, BI_ARR_FLAT, obj) }
     let ok = r4_alloc(4)
     let idx = s_parse_i32_checked(prop, ok)
     let is_ok = r4_get32(ok, 0)
@@ -1695,20 +2091,62 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
     let s = r4_get32(obj, 1)
     if s_eq_lit(prop, "length") != 0 { return jv_num(vm, r4_len(s)) }
     if s_eq_lit(prop, "toLowerCase") != 0 { return jv_builtin(vm, BI_STR_LOWER, obj) }
+    if s_eq_lit(prop, "toUpperCase") != 0 { return jv_builtin(vm, BI_STR_UPPER, obj) }
     if s_eq_lit(prop, "trim") != 0 { return jv_builtin(vm, BI_STR_TRIM, obj) }
     if s_eq_lit(prop, "indexOf") != 0 { return jv_builtin(vm, BI_STR_INDEXOF, obj) }
     if s_eq_lit(prop, "slice") != 0 { return jv_builtin(vm, BI_STR_SLICE, obj) }
+    if s_eq_lit(prop, "substring") != 0 { return jv_builtin(vm, BI_STR_SUBSTR, obj) }
     if s_eq_lit(prop, "charCodeAt") != 0 { return jv_builtin(vm, BI_STR_CHARCODE, obj) }
     if s_eq_lit(prop, "includes") != 0 { return jv_builtin(vm, BI_STR_INCLUDES, obj) }
+    if s_eq_lit(prop, "split") != 0 { return jv_builtin(vm, BI_STR_SPLIT, obj) }
+    if s_eq_lit(prop, "replace") != 0 { return jv_builtin(vm, BI_STR_REPLACE, obj) }
+    if s_eq_lit(prop, "startsWith") != 0 { return jv_builtin(vm, BI_STR_STARTS, obj) }
+    if s_eq_lit(prop, "endsWith") != 0 { return jv_builtin(vm, BI_STR_ENDS, obj) }
+    if s_eq_lit(prop, "repeat") != 0 { return jv_builtin(vm, BI_STR_REPEAT, obj) }
+    if s_eq_lit(prop, "padStart") != 0 { return jv_builtin(vm, BI_STR_PADSTART, obj) }
+    return jv_undef(vm)
+  }
+  if k == JV_MAP {
+    if s_eq_lit(prop, "size") != 0 { return jv_num(vm, vec_len(r4_get32(obj, 1))) }
+    if s_eq_lit(prop, "get") != 0 { return jv_builtin(vm, BI_MAP_GET, obj) }
+    if s_eq_lit(prop, "set") != 0 { return jv_builtin(vm, BI_MAP_SET, obj) }
+    if s_eq_lit(prop, "has") != 0 { return jv_builtin(vm, BI_MAP_HAS, obj) }
+    if s_eq_lit(prop, "delete") != 0 { return jv_builtin(vm, BI_MAP_DEL, obj) }
+    if s_eq_lit(prop, "clear") != 0 { return jv_builtin(vm, BI_MAP_CLR, obj) }
+    if s_eq_lit(prop, "forEach") != 0 { return jv_builtin(vm, BI_MAP_FOREACH, obj) }
+    return jv_undef(vm)
+  }
+  if k == JV_SET {
+    if s_eq_lit(prop, "size") != 0 { return jv_num(vm, vec_len(r4_get32(obj, 1))) }
+    if s_eq_lit(prop, "add") != 0 { return jv_builtin(vm, BI_SET_ADD, obj) }
+    if s_eq_lit(prop, "has") != 0 { return jv_builtin(vm, BI_SET_HAS, obj) }
+    if s_eq_lit(prop, "delete") != 0 { return jv_builtin(vm, BI_SET_DEL, obj) }
+    if s_eq_lit(prop, "clear") != 0 { return jv_builtin(vm, BI_SET_CLR, obj) }
+    if s_eq_lit(prop, "forEach") != 0 { return jv_builtin(vm, BI_SET_FOREACH, obj) }
+    return jv_undef(vm)
+  }
+  if k == JV_USP {
+    if s_eq_lit(prop, "size") != 0 { return jv_num(vm, vec_len(r4_get32(obj, 1))) }
+    if s_eq_lit(prop, "get") != 0 { return jv_builtin(vm, BI_USP_GET, obj) }
+    if s_eq_lit(prop, "set") != 0 { return jv_builtin(vm, BI_USP_SET, obj) }
+    if s_eq_lit(prop, "has") != 0 { return jv_builtin(vm, BI_USP_HAS, obj) }
+    if s_eq_lit(prop, "delete") != 0 { return jv_builtin(vm, BI_USP_DEL, obj) }
+    if s_eq_lit(prop, "append") != 0 { return jv_builtin(vm, BI_USP_APPEND, obj) }
+    if s_eq_lit(prop, "getAll") != 0 { return jv_builtin(vm, BI_USP_GETALL, obj) }
+    if s_eq_lit(prop, "toString") != 0 { return jv_builtin(vm, BI_USP_TOSTR, obj) }
     return jv_undef(vm)
   }
   if k == JV_ELEM {
     return js_get_elem_prop(vm, r4_get32(obj, 1), r4_get32(obj, 2), prop)
   }
   if k == JV_PROMISE {
+    if s_eq_lit(prop, "then") != 0 { return jv_builtin(vm, BI_PROM_THEN, obj) }
+    if s_eq_lit(prop, "catch") != 0 { return jv_builtin(vm, BI_PROM_CATCH, obj) }
+    if s_eq_lit(prop, "finally") != 0 { return jv_builtin(vm, BI_PROM_FINALLY, obj) }
     if s_eq_lit(prop, "text") != 0 { return jv_builtin(vm, BI_PROM_TEXT, r4_get32(obj, 1)) }
     if s_eq_lit(prop, "json") != 0 { return jv_builtin(vm, BI_PROM_JSON, r4_get32(obj, 1)) }
-    return js_get_prop(vm, r4_get32(obj, 1), prop)
+    if r4_get32(obj, 2) == 0 { return js_get_prop(vm, r4_get32(obj, 1), prop) }
+    return jv_undef(vm)
   }
   if k == JV_SPEC {
     let sk = r4_get32(obj, 1)
@@ -1719,6 +2157,7 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
       if s_eq_lit(prop, "localStorage") != 0 { return r4_get32(vm, 23) }
       if s_eq_lit(prop, "sessionStorage") != 0 { return r4_get32(vm, 24) }
       if s_eq_lit(prop, "console") != 0 { return r4_get32(vm, 22) }
+      if s_eq_lit(prop, "Promise") != 0 { return r4_get32(vm, 32) }
       if s_eq_lit(prop, "addEventListener") != 0 { return jv_builtin(vm, BI_DOC_ADD_EV, -1) }
       if s_eq_lit(prop, "dispatchEvent") != 0 { return jv_builtin(vm, BI_DOC_DISPATCH, -1) }
       return jv_obj_get(vm, r4_get32(vm, 6), prop)
@@ -1747,6 +2186,21 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
     }
     if sk == SP_STYLE {
       return jv_str(vm, css_get_inline_prop(r4_get32(vm, 0), ex, prop))
+    }
+    if sk == SP_CLASSLIST {
+      if s_eq_lit(prop, "add") != 0 { return jv_builtin(vm, BI_CL_ADD, ex) }
+      if s_eq_lit(prop, "remove") != 0 { return jv_builtin(vm, BI_CL_REM, ex) }
+      if s_eq_lit(prop, "toggle") != 0 { return jv_builtin(vm, BI_CL_TOGGLE, ex) }
+      if s_eq_lit(prop, "contains") != 0 { return jv_builtin(vm, BI_CL_CONTAINS, ex) }
+      return jv_undef(vm)
+    }
+    if sk == SP_DATASET {
+      let dk = css_norm_prop(prop)
+      let pfx = "data-"
+      let full_k = s_cat_free_both(pfx, dk)
+      let got = dom_get_attr(r4_get32(vm, 0), ex, full_k)
+      r4_free(full_k)
+      return if got > 0 { jv_str_copy(vm, got) } else { jv_undef(vm) }
     }
     if sk == SP_CTX2D {
       if s_eq_lit(prop, "fillRect") != 0 { return jv_builtin(vm, BI_CTX_FILLRECT, ex) }
@@ -1801,6 +2255,32 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
     if sk == SP_OBJECT {
       if s_eq_lit(prop, "defineProperty") != 0 { return jv_builtin(vm, BI_OBJ_DEFPROP, 0) }
       if s_eq_lit(prop, "keys") != 0 { return jv_builtin(vm, BI_OBJ_KEYS, 0) }
+      if s_eq_lit(prop, "values") != 0 { return jv_builtin(vm, BI_OBJ_VALUES, 0) }
+      if s_eq_lit(prop, "entries") != 0 { return jv_builtin(vm, BI_OBJ_ENTRIES, 0) }
+      if s_eq_lit(prop, "fromEntries") != 0 { return jv_builtin(vm, BI_OBJ_FROM_ENTRIES, 0) }
+      if s_eq_lit(prop, "assign") != 0 { return jv_builtin(vm, BI_OBJ_ASSIGN, 0) }
+      return jv_undef(vm)
+    }
+    if sk == SP_MATH {
+      if s_eq_lit(prop, "PI") != 0 {
+        let pi_s = "3.141592653589793"
+        let pv = jv_num_raw(vm, 3, pi_s)
+        r4_free(pi_s)
+        return pv
+      }
+      if s_eq_lit(prop, "floor") != 0 { return jv_builtin(vm, BI_MATH_FLOOR, 0) }
+      if s_eq_lit(prop, "ceil") != 0 { return jv_builtin(vm, BI_MATH_CEIL, 0) }
+      if s_eq_lit(prop, "round") != 0 { return jv_builtin(vm, BI_MATH_ROUND, 0) }
+      if s_eq_lit(prop, "abs") != 0 { return jv_builtin(vm, BI_MATH_ABS, 0) }
+      if s_eq_lit(prop, "min") != 0 { return jv_builtin(vm, BI_MATH_MIN, 0) }
+      if s_eq_lit(prop, "max") != 0 { return jv_builtin(vm, BI_MATH_MAX, 0) }
+      if s_eq_lit(prop, "sqrt") != 0 { return jv_builtin(vm, BI_MATH_SQRT, 0) }
+      if s_eq_lit(prop, "pow") != 0 { return jv_builtin(vm, BI_MATH_POW, 0) }
+      return jv_undef(vm)
+    }
+    if sk == SP_PROMISE {
+      if s_eq_lit(prop, "resolve") != 0 { return jv_builtin(vm, BI_PROM_RESOLVE, 0) }
+      if s_eq_lit(prop, "reject") != 0 { return jv_builtin(vm, BI_PROM_REJECT, 0) }
       return jv_undef(vm)
     }
     if sk == SP_MERMAID {
@@ -1849,8 +2329,16 @@ fn js_set_prop(vm: Int, obj: Int, prop: Int, val: Int) -> Int {
     else if s_eq_lit(prop, "readOnly") != 0 { dom_flag_set(d, nid, NF_READONLY, jv_is_truthy(val)) }
     else if s_eq_lit(prop, "scrollTop") != 0 { r4_set32(dom_node(d, nid), 8, jv_to_i32(val)); dom_mark_dirty(d) }
     else if s_eq_lit(prop, "scrollLeft") != 0 { r4_set32(dom_node(d, nid), 9, jv_to_i32(val)); dom_mark_dirty(d) }
-    else if s_eq_lit(prop, "src") != 0 {
+    else if s_eq_lit(prop, "className") != 0 {
+      let ak = "class"; dom_set_attr(d, nid, ak, s); r4_free(ak)
+    } else if s_eq_lit(prop, "src") != 0 {
       let ak = "src"; dom_set_attr(d, nid, ak, s); r4_free(ak)
+      let nd = dom_node(d, nid)
+      if nd > 0 && dom_is_tag(d, nid, "img") != 0 {
+        let old_im = r4_get32(nd, 25)
+        if old_im > 0 { folio_img_free(old_im); r4_set32(nd, 25, 0) }
+        net_load_img_node(d, nid, r4_get32(vm, 1))
+      }
     }
     r4_free(s)
     return val
@@ -1869,6 +2357,15 @@ fn js_set_prop(vm: Int, obj: Int, prop: Int, val: Int) -> Int {
       let s = jv_to_str(val)
       css_set_inline_prop(r4_get32(vm, 0), ex, prop, s)
       r4_free(s)
+      return val
+    }
+    if sk == SP_DATASET {
+      let dk = css_norm_prop(prop)
+      let pfx = "data-"
+      let full_k = s_cat_free_both(pfx, dk)
+      let s = jv_to_str(val)
+      dom_set_attr(r4_get32(vm, 0), ex, full_k, s)
+      r4_free(full_k); r4_free(s)
       return val
     }
     if sk == SP_CTX2D {
@@ -2313,11 +2810,30 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
   }
   if bi_id == BI_ARRAY_FROM {
     let res = jv_arr(vm)
-    if n_args > 0 && r4_get32(a0, 0) == JV_ARR {
-      let src = r4_get32(a0, 1)
-      let dst = r4_get32(res, 1)
-      let mut i = 0
-      while i < vec_len(src) { vec_push(dst, vec_get(src, i)); i = i + 1 }
+    let dst = r4_get32(res, 1)
+    if n_args > 0 {
+      let ak = r4_get32(a0, 0)
+      if ak == JV_ARR || ak == JV_SET {
+        let src = r4_get32(a0, 1)
+        let mut i = 0
+        while i < vec_len(src) { vec_push(dst, vec_get(src, i)); i = i + 1 }
+      } else if ak == JV_MAP {
+        let ks = r4_get32(a0, 1)
+        let vs = r4_get32(a0, 2)
+        let mut i = 0
+        while i < vec_len(ks) {
+          let pair = jv_arr(vm)
+          let pv = r4_get32(pair, 1)
+          vec_push(pv, vec_get(ks, i))
+          vec_push(pv, vec_get(vs, i))
+          vec_push(dst, pair)
+          i = i + 1
+        }
+      } else if ak == JV_STR {
+        let s = r4_get32(a0, 1)
+        let mut i = 0
+        while i < r4_len(s) { vec_push(dst, jv_str(vm, s_slice(s, i, i + 1))); i = i + 1 }
+      }
     }
     return res
   }
@@ -2329,6 +2845,643 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let pos = str_find(r4_get32(extra, 1), needle)
     r4_free(needle)
     return jv_bool(vm, if pos >= 0 { 1 } else { 0 })
+  }
+  if bi_id == BI_ARR_SLICE {
+    let src = r4_get32(extra, 1)
+    let sl = vec_len(src)
+    let mut st = if n_args > 0 { jv_to_i32(a0) } else { 0 }
+    let mut en = if n_args > 1 && r4_get32(a1, 0) != JV_UNDEF { jv_to_i32(a1) } else { sl }
+    if st < 0 { st = u_max(0, sl + st) }
+    if en < 0 { en = u_max(0, sl + en) }
+    st = u_clamp(st, 0, sl)
+    en = u_clamp(en, st, sl)
+    let res = jv_arr(vm)
+    let dst = r4_get32(res, 1)
+    let mut i = st
+    while i < en { vec_push(dst, vec_get(src, i)); i = i + 1 }
+    return res
+  }
+  if bi_id == BI_ARR_CONCAT {
+    let res = jv_arr(vm)
+    let dst = r4_get32(res, 1)
+    let src = r4_get32(extra, 1)
+    let mut i = 0
+    while i < vec_len(src) { vec_push(dst, vec_get(src, i)); i = i + 1 }
+    i = 0
+    while i < n_args {
+      let arg = vec_get(args, i)
+      if r4_get32(arg, 0) == JV_ARR {
+        let av = r4_get32(arg, 1)
+        let mut j = 0
+        while j < vec_len(av) { vec_push(dst, vec_get(av, j)); j = j + 1 }
+      } else {
+        vec_push(dst, arg)
+      }
+      i = i + 1
+    }
+    return res
+  }
+  if bi_id == BI_ARR_INCLUDES || bi_id == BI_ARR_INDEXOF {
+    let src = r4_get32(extra, 1)
+    let mut i = if n_args > 1 { jv_to_i32(a1) } else { 0 }
+    if i < 0 { i = u_max(0, vec_len(src) + i) }
+    let mut found = -1
+    while i < vec_len(src) {
+      if jv_eq_strict(vec_get(src, i), a0) != 0 { found = i; break }
+      i = i + 1
+    }
+    if bi_id == BI_ARR_INCLUDES { return jv_bool(vm, if found >= 0 { 1 } else { 0 }) }
+    return jv_num(vm, found)
+  }
+  if bi_id == BI_ARR_REVERSE {
+    let src = r4_get32(extra, 1)
+    let mut lo = 0
+    let mut hi = vec_len(src) - 1
+    while lo < hi {
+      let tmp = vec_get(src, lo)
+      vec_set(src, lo, vec_get(src, hi))
+      vec_set(src, hi, tmp)
+      lo = lo + 1
+      hi = hi - 1
+    }
+    return extra
+  }
+  if bi_id == BI_ARR_FLAT {
+    let depth = if n_args > 0 { u_clamp(jv_to_i32(a0), 0, 8) } else { 1 }
+    let mut cur = extra
+    let mut d = 0
+    while d < depth {
+      let nxt = jv_arr(vm)
+      let dst = r4_get32(nxt, 1)
+      let src = r4_get32(cur, 1)
+      let mut any_nested = 0
+      let mut i = 0
+      while i < vec_len(src) {
+        let el = vec_get(src, i)
+        if r4_get32(el, 0) == JV_ARR {
+          any_nested = 1
+          let sv = r4_get32(el, 1)
+          let mut j = 0
+          while j < vec_len(sv) { vec_push(dst, vec_get(sv, j)); j = j + 1 }
+        } else {
+          vec_push(dst, el)
+        }
+        i = i + 1
+      }
+      cur = nxt
+      if any_nested == 0 { break }
+      d = d + 1
+    }
+    return cur
+  }
+  if bi_id == BI_OBJ_VALUES {
+    let arr = jv_arr(vm)
+    let dst = r4_get32(arr, 1)
+    if n_args > 0 && r4_get32(a0, 0) == JV_OBJ {
+      let vs = r4_get32(a0, 2)
+      let mut i = 0
+      while i < vec_len(vs) { vec_push(dst, vec_get(vs, i)); i = i + 1 }
+    }
+    return arr
+  }
+  if bi_id == BI_OBJ_ENTRIES {
+    let arr = jv_arr(vm)
+    let dst = r4_get32(arr, 1)
+    if n_args > 0 {
+      let ak = r4_get32(a0, 0)
+      if ak == JV_OBJ {
+        let ks = r4_get32(a0, 1)
+        let vs = r4_get32(a0, 2)
+        let mut i = 0
+        while i < vec_len(ks) {
+          let pair = jv_arr(vm)
+          let pv = r4_get32(pair, 1)
+          vec_push(pv, jv_str_copy(vm, vec_get(ks, i)))
+          vec_push(pv, vec_get(vs, i))
+          vec_push(dst, pair)
+          i = i + 1
+        }
+      } else if ak == JV_SPEC {
+        let sk = r4_get32(a0, 1)
+        if sk == SP_LOCAL || sk == SP_SESSION {
+          let is_loc = if sk == SP_LOCAL { 1 } else { 0 }
+          let orig = url_origin_of(r4_get32(doc, 6))
+          let cnt = js_storage_len(net, is_loc, orig)
+          let mut i = 0
+          while i < cnt {
+            let ks = js_storage_key_at(net, is_loc, orig, i)
+            if ks > 0 {
+              let vs = net_storage_get(net, is_loc, orig, ks)
+              let pair = jv_arr(vm)
+              let pv = r4_get32(pair, 1)
+              vec_push(pv, jv_str(vm, ks))
+              vec_push(pv, if vs > 0 { jv_str(vm, vs) } else { jv_null(vm) })
+              vec_push(dst, pair)
+            }
+            i = i + 1
+          }
+          r4_free(orig)
+        }
+      }
+    }
+    return arr
+  }
+  if bi_id == BI_OBJ_FROM_ENTRIES {
+    let obj = jv_obj(vm)
+    if n_args > 0 {
+      let ak = r4_get32(a0, 0)
+      if ak == JV_ARR {
+        let src = r4_get32(a0, 1)
+        let mut i = 0
+        while i < vec_len(src) {
+          let pair = vec_get(src, i)
+          if r4_get32(pair, 0) == JV_ARR && vec_len(r4_get32(pair, 1)) >= 2 {
+            let pv = r4_get32(pair, 1)
+            let ks = jv_to_str(vec_get(pv, 0))
+            jv_obj_set(obj, ks, vec_get(pv, 1))
+            r4_free(ks)
+          }
+          i = i + 1
+        }
+      } else if ak == JV_MAP {
+        let ks = r4_get32(a0, 1)
+        let vs = r4_get32(a0, 2)
+        let mut i = 0
+        while i < vec_len(ks) {
+          let key_s = jv_to_str(vec_get(ks, i))
+          jv_obj_set(obj, key_s, vec_get(vs, i))
+          r4_free(key_s)
+          i = i + 1
+        }
+      }
+    }
+    return obj
+  }
+  if bi_id == BI_OBJ_ASSIGN {
+    if n_args <= 0 { return jv_obj(vm) }
+    let target = a0
+    if r4_get32(target, 0) == JV_OBJ {
+      let mut i = 1
+      while i < n_args {
+        let src = vec_get(args, i)
+        if r4_get32(src, 0) == JV_OBJ {
+          let ks = r4_get32(src, 1)
+          let vs = r4_get32(src, 2)
+          let mut j = 0
+          while j < vec_len(ks) {
+            jv_obj_set(target, vec_get(ks, j), vec_get(vs, j))
+            j = j + 1
+          }
+        }
+        i = i + 1
+      }
+    }
+    return target
+  }
+  if bi_id == BI_STR_UPPER { return jv_str(vm, s_upper(r4_get32(extra, 1))) }
+  if bi_id == BI_STR_SPLIT {
+    let s = r4_get32(extra, 1)
+    let res = jv_arr(vm)
+    let dst = r4_get32(res, 1)
+    if n_args <= 0 {
+      vec_push(dst, jv_str_copy(vm, s))
+      return res
+    }
+    let sep = jv_to_str(a0)
+    let sl = r4_len(s)
+    let sepl = r4_len(sep)
+    if sepl == 0 {
+      let mut i = 0
+      while i < sl { vec_push(dst, jv_str(vm, s_slice(s, i, i + 1))); i = i + 1 }
+    } else {
+      let mut i = 0
+      while i <= sl {
+        let mut found = -1
+        let mut j = i
+        while j + sepl <= sl {
+          let sub = s_slice(s, j, j + sepl)
+          let eq = str_eq(sub, sep)
+          r4_free(sub)
+          if eq != 0 { found = j; break }
+          j = j + 1
+        }
+        if found < 0 {
+          vec_push(dst, jv_str(vm, s_slice(s, i, sl)))
+          break
+        }
+        vec_push(dst, jv_str(vm, s_slice(s, i, found)))
+        i = found + sepl
+      }
+    }
+    r4_free(sep)
+    return res
+  }
+  if bi_id == BI_STR_REPLACE {
+    let s = r4_get32(extra, 1)
+    if n_args < 2 { return jv_str_copy(vm, s) }
+    let needle = jv_to_str(a0)
+    let repl = jv_to_str(a1)
+    let pos = str_find(s, needle)
+    let out = if pos >= 0 {
+      let b = buf_new()
+      buf_push_slice(b, s, 0, pos)
+      buf_push_str(b, repl)
+      buf_push_slice(b, s, pos + r4_len(needle), r4_len(s))
+      let res_s = buf_to_str(b)
+      buf_free(b)
+      res_s
+    } else { s_clone(s) }
+    r4_free(needle); r4_free(repl)
+    return jv_str(vm, out)
+  }
+  if bi_id == BI_STR_STARTS {
+    let s = r4_get32(extra, 1)
+    let pfx = jv_to_str(a0)
+    let pos = if n_args > 1 { u_clamp(jv_to_i32(a1), 0, r4_len(s)) } else { 0 }
+    let sub = s_slice(s, pos, r4_len(s))
+    let ok = s_starts_with(sub, pfx)
+    r4_free(sub); r4_free(pfx)
+    return jv_bool(vm, ok)
+  }
+  if bi_id == BI_STR_ENDS {
+    let s = r4_get32(extra, 1)
+    let sfx = jv_to_str(a0)
+    let end = if n_args > 1 { u_clamp(jv_to_i32(a1), 0, r4_len(s)) } else { r4_len(s) }
+    let fl = r4_len(sfx)
+    let ok = if fl <= end {
+      let sub = s_slice(s, end - fl, end)
+      let eq = str_eq(sub, sfx)
+      r4_free(sub)
+      eq
+    } else { 0 }
+    r4_free(sfx)
+    return jv_bool(vm, ok)
+  }
+  if bi_id == BI_STR_SUBSTR {
+    let s = r4_get32(extra, 1)
+    let sl = r4_len(s)
+    let mut a = if n_args > 0 { u_clamp(jv_to_i32(a0), 0, sl) } else { 0 }
+    let mut b = if n_args > 1 && r4_get32(a1, 0) != JV_UNDEF { u_clamp(jv_to_i32(a1), 0, sl) } else { sl }
+    if a > b { let t = a; a = b; b = t }
+    return jv_str(vm, s_slice(s, a, b))
+  }
+  if bi_id == BI_STR_REPEAT {
+    let s = r4_get32(extra, 1)
+    let cnt = u_clamp(jv_to_i32(a0), 0, 10000)
+    let b = buf_new()
+    let mut i = 0
+    while i < cnt && buf_len(b) < 100000 { buf_push_str(b, s); i = i + 1 }
+    let out = buf_to_str(b); buf_free(b)
+    return jv_str(vm, out)
+  }
+  if bi_id == BI_STR_PADSTART {
+    let s = r4_get32(extra, 1)
+    let target = u_clamp(jv_to_i32(a0), 0, 100000)
+    let sl = r4_len(s)
+    if sl >= target { return jv_str_copy(vm, s) }
+    let pad = if n_args > 1 && r4_get32(a1, 0) != JV_UNDEF { jv_to_str(a1) } else { " " }
+    let need = target - sl
+    let b = buf_new()
+    if r4_len(pad) > 0 {
+      let mut i = 0
+      while i < need {
+        buf_push_byte(b, r4_get8(pad, i % r4_len(pad)))
+        i = i + 1
+      }
+    }
+    r4_free(pad)
+    buf_push_str(b, s)
+    let out = buf_to_str(b); buf_free(b)
+    return jv_str(vm, out)
+  }
+  if bi_id == BI_MATH_FLOOR || bi_id == BI_MATH_CEIL || bi_id == BI_MATH_ROUND {
+    if n_args <= 0 { return jv_num(vm, 0) }
+    let raw = if r4_get32(a0, 0) == JV_NUM && r4_get32(a0, 2) > 0 { s_clone(r4_get32(a0, 2)) } else { jv_to_str(a0) }
+    let dot = s_find_byte_from(raw, 0, 46)
+    let mut res_n = jv_to_i32(a0)
+    if dot >= 0 {
+      let neg = if r4_len(raw) > 0 && r4_get8(raw, 0) == 45 { 1 } else { 0 }
+      let ip = s_parse_i32_prefix(raw, 0)
+      let frac = s_slice(raw, dot + 1, r4_len(raw))
+      let mut has_nz = 0
+      let mut fi = 0
+      while fi < r4_len(frac) {
+        if r4_get8(frac, fi) >= 49 && r4_get8(frac, fi) <= 57 { has_nz = 1; break }
+        fi = fi + 1
+      }
+      let first_d = if r4_len(frac) > 0 && r4_get8(frac, 0) >= 48 && r4_get8(frac, 0) <= 57 { r4_get8(frac, 0) - 48 } else { 0 }
+      r4_free(frac)
+      if bi_id == BI_MATH_FLOOR {
+        res_n = if neg != 0 && has_nz != 0 { ip - 1 } else { ip }
+      } else if bi_id == BI_MATH_CEIL {
+        res_n = if neg == 0 && has_nz != 0 { ip + 1 } else { ip }
+      } else {
+        if first_d >= 5 { res_n = if neg != 0 { ip - 1 } else { ip + 1 } }
+        else { res_n = ip }
+      }
+    }
+    r4_free(raw)
+    return jv_num(vm, res_n)
+  }
+  if bi_id == BI_MATH_ABS {
+    return jv_num(vm, u_abs(jv_to_i32(a0)))
+  }
+  if bi_id == BI_MATH_MIN || bi_id == BI_MATH_MAX {
+    if n_args <= 0 { return jv_num(vm, 0) }
+    let mut best = jv_to_i32(a0)
+    let mut i = 1
+    while i < n_args {
+      let v = jv_to_i32(vec_get(args, i))
+      if bi_id == BI_MATH_MIN { if v < best { best = v } }
+      else { if v > best { best = v } }
+      i = i + 1
+    }
+    return jv_num(vm, best)
+  }
+  if bi_id == BI_MATH_SQRT {
+    let x = jv_to_i32(a0)
+    if x <= 0 { return jv_num(vm, 0) }
+    let mut r = 1
+    while r <= x / r {
+      let nxt = r + 1
+      if nxt > x / nxt { break }
+      r = nxt
+    }
+    return jv_num(vm, r)
+  }
+  if bi_id == BI_MATH_POW {
+    let mut base = jv_to_i32(a0)
+    let mut exp = jv_to_i32(a1)
+    if exp < 0 { return jv_num(vm, 0) }
+    let mut acc = 1
+    while exp > 0 {
+      if (exp & 1) != 0 { acc = js_safe_mul(acc, base) }
+      base = js_safe_mul(base, base)
+      exp = shr(exp, 1)
+    }
+    return jv_num(vm, acc)
+  }
+  if bi_id == BI_MAP_GET || bi_id == BI_MAP_HAS {
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+        return if bi_id == BI_MAP_HAS { jv_bool(vm, 1) } else { vec_get(vs, i) }
+      }
+      i = i + 1
+    }
+    return if bi_id == BI_MAP_HAS { jv_bool(vm, 0) } else { jv_undef(vm) }
+  }
+  if bi_id == BI_MAP_SET {
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+        vec_set(vs, i, a1)
+        return extra
+      }
+      i = i + 1
+    }
+    vec_push(ks, a0)
+    vec_push(vs, a1)
+    return extra
+  }
+  if bi_id == BI_MAP_DEL {
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let n = vec_len(ks)
+    let mut i = 0
+    while i < n {
+      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+        let mut j = i
+        while j + 1 < n {
+          vec_set(ks, j, vec_get(ks, j + 1))
+          vec_set(vs, j, vec_get(vs, j + 1))
+          j = j + 1
+        }
+        r4_set32(ks, 1, n - 1); r4_set32(vs, 1, n - 1)
+        return jv_bool(vm, 1)
+      }
+      i = i + 1
+    }
+    return jv_bool(vm, 0)
+  }
+  if bi_id == BI_MAP_CLR {
+    vec_clear(r4_get32(extra, 1))
+    vec_clear(r4_get32(extra, 2))
+    return jv_undef(vm)
+  }
+  if bi_id == BI_SET_ADD {
+    let items = r4_get32(extra, 1)
+    let mut i = 0
+    while i < vec_len(items) {
+      if jv_eq_strict(vec_get(items, i), a0) != 0 { return extra }
+      i = i + 1
+    }
+    vec_push(items, a0)
+    return extra
+  }
+  if bi_id == BI_SET_HAS {
+    let items = r4_get32(extra, 1)
+    let mut i = 0
+    while i < vec_len(items) {
+      if jv_eq_strict(vec_get(items, i), a0) != 0 { return jv_bool(vm, 1) }
+      i = i + 1
+    }
+    return jv_bool(vm, 0)
+  }
+  if bi_id == BI_SET_DEL {
+    let items = r4_get32(extra, 1)
+    let n = vec_len(items)
+    let mut i = 0
+    while i < n {
+      if jv_eq_strict(vec_get(items, i), a0) != 0 {
+        let mut j = i
+        while j + 1 < n { vec_set(items, j, vec_get(items, j + 1)); j = j + 1 }
+        r4_set32(items, 1, n - 1)
+        return jv_bool(vm, 1)
+      }
+      i = i + 1
+    }
+    return jv_bool(vm, 0)
+  }
+  if bi_id == BI_SET_CLR {
+    vec_clear(r4_get32(extra, 1))
+    return jv_undef(vm)
+  }
+  if bi_id == BI_PROM_RESOLVE {
+    if n_args > 0 && r4_get32(a0, 0) == JV_PROMISE { return a0 }
+    return jv_promise(vm, a0)
+  }
+  if bi_id == BI_PROM_REJECT {
+    return jv_promise_rej(vm, a0)
+  }
+  if bi_id == BI_USP_GET || bi_id == BI_USP_HAS {
+    let key = jv_to_str(a0)
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      if str_eq(vec_get(ks, i), key) != 0 {
+        r4_free(key)
+        return if bi_id == BI_USP_HAS { jv_bool(vm, 1) } else { jv_str_copy(vm, vec_get(vs, i)) }
+      }
+      i = i + 1
+    }
+    r4_free(key)
+    return if bi_id == BI_USP_HAS { jv_bool(vm, 0) } else { jv_null(vm) }
+  }
+  if bi_id == BI_USP_GETALL {
+    let key = jv_to_str(a0)
+    let arr = jv_arr(vm)
+    let dst = r4_get32(arr, 1)
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      if str_eq(vec_get(ks, i), key) != 0 { vec_push(dst, jv_str_copy(vm, vec_get(vs, i))) }
+      i = i + 1
+    }
+    r4_free(key)
+    return arr
+  }
+  if bi_id == BI_USP_APPEND {
+    let key = jv_to_str(a0)
+    let val = jv_to_str(a1)
+    vec_push(r4_get32(extra, 1), key)
+    vec_push(r4_get32(extra, 2), val)
+    return jv_undef(vm)
+  }
+  if bi_id == BI_USP_SET {
+    let key = jv_to_str(a0)
+    let val = jv_to_str(a1)
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    let mut kept = 0
+    while i < vec_len(ks) {
+      if str_eq(vec_get(ks, i), key) != 0 {
+        if kept == 0 {
+          r4_free(vec_get(vs, i))
+          vec_set(vs, i, val)
+          kept = 1
+          i = i + 1
+        } else {
+          r4_free(vec_get(ks, i)); r4_free(vec_get(vs, i))
+          let n = vec_len(ks)
+          let mut j = i
+          while j + 1 < n { vec_set(ks, j, vec_get(ks, j + 1)); vec_set(vs, j, vec_get(vs, j + 1)); j = j + 1 }
+          r4_set32(ks, 1, n - 1); r4_set32(vs, 1, n - 1)
+        }
+      } else { i = i + 1 }
+    }
+    if kept == 0 { vec_push(ks, key); vec_push(vs, val) } else { r4_free(key) }
+    return jv_undef(vm)
+  }
+  if bi_id == BI_USP_DEL {
+    let key = jv_to_str(a0)
+    let ks = r4_get32(extra, 1)
+    let vs = r4_get32(extra, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      if str_eq(vec_get(ks, i), key) != 0 {
+        r4_free(vec_get(ks, i)); r4_free(vec_get(vs, i))
+        let n = vec_len(ks)
+        let mut j = i
+        while j + 1 < n { vec_set(ks, j, vec_get(ks, j + 1)); vec_set(vs, j, vec_get(vs, j + 1)); j = j + 1 }
+        r4_set32(ks, 1, n - 1); r4_set32(vs, 1, n - 1)
+      } else { i = i + 1 }
+    }
+    r4_free(key)
+    return jv_undef(vm)
+  }
+  if bi_id == BI_USP_TOSTR { return jv_str(vm, jv_usp_to_str(extra)) }
+  if bi_id == BI_CL_CONTAINS {
+    let cls = jv_to_str(a0)
+    let has = dom_has_class(doc, extra, cls)
+    r4_free(cls)
+    return jv_bool(vm, has)
+  }
+  if bi_id == BI_CL_ADD || bi_id == BI_CL_REM || bi_id == BI_CL_TOGGLE {
+    let cur = dom_get_attr_lit(doc, extra, "class")
+    let toks = vec_new()
+    if cur > 0 {
+      let cl = r4_len(cur)
+      let mut ci = 0
+      while ci < cl {
+        while ci < cl && s_is_ws_byte(r4_get8(cur, ci)) != 0 { ci = ci + 1 }
+        let cs = ci
+        while ci < cl && s_is_ws_byte(r4_get8(cur, ci)) == 0 { ci = ci + 1 }
+        if ci > cs { vec_push(toks, s_slice(cur, cs, ci)) }
+      }
+    }
+    let mut toggle_res = 0
+    let mut ai = 0
+    while ai < n_args {
+      let cls = jv_to_str(vec_get(args, ai))
+      if r4_len(cls) > 0 {
+        let mut idx = -1
+        let mut ti = 0
+        while ti < vec_len(toks) {
+          if str_eq(vec_get(toks, ti), cls) != 0 { idx = ti; break }
+          ti = ti + 1
+        }
+        if bi_id == BI_CL_ADD {
+          if idx < 0 { vec_push(toks, s_clone(cls)) }
+        } else if bi_id == BI_CL_REM {
+          if idx >= 0 {
+            r4_free(vec_get(toks, idx))
+            let tn = vec_len(toks)
+            let mut tj = idx
+            while tj + 1 < tn { vec_set(toks, tj, vec_get(toks, tj + 1)); tj = tj + 1 }
+            r4_set32(toks, 1, tn - 1)
+          }
+        } else {
+          if idx >= 0 {
+            r4_free(vec_get(toks, idx))
+            let tn = vec_len(toks)
+            let mut tj = idx
+            while tj + 1 < tn { vec_set(toks, tj, vec_get(toks, tj + 1)); tj = tj + 1 }
+            r4_set32(toks, 1, tn - 1)
+            toggle_res = 0
+          } else {
+            vec_push(toks, s_clone(cls))
+            toggle_res = 1
+          }
+        }
+      }
+      r4_free(cls)
+      ai = ai + 1
+    }
+    let b = buf_new()
+    let mut ti = 0
+    while ti < vec_len(toks) {
+      if ti > 0 { buf_push_byte(b, 32) }
+      bp_owned(b, vec_get(toks, ti))
+      ti = ti + 1
+    }
+    vec_free(toks)
+    let out_cls = buf_to_str(b); buf_free(b)
+    let ak = "class"
+    dom_set_attr(doc, extra, ak, out_cls)
+    r4_free(ak); r4_free(out_cls)
+    if bi_id == BI_CL_TOGGLE { return jv_bool(vm, toggle_res) }
+    return jv_undef(vm)
+  }
+  if bi_id == BI_EL_INSERT_BEFORE {
+    if n_args > 0 && r4_get32(a0, 0) == JV_ELEM {
+      let ref_id = if n_args > 1 && r4_get32(a1, 0) == JV_ELEM { r4_get32(a1, 2) } else { -1 }
+      dom_insert_before(doc, extra, r4_get32(a0, 2), ref_id)
+      return a0
+    }
+    return jv_undef(vm)
+  }
+  if bi_id == BI_EL_CLONE {
+    let deep = if n_args > 0 && jv_is_truthy(a0) != 0 { 1 } else { 0 }
+    let cid = dom_clone_node(doc, extra, deep)
+    return if cid >= 0 { jv_elem(vm, doc, cid) } else { jv_null(vm) }
   }
   return jv_undef(vm)
 }
@@ -2447,6 +3600,162 @@ fn js_call_fn(vm: Int, fn_v: Int, args: Int) -> Int {
     }
     return res
   }
+  if bi == BI_ARR_FOREACH {
+    if vec_len(args) <= 0 { return jv_undef(vm) }
+    let arr_v = r4_get32(fn_v, 2)
+    let cb = vec_get(args, 0)
+    let src = r4_get32(arr_v, 1)
+    let mut i = 0
+    while i < vec_len(src) {
+      let cargs = vec_new()
+      vec_push(cargs, vec_get(src, i))
+      vec_push(cargs, jv_num(vm, i))
+      vec_push(cargs, arr_v)
+      js_call_fn(vm, cb, cargs)
+      vec_free(cargs)
+      if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+      i = i + 1
+    }
+    return jv_undef(vm)
+  }
+  if bi == BI_ARR_FIND || bi == BI_ARR_FIND_IDX || bi == BI_ARR_SOME || bi == BI_ARR_EVERY {
+    let arr_v = r4_get32(fn_v, 2)
+    if vec_len(args) <= 0 {
+      if bi == BI_ARR_FIND_IDX { return jv_num(vm, -1) }
+      if bi == BI_ARR_SOME { return jv_bool(vm, 0) }
+      if bi == BI_ARR_EVERY { return jv_bool(vm, 1) }
+      return jv_undef(vm)
+    }
+    let cb = vec_get(args, 0)
+    let src = r4_get32(arr_v, 1)
+    let mut i = 0
+    while i < vec_len(src) {
+      let item = vec_get(src, i)
+      let cargs = vec_new()
+      vec_push(cargs, item)
+      vec_push(cargs, jv_num(vm, i))
+      vec_push(cargs, arr_v)
+      let res = js_call_fn(vm, cb, cargs)
+      vec_free(cargs)
+      if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+      let truth = jv_is_truthy(res)
+      if bi == BI_ARR_FIND && truth != 0 { return item }
+      if bi == BI_ARR_FIND_IDX && truth != 0 { return jv_num(vm, i) }
+      if bi == BI_ARR_SOME && truth != 0 { return jv_bool(vm, 1) }
+      if bi == BI_ARR_EVERY && truth == 0 { return jv_bool(vm, 0) }
+      i = i + 1
+    }
+    if bi == BI_ARR_FIND_IDX { return jv_num(vm, -1) }
+    if bi == BI_ARR_SOME { return jv_bool(vm, 0) }
+    if bi == BI_ARR_EVERY { return jv_bool(vm, 1) }
+    return jv_undef(vm)
+  }
+  if bi == BI_ARR_REDUCE {
+    let arr_v = r4_get32(fn_v, 2)
+    let src = r4_get32(arr_v, 1)
+    let n = vec_len(src)
+    if vec_len(args) <= 0 { return jv_undef(vm) }
+    let cb = vec_get(args, 0)
+    let mut acc = jv_undef(vm)
+    let mut i = 0
+    if vec_len(args) >= 2 {
+      acc = vec_get(args, 1)
+    } else if n > 0 {
+      acc = vec_get(src, 0)
+      i = 1
+    } else {
+      return jv_undef(vm)
+    }
+    while i < n {
+      let cargs = vec_new()
+      vec_push(cargs, acc)
+      vec_push(cargs, vec_get(src, i))
+      vec_push(cargs, jv_num(vm, i))
+      vec_push(cargs, arr_v)
+      acc = js_call_fn(vm, cb, cargs)
+      vec_free(cargs)
+      if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+      i = i + 1
+    }
+    return acc
+  }
+  if bi == BI_MAP_FOREACH {
+    if vec_len(args) <= 0 { return jv_undef(vm) }
+    let mp = r4_get32(fn_v, 2)
+    let cb = vec_get(args, 0)
+    let ks = r4_get32(mp, 1)
+    let vs = r4_get32(mp, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      let cargs = vec_new()
+      vec_push(cargs, vec_get(vs, i))
+      vec_push(cargs, vec_get(ks, i))
+      vec_push(cargs, mp)
+      js_call_fn(vm, cb, cargs)
+      vec_free(cargs)
+      if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+      i = i + 1
+    }
+    return jv_undef(vm)
+  }
+  if bi == BI_SET_FOREACH {
+    if vec_len(args) <= 0 { return jv_undef(vm) }
+    let st = r4_get32(fn_v, 2)
+    let cb = vec_get(args, 0)
+    let items = r4_get32(st, 1)
+    let mut i = 0
+    while i < vec_len(items) {
+      let cargs = vec_new()
+      let it = vec_get(items, i)
+      vec_push(cargs, it)
+      vec_push(cargs, it)
+      vec_push(cargs, st)
+      js_call_fn(vm, cb, cargs)
+      vec_free(cargs)
+      if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+      i = i + 1
+    }
+    return jv_undef(vm)
+  }
+  if bi == BI_PROM_THEN || bi == BI_PROM_CATCH || bi == BI_PROM_FINALLY {
+    let pr = r4_get32(fn_v, 2)
+    let pval = r4_get32(pr, 1)
+    let is_rej = r4_get32(pr, 2)
+    let mut cb = 0
+    if bi == BI_PROM_THEN {
+      if is_rej == 0 && vec_len(args) >= 1 && r4_get32(vec_get(args, 0), 0) == JV_FN { cb = vec_get(args, 0) }
+      else if is_rej != 0 && vec_len(args) >= 2 && r4_get32(vec_get(args, 1), 0) == JV_FN { cb = vec_get(args, 1) }
+      else { return pr }
+    } else if bi == BI_PROM_CATCH {
+      if is_rej != 0 && vec_len(args) >= 1 && r4_get32(vec_get(args, 0), 0) == JV_FN { cb = vec_get(args, 0) }
+      else { return pr }
+    } else {
+      if vec_len(args) >= 1 && r4_get32(vec_get(args, 0), 0) == JV_FN {
+        let cargs = vec_new()
+        js_call_fn(vm, vec_get(args, 0), cargs)
+        vec_free(cargs)
+        if r4_get32(vm, 10) == SIG_THROW {
+          let err_v = r4_get32(vm, 11)
+          r4_set32(vm, 10, SIG_NONE)
+          let em = r4_get32(vm, 9); if em > 0 { r4_free(em); r4_set32(vm, 9, 0) }
+          return jv_promise_rej(vm, err_v)
+        }
+      }
+      return pr
+    }
+    let cargs = vec_new()
+    vec_push(cargs, pval)
+    let out = js_call_fn(vm, cb, cargs)
+    vec_free(cargs)
+    if r4_get32(vm, 10) == SIG_THROW {
+      let err_v = r4_get32(vm, 11)
+      r4_set32(vm, 10, SIG_NONE)
+      let em = r4_get32(vm, 9); if em > 0 { r4_free(em); r4_set32(vm, 9, 0) }
+      return jv_promise_rej(vm, err_v)
+    }
+    if r4_get32(out, 0) == JV_PROMISE { return out }
+    return jv_promise(vm, out)
+  }
   if bi != 0 { return js_call_builtin(vm, bi, r4_get32(fn_v, 2), args) }
   let dep = r4_get32(vm, 8)
   if dep >= JS_MAX_DEPTH { return js_set_err_lit(vm, "Maximum call stack size exceeded.") }
@@ -2530,6 +3839,80 @@ fn js_eval_bin(vm: Int, op: Int, lv: Int, rv: Int) -> Int {
 }
 
 //@needs heap
+fn js_iter_to_arr(vm: Int, it: Int) -> Int {
+  let res = jv_arr(vm)
+  let dst = r4_get32(res, 1)
+  let k = r4_get32(it, 0)
+  if k == JV_ARR || k == JV_SET {
+    let src = r4_get32(it, 1)
+    let mut i = 0
+    while i < vec_len(src) { vec_push(dst, vec_get(src, i)); i = i + 1 }
+  } else if k == JV_MAP {
+    let ks = r4_get32(it, 1)
+    let vs = r4_get32(it, 2)
+    let mut i = 0
+    while i < vec_len(ks) {
+      let pair = jv_arr(vm)
+      let pv = r4_get32(pair, 1)
+      vec_push(pv, vec_get(ks, i))
+      vec_push(pv, vec_get(vs, i))
+      vec_push(dst, pair)
+      i = i + 1
+    }
+  } else if k == JV_STR {
+    let s = r4_get32(it, 1)
+    let mut i = 0
+    while i < r4_len(s) { vec_push(dst, jv_str(vm, s_slice(s, i, i + 1))); i = i + 1 }
+  }
+  return res
+}
+
+//@needs heap
+fn js_bind_pattern(vm: Int, env: Int, pat: Int, val: Int) -> Int {
+  if pat <= 0 { return 0 }
+  let pk = r4_get32(pat, 0)
+  let mut use_val = val
+  if r4_get32(use_val, 0) == JV_UNDEF && r4_get32(pat, 1) > 0 {
+    use_val = js_eval_node(vm, r4_get32(pat, 1), env)
+    if r4_get32(vm, 10) != SIG_NONE { return 0 }
+  }
+  if pk == AK_IDENT {
+    js_env_def(vm, env, r4_get32(pat, 5), use_val)
+    return 0
+  }
+  if pk == AK_ARR_PAT {
+    let elems = r4_get32(pat, 7)
+    let src_arr = if r4_get32(use_val, 0) == JV_ARR { use_val } else { js_iter_to_arr(vm, use_val) }
+    let sv = r4_get32(src_arr, 1)
+    let mut i = 0
+    while i < vec_len(elems) {
+      let ep = vec_get(elems, i)
+      if ep > 0 {
+        let ev = if i < vec_len(sv) { vec_get(sv, i) } else { jv_undef(vm) }
+        js_bind_pattern(vm, env, ep, ev)
+        if r4_get32(vm, 10) != SIG_NONE { return 0 }
+      }
+      i = i + 1
+    }
+    return 0
+  }
+  if pk == AK_OBJ_PAT {
+    let ks = r4_get32(pat, 6)
+    let tgts = r4_get32(pat, 7)
+    let mut i = 0
+    while i < vec_len(ks) {
+      let key_s = vec_get(ks, i)
+      let pv = js_get_prop(vm, use_val, key_s)
+      js_bind_pattern(vm, env, vec_get(tgts, i), pv)
+      if r4_get32(vm, 10) != SIG_NONE { return 0 }
+      i = i + 1
+    }
+    return 0
+  }
+  return 0
+}
+
+//@needs heap
 fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
   if n <= 0 || r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
   let steps = r4_get32(vm, 7)
@@ -2548,7 +3931,26 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
     }
     return jv_str_copy(vm, r4_get32(n, 5))
   }
-  if k == AK_TPL { return jv_str_copy(vm, r4_get32(n, 5)) }
+  if k == AK_TPL {
+    let parts = r4_get32(n, 6)
+    let exprs = r4_get32(n, 7)
+    if parts <= 0 || exprs <= 0 { return jv_str_copy(vm, r4_get32(n, 5)) }
+    let b = buf_new()
+    let ne = vec_len(exprs)
+    let mut i = 0
+    while i < vec_len(parts) {
+      buf_push_str(b, vec_get(parts, i))
+      if i < ne {
+        let ev = js_eval_node(vm, vec_get(exprs, i), env)
+        if r4_get32(vm, 10) != SIG_NONE { buf_free(b); return jv_undef(vm) }
+        bp_owned(b, jv_to_str(ev))
+      }
+      i = i + 1
+    }
+    let out = buf_to_str(b)
+    buf_free(b)
+    return jv_str(vm, out)
+  }
   if k == AK_IDENT { return js_env_get(vm, env, r4_get32(n, 5)) }
   if k == AK_ARR {
     let arr = jv_arr(vm)
@@ -2625,12 +4027,84 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
       } else if s_eq_lit(cname, "Error") != 0 {
         let msg = if vec_len(args) > 0 { vec_get(args, 0) } else { jv_str(vm, s_empty()) }
         jv_obj_set_lit(res, "message", msg)
+      } else if s_eq_lit(cname, "Map") != 0 {
+        res = jv_map(vm)
+        if vec_len(args) > 0 && r4_get32(vec_get(args, 0), 0) == JV_ARR {
+          let src = r4_get32(vec_get(args, 0), 1)
+          let ks = r4_get32(res, 1); let vs = r4_get32(res, 2)
+          let mut mi = 0
+          while mi < vec_len(src) {
+            let pair = vec_get(src, mi)
+            if r4_get32(pair, 0) == JV_ARR && vec_len(r4_get32(pair, 1)) >= 2 {
+              let pv = r4_get32(pair, 1)
+              let mk = vec_get(pv, 0)
+              let mv = vec_get(pv, 1)
+              let mut dup = -1
+              let mut mj = 0
+              while mj < vec_len(ks) {
+                if jv_eq_strict(vec_get(ks, mj), mk) != 0 { dup = mj; break }
+                mj = mj + 1
+              }
+              if dup >= 0 { vec_set(vs, dup, mv) } else { vec_push(ks, mk); vec_push(vs, mv) }
+            }
+            mi = mi + 1
+          }
+        }
+      } else if s_eq_lit(cname, "Set") != 0 {
+        res = jv_set(vm)
+        if vec_len(args) > 0 {
+          let init_arr = js_iter_to_arr(vm, vec_get(args, 0))
+          let src = r4_get32(init_arr, 1)
+          let items = r4_get32(res, 1)
+          let mut si = 0
+          while si < vec_len(src) {
+            let it = vec_get(src, si)
+            let mut found = 0
+            let mut sj = 0
+            while sj < vec_len(items) {
+              if jv_eq_strict(vec_get(items, sj), it) != 0 { found = 1; break }
+              sj = sj + 1
+            }
+            if found == 0 { vec_push(items, it) }
+            si = si + 1
+          }
+        }
+      } else if s_eq_lit(cname, "URLSearchParams") != 0 {
+        res = jv_usp(vm)
+        if vec_len(args) > 0 {
+          let a0 = vec_get(args, 0)
+          let a0k = r4_get32(a0, 0)
+          if a0k == JV_OBJ {
+            let oks = r4_get32(a0, 1); let ovs = r4_get32(a0, 2)
+            let uks = r4_get32(res, 1); let uvs = r4_get32(res, 2)
+            let mut ui = 0
+            while ui < vec_len(oks) {
+              vec_push(uks, s_clone(vec_get(oks, ui)))
+              vec_push(uvs, jv_to_str(vec_get(ovs, ui)))
+              ui = ui + 1
+            }
+          } else {
+            let raw = jv_to_str(a0)
+            jv_usp_parse(res, raw)
+            r4_free(raw)
+          }
+        }
       } else if s_eq_lit(cname, "URL") != 0 && vec_len(args) > 0 {
         let u0 = jv_to_str(vec_get(args, 0))
         let u1 = if vec_len(args) > 1 { jv_to_str(vec_get(args, 1)) } else { s_empty() }
         let full = if r4_len(u1) > 0 { url_resolve_rel(u1, u0) } else { s_clone(u0) }
         r4_free(u0); r4_free(u1)
+        let qpos = s_find_byte_from(full, 0, 63)
+        let hpos = s_find_byte_from(full, 0, 35)
+        let usp = jv_usp(vm)
+        if qpos >= 0 {
+          let qend = if hpos > qpos { hpos } else { r4_len(full) }
+          let qs = s_slice(full, qpos + 1, qend)
+          jv_usp_parse(usp, qs)
+          r4_free(qs)
+        }
         jv_obj_set_lit(res, "href", jv_str(vm, full))
+        jv_obj_set_lit(res, "searchParams", usp)
       }
     }
     vec_free(args)
@@ -2723,7 +4197,13 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
   }
   if k == AK_VAR {
     let val = if r4_get32(n, 1) > 0 { js_eval_node(vm, r4_get32(n, 1), env) } else { jv_undef(vm) }
-    js_env_def(vm, env, r4_get32(n, 5), val)
+    if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+    let pat = r4_get32(n, 4)
+    if pat > 0 {
+      js_bind_pattern(vm, env, pat, val)
+    } else {
+      js_env_def(vm, env, r4_get32(n, 5), val)
+    }
     return jv_undef(vm)
   }
   if k == AK_BLOCK {
@@ -2755,6 +4235,65 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
       if sig == SIG_BRK { r4_set32(vm, 10, SIG_NONE); break }
       if sig == SIG_CONT { r4_set32(vm, 10, SIG_NONE) }
       else if sig != SIG_NONE { break }
+    }
+    if r4_get32(vm, 7) <= 0 && r4_get32(vm, 10) == SIG_NONE {
+      js_set_err_lit(vm, "Script evaluation step limit exceeded.")
+    }
+    return last
+  }
+  if k == AK_SWITCH {
+    let disc = js_eval_node(vm, r4_get32(n, 1), env)
+    if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+    let c_exprs = r4_get32(n, 6)
+    let c_blocks = r4_get32(n, 7)
+    let nc = vec_len(c_exprs)
+    let mut start_idx = -1
+    let mut def_idx = -1
+    let mut i = 0
+    while i < nc {
+      let ce = vec_get(c_exprs, i)
+      if ce == 0 {
+        if def_idx < 0 { def_idx = i }
+      } else {
+        let cv = js_eval_node(vm, ce, env)
+        if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+        if jv_eq_strict(disc, cv) != 0 { start_idx = i; break }
+      }
+      i = i + 1
+    }
+    if start_idx < 0 { start_idx = def_idx }
+    let mut last = jv_undef(vm)
+    if start_idx >= 0 {
+      i = start_idx
+      while i < nc {
+        last = js_eval_node(vm, vec_get(c_blocks, i), env)
+        let sig = r4_get32(vm, 10)
+        if sig == SIG_BRK { r4_set32(vm, 10, SIG_NONE); break }
+        if sig != SIG_NONE { break }
+        i = i + 1
+      }
+    }
+    return last
+  }
+  if k == AK_FOROF {
+    let iter_v = js_eval_node(vm, r4_get32(n, 2), env)
+    if r4_get32(vm, 10) != SIG_NONE { return jv_undef(vm) }
+    let arr_v = if r4_get32(iter_v, 0) == JV_ARR { iter_v } else { js_iter_to_arr(vm, iter_v) }
+    let items = r4_get32(arr_v, 1)
+    let pat = r4_get32(n, 1)
+    let body = r4_get32(n, 3)
+    let mut last = jv_undef(vm)
+    let mut i = 0
+    while i < vec_len(items) && r4_get32(vm, 7) > 0 && r4_get32(vm, 10) == SIG_NONE {
+      let lenv = js_env_new(vm, env)
+      js_bind_pattern(vm, lenv, pat, vec_get(items, i))
+      if r4_get32(vm, 10) != SIG_NONE { break }
+      last = js_eval_node(vm, body, lenv)
+      let sig = r4_get32(vm, 10)
+      if sig == SIG_BRK { r4_set32(vm, 10, SIG_NONE); break }
+      if sig == SIG_CONT { r4_set32(vm, 10, SIG_NONE) }
+      else if sig != SIG_NONE { break }
+      i = i + 1
     }
     if r4_get32(vm, 7) <= 0 && r4_get32(vm, 10) == SIG_NONE {
       js_set_err_lit(vm, "Script evaluation step limit exceeded.")
@@ -2806,7 +4345,22 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
       if r4_get32(n, 5) > 0 { js_env_def(vm, cenv, r4_get32(n, 5), thrown) }
       last = js_eval_node(vm, r4_get32(n, 2), cenv)
     }
-    if r4_get32(n, 3) > 0 { js_eval_node(vm, r4_get32(n, 3), env) }
+    if r4_get32(n, 3) > 0 {
+      let saved_sig = r4_get32(vm, 10)
+      let saved_sv = r4_get32(vm, 11)
+      let saved_em = r4_get32(vm, 9)
+      r4_set32(vm, 10, SIG_NONE)
+      r4_set32(vm, 9, 0)
+      js_eval_node(vm, r4_get32(n, 3), env)
+      if r4_get32(vm, 10) == SIG_NONE {
+        r4_set32(vm, 10, saved_sig)
+        r4_set32(vm, 11, saved_sv)
+        let cur_em = r4_get32(vm, 9); if cur_em > 0 { r4_free(cur_em) }
+        r4_set32(vm, 9, saved_em)
+      } else {
+        if saved_em > 0 { r4_free(saved_em) }
+      }
+    }
     return last
   }
   return jv_undef(vm)
@@ -2932,22 +4486,40 @@ fn js_eval(vm: Int, src_h: Int) -> Int {
   return jv_to_str(last)
 }
 
-// Run all inline <script> elements in document order (skips external src= unless inline text exists).
+// Run all <script> elements in document order (external src= strictly governed by net_policy).
 //@needs heap
 fn js_run_inline_scripts(vm: Int) -> Int {
   let doc = r4_get32(vm, 0)
+  let net = r4_get32(vm, 1)
+  let base_u = r4_get32(doc, 6)
   let scripts = dom_query_all_lit(doc, 0, "script")
   let mut i = 0
   while i < vec_len(scripts) {
     let sid = vec_get(scripts, i)
     let src_attr = dom_get_attr_lit(doc, sid, "src")
-    if src_attr <= 0 {
+    if src_attr <= 0 || r4_len(src_attr) == 0 {
       let code = dom_text_content(doc, sid)
       if s_is_blank(code) == 0 {
         let out = js_eval(vm, code)
         if out > 0 { r4_free(out) }
       }
       r4_free(code)
+    } else if net > 0 {
+      let abs_u = url_resolve_rel(base_u, src_attr)
+      if s_starts_ci_lit(abs_u, "http://") != 0 || s_starts_ci_lit(abs_u, "https://") != 0 {
+        let meth = "GET"
+        let res = net_fetch(net, abs_u, meth, 0, 0, "script")
+        r4_free(meth)
+        if r4_get32(res, 0) != 0 && r4_get32(res, 1) >= 200 && r4_get32(res, 1) < 300 {
+          let body = r4_get32(res, 5)
+          if s_is_blank(body) == 0 {
+            let out = js_eval(vm, body)
+            if out > 0 { r4_free(out) }
+          }
+        }
+        net_res_free(res)
+      }
+      r4_free(abs_u)
     }
     i = i + 1
   }

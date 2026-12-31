@@ -262,10 +262,17 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
   if st <= 0 || r4_get32(st, 0) == DISP_NONE { return 0 }
 
   let pos = r4_get32(st, 2)
-  let bx = if pos == POS_FIXED { r4_get32(nd, 12) } else { r4_get32(nd, 12) + ox }
-  let by = if pos == POS_FIXED { r4_get32(nd, 13) } else { r4_get32(nd, 13) + oy }
-  let bw = r4_get32(nd, 14)
-  let bh = r4_get32(nd, 15)
+  let tf_tx = r4_get32(st, 54)
+  let tf_ty = r4_get32(st, 55)
+  let tf_sc = r4_get32(st, 56)
+  let raw_bx = if pos == POS_FIXED { r4_get32(nd, 12) } else { r4_get32(nd, 12) + ox }
+  let raw_by = if pos == POS_FIXED { r4_get32(nd, 13) } else { r4_get32(nd, 13) + oy }
+  let bx = raw_bx + tf_tx
+  let by = raw_by + tf_ty
+  let raw_bw = r4_get32(nd, 14)
+  let raw_bh = r4_get32(nd, 15)
+  let bw = if tf_sc != 256 { (raw_bw * tf_sc + 128) / 256 } else { raw_bw }
+  let bh = if tf_sc != 256 { (raw_bh * tf_sc + 128) / 256 } else { raw_bh }
   let bt = r4_get32(st, 18)
   let br = r4_get32(st, 19)
   let bb = r4_get32(st, 20)
@@ -274,16 +281,54 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
   let bcol_b = if r4_get32(st, 39) != 0 { r4_get32(st, 38) } else { bcol }
   let brad = r4_get32(st, 23)
   let bg = r4_get32(st, 24)
+  let grad_c0 = r4_get32(st, 46)
+  let grad_c1 = r4_get32(st, 47)
+  let grad_ang = r4_get32(st, 48)
+  let sh_col = r4_get32(st, 49)
   let vis = r4_get32(st, 1)
+  let st_op = r4_get32(st, 45)
+  let mut saved_op = 255
+  let mut pushed_op = 0
+  if st_op < 255 {
+    if st_op <= 0 { return 0 }
+    saved_op = folio_px_set_opacity(255)
+    let eff = (saved_op * st_op + 127) / 255
+    if eff <= 0 {
+      folio_px_set_opacity(saved_op)
+      return 0
+    }
+    folio_px_set_opacity(eff)
+    pushed_op = 1
+  }
 
+  let wh_pack = (cv_w & 65535) | ((cv_h & 65535) << 16)
   if vis == 0 && bw > 0 && bh > 0 {
     let cx0 = r4_get32(clip, 0)
     let cy0 = r4_get32(clip, 1)
     let cx1 = r4_get32(clip, 2)
     let cy1 = r4_get32(clip, 3)
+    if sh_col != 0 {
+      folio_px_set_shadow_params(r4_get32(st, 50), r4_get32(st, 51), r4_get32(st, 52), r4_get32(st, 53))
+      folio_px_draw_shadow(px, wh_pack, bx, by, bw, bh, brad, sh_col)
+      items = items + 1
+    }
     if bx + bw > cx0 && bx < cx1 && by + bh > cy0 && by < cy1 {
       let unclipped = if bx >= cx0 && by >= cy0 && bx + bw <= cx1 && by + bh <= cy1 { 1 } else { 0 }
-      if brad > 0 && unclipped != 0 && bt > 0 && br > 0 && bb > 0 && bl > 0 && bcol != 0 {
+      if grad_c0 != 0 {
+        if brad > 0 && unclipped != 0 && bt > 0 && br > 0 && bb > 0 && bl > 0 && bcol != 0 {
+          pnt_fill_round_rect_fast(cv, bx, by, bw, bh, brad, bcol)
+          folio_px_set_grad_dir(grad_ang, u_max(0, brad - bt))
+          folio_px_fill_grad(px, wh_pack, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb), grad_c0, grad_c1)
+        } else {
+          folio_px_set_grad_dir(grad_ang, if unclipped != 0 { brad } else { 0 })
+          folio_px_fill_grad(px, wh_pack, bx, by, bw, bh, grad_c0, grad_c1)
+          if bt > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bw, bt, bcol) }
+          if br > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx + bw - br, by, br, bh, bcol) }
+          if bl > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bl, bh, bcol) }
+          if bb > 0 && bcol_b != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by + bh - bb, bw, bb, bcol_b) }
+        }
+        items = items + 1
+      } else if brad > 0 && unclipped != 0 && bt > 0 && br > 0 && bb > 0 && bl > 0 && bcol != 0 {
         pnt_fill_round_rect_fast(cv, bx, by, bw, bh, brad, bcol)
         if bg != 0 {
           pnt_fill_round_rect_fast(cv, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb), u_max(0, brad - bt), bg)
@@ -308,10 +353,22 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
 
   let tag = r4_get32(nd, 1)
   if vis == 0 {
+    // Paint <img> decoded bitmap (PNG/GIF/BMP)
+    if s_eq_ci_lit(tag, "img") != 0 {
+      let img_id = r4_get32(nd, 25)
+      if img_id > 0 && bw > 0 && bh > 0 {
+        let iw = u_max(0, bw - bl - br)
+        let ih = u_max(0, bh - bt - bb)
+        items = items + folio_img_blit(px, wh_pack, img_id, bx + bl, by + bt, iw, ih)
+      }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
     // Paint <svg> vector paths & shapes
     if s_eq_ci_lit(tag, "svg") != 0 {
       let scnt = diag_paint_svg(d, nid, cv, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb))
       if scnt > 0 { items = items + scnt }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items
     }
     // Paint <canvas> surface
@@ -321,6 +378,7 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
         folio_px_blit(px, cv_w, cv_h, c2d_pixels(ecv), c2d_width(ecv), c2d_height(ecv), bx + bl, by + bt)
         items = items + 1
       }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items
     }
     // Paint rendered Mermaid diagram
@@ -329,18 +387,20 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
       if mcv > 0 {
         folio_px_blit(px, cv_w, cv_h, c2d_pixels(mcv), c2d_width(mcv), c2d_height(mcv), bx + bl, by + bt)
         items = items + 1
+        if pushed_op != 0 { folio_px_set_opacity(saved_op) }
         return items
       }
     }
     // Paint <pre> code block with colored spans
     if s_eq_ci_lit(tag, "pre") != 0 {
       let xy = r4_alloc(8)
-      let x0 = r4_get32(nd, 26) + (if pos == POS_FIXED { 0 } else { ox })
-      let y0 = r4_get32(nd, 27) + (if pos == POS_FIXED { 0 } else { oy })
+      let x0 = r4_get32(nd, 26) + (if pos == POS_FIXED { 0 } else { ox }) + tf_tx
+      let y0 = r4_get32(nd, 27) + (if pos == POS_FIXED { 0 } else { oy }) + tf_ty
       r4_set32(xy, 0, x0)
       r4_set32(xy, 1, y0)
       items = items + pnt_pre_rec(d, nid, cv, x0, st, xy, clip)
       r4_free(xy)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items
     }
     // Paint interactive form controls
@@ -350,6 +410,7 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
         if dom_flag_get(d, nid, NF_CHECKED) != 0 {
           folio_px_fill_rect(px, cv_w, cv_h, bx + 4, by + 4, u_max(2, bw - 8), u_max(2, bh - 8), u_pack_rgba(91, 91, 240, 255))
         }
+        if pushed_op != 0 { folio_px_set_opacity(saved_op) }
         return items + 1
       }
       let val = dom_get_value(d, nid)
@@ -368,6 +429,7 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
         r4_free(disp_s)
       }
       r4_free(val)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items + 1
     }
     if s_eq_ci_lit(tag, "select") != 0 {
@@ -381,6 +443,7 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
       let caret = "v"
       pnt_draw_text_ttf(cv, bx + bw - 14, by + ty_off, caret, u_pack_rgba(90, 90, 120, 255), fs, 0, clip)
       r4_free(caret)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items + 1
     }
     if s_eq_ci_lit(tag, "button") != 0 {
@@ -393,6 +456,7 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
       let ty_off = if folio_ttf_ready(slot) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
       pnt_draw_text_ttf(cv, bx + u_max(4, (bw - tw) / 2), by + ty_off, tr, r4_get32(st, 25), fs, slot, clip)
       r4_free(tr)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items + 1
     }
     if s_eq_ci_lit(tag, "iframe") != 0 {
@@ -412,15 +476,16 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
         r4_set32(clip, 0, old_x0); r4_set32(clip, 1, old_y0); r4_set32(clip, 2, old_x1); r4_set32(clip, 3, old_y1)
         folio_px_set_clip(old_x0, old_y0, old_x1, old_y1)
       }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
       return items
     }
   }
 
-  // Recurse into children with optional overflow clipping + scroll offset
+  // Recurse into children with optional overflow clipping + scroll offset + transform + z-index order
   let ov = r4_get32(st, 35)
   let do_clip = if ov == OV_HIDDEN || ov == OV_AUTO || ov == OV_SCROLL { 1 } else { 0 }
-  let cox = (if pos == POS_FIXED { 0 } else { ox }) - r4_get32(nd, 9)
-  let coy = (if pos == POS_FIXED { 0 } else { oy }) - r4_get32(nd, 8)
+  let cox = (if pos == POS_FIXED { 0 } else { ox }) - r4_get32(nd, 9) + tf_tx
+  let coy = (if pos == POS_FIXED { 0 } else { oy }) - r4_get32(nd, 8) + tf_ty
   let old_x0 = r4_get32(clip, 0)
   let old_y0 = r4_get32(clip, 1)
   let old_x1 = r4_get32(clip, 2)
@@ -430,22 +495,77 @@ fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
     let ny0 = u_max(old_y0, by)
     let nx1 = u_min(old_x1, bx + bw)
     let ny1 = u_min(old_y1, by + bh)
-    if nx0 >= nx1 || ny0 >= ny1 { return items }
+    if nx0 >= nx1 || ny0 >= ny1 {
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
     r4_set32(clip, 0, nx0); r4_set32(clip, 1, ny0); r4_set32(clip, 2, nx1); r4_set32(clip, 3, ny1)
     folio_px_set_clip(nx0, ny0, nx1, ny1)
   }
   let ch = r4_get32(nd, 3)
   if ch > 0 {
+    let nc = vec_len(ch)
+    let mut need_z = 0
     let mut i = 0
-    while i < vec_len(ch) {
-      items = items + pnt_node_rec(d, vec_get(ch, i), cv, cox, coy, clip)
+    while i < nc {
+      let cnd = dom_node(d, vec_get(ch, i))
+      if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM {
+        let cst = r4_get32(cnd, 18)
+        if cst > 0 && r4_get32(cst, 44) != 0 { need_z = 1; break }
+      }
       i = i + 1
+    }
+    if need_z == 0 {
+      i = 0
+      while i < nc {
+        items = items + pnt_node_rec(d, vec_get(ch, i), cv, cox, coy, clip)
+        i = i + 1
+      }
+    } else {
+      let ord = vec_new()
+      let zs = vec_new()
+      i = 0
+      while i < nc {
+        let cid = vec_get(ch, i)
+        let cnd = dom_node(d, cid)
+        let mut zv = 0
+        if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM {
+          let cst = r4_get32(cnd, 18)
+          if cst > 0 { zv = r4_get32(cst, 44) }
+        }
+        vec_push(ord, cid)
+        vec_push(zs, zv)
+        i = i + 1
+      }
+      // Stable insertion sort ascending by z-index
+      i = 1
+      while i < nc {
+        let kc = vec_get(ord, i)
+        let kz = vec_get(zs, i)
+        let mut j = i - 1
+        while j >= 0 && vec_get(zs, j) > kz {
+          vec_set(ord, j + 1, vec_get(ord, j))
+          vec_set(zs, j + 1, vec_get(zs, j))
+          j = j - 1
+        }
+        vec_set(ord, j + 1, kc)
+        vec_set(zs, j + 1, kz)
+        i = i + 1
+      }
+      i = 0
+      while i < nc {
+        items = items + pnt_node_rec(d, vec_get(ord, i), cv, cox, coy, clip)
+        i = i + 1
+      }
+      vec_free(ord)
+      vec_free(zs)
     }
   }
   if do_clip != 0 {
     r4_set32(clip, 0, old_x0); r4_set32(clip, 1, old_y0); r4_set32(clip, 2, old_x1); r4_set32(clip, 3, old_y1)
     folio_px_set_clip(old_x0, old_y0, old_x1, old_y1)
   }
+  if pushed_op != 0 { folio_px_set_opacity(saved_op) }
   return items
 }
 
@@ -460,6 +580,7 @@ fn pnt_render_doc(d: Int, cv: Int) -> Int {
     let bst = css_style_of(d, body_id)
     if bst > 0 && r4_get32(bst, 24) != 0 { root_bg = r4_get32(bst, 24) }
   }
+  folio_px_set_opacity(255)
   folio_px_clear_clip()
   folio_px_begin(c2d_pixels(cv), w, h, root_bg)
   let clip = r4_alloc(16)
@@ -467,6 +588,7 @@ fn pnt_render_doc(d: Int, cv: Int) -> Int {
   folio_px_set_clip(0, 0, w, h)
   let items = pnt_node_rec(d, 0, cv, 0, 0, clip)
   folio_px_clear_clip()
+  folio_px_set_opacity(255)
   r4_free(clip)
   r4_set32(d, 11, 0)
   return items

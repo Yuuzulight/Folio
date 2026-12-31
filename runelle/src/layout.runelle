@@ -279,6 +279,27 @@ fn lay_box_control_wh(d: Int, nid: Int, st: Int, out_wh: Int) -> Int {
     if h == CSS_AUTO {
       h = if use_ttf != 0 { u_max(28, fs + 12) } else { u_max(28, 8 * lay_font_scale(fs) + 14) }
     }
+  } else if s_eq_ci_lit(tag, "img") != 0 {
+    let nd = dom_node(d, nid)
+    let img_id = r4_get32(nd, 25)
+    let nw = if img_id > 0 { folio_img_width(img_id) } else { 0 }
+    let nh = if img_id > 0 { folio_img_height(img_id) } else { 0 }
+    let wa = dom_get_attr_lit(d, nid, "width")
+    let ha = dom_get_attr_lit(d, nid, "height")
+    if w == CSS_AUTO && wa > 0 && s_ends_ci_lit(wa, "%") == 0 {
+      w = u_max(0, s_parse_i32_prefix(wa, 0))
+    }
+    if h == CSS_AUTO && ha > 0 && s_ends_ci_lit(ha, "%") == 0 {
+      h = u_max(0, s_parse_i32_prefix(ha, 0))
+    }
+    if w == CSS_AUTO && h != CSS_AUTO && nw > 0 && nh > 0 {
+      w = u_max(1, (h * nw) / nh)
+    }
+    if h == CSS_AUTO && w != CSS_AUTO && nw > 0 && nh > 0 {
+      h = u_max(1, (w * nh) / nw)
+    }
+    if w == CSS_AUTO { w = nw }
+    if h == CSS_AUTO { h = nh }
   }
   r4_set32(out_wh, 0, w)
   r4_set32(out_wh, 1, h)
@@ -699,10 +720,14 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
   let b_box = r4_get32(st, 9)
 
   let tag = r4_get32(nd, 1)
-  let is_ctrl = if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "svg") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "select") != 0 || s_eq_ci_lit(tag, "textarea") != 0 { 1 } else { 0 }
+  let is_ctrl = if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "svg") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "img") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "select") != 0 || s_eq_ci_lit(tag, "textarea") != 0 { 1 } else { 0 }
 
   let mut outer_w = u_max(0, avail_w - ml - mr)
-  if r4_get32(st, 5) != CSS_AUTO {
+  let calc_w_s = r4_get32(st, 60)
+  if calc_w_s > 0 {
+    let cw_raw = u_max(0, css_eval_calc(calc_w_s, avail_w, outer_w))
+    outer_w = if b_box != 0 { cw_raw } else { cw_raw + pl + pr + bl + br }
+  } else if r4_get32(st, 5) != CSS_AUTO {
     let sw = r4_get32(st, 5)
     outer_w = if b_box != 0 { sw } else { sw + pl + pr + bl + br }
   } else if r4_get32(st, 36) > 0 {
@@ -723,15 +748,26 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
   if ml_raw == CSS_AUTO && mr_raw == CSS_AUTO && outer_w < avail_w {
     bx = x + (avail_w - outer_w) / 2
   }
-  if pos == POS_FIXED || pos == POS_ABS {
-    bx = if r4_get32(st, 3) != CSS_AUTO { r4_get32(st, 3) } else { bx }
-    by = if r4_get32(st, 4) != CSS_AUTO { r4_get32(st, 4) } else { by }
+  let mut rel_dx = 0
+  let mut rel_dy = 0
+  if pos == POS_REL {
+    if r4_get32(st, 3) != CSS_AUTO { rel_dx = r4_get32(st, 3) }
+    else if r4_get32(st, 57) != CSS_AUTO { rel_dx = -r4_get32(st, 57) }
+    if r4_get32(st, 4) != CSS_AUTO { rel_dy = r4_get32(st, 4) }
+    else if r4_get32(st, 58) != CSS_AUTO { rel_dy = -r4_get32(st, 58) }
+    bx = bx + rel_dx
+    by = by + rel_dy
+  } else if pos == POS_FIXED || pos == POS_ABS {
+    if r4_get32(st, 3) != CSS_AUTO { bx = x + r4_get32(st, 3) }
+    else if r4_get32(st, 57) != CSS_AUTO { bx = x + avail_w - outer_w - r4_get32(st, 57) }
+    if r4_get32(st, 4) != CSS_AUTO { by = y + r4_get32(st, 4) }
   }
 
   let ix = bx + bl + pl
   let iy = by + bt + pt
   let iw = u_max(0, outer_w - bl - br - pl - pr)
 
+  let mut abs_children = 0
   let mut content_h = 0
   if is_ctrl != 0 {
     let wh = r4_alloc(8)
@@ -782,8 +818,16 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
         let cst = r4_get32(cnd, 18)
         if cst > 0 && r4_get32(cst, 0) != DISP_NONE {
           let cpos = r4_get32(cst, 2)
-          if cpos == POS_FIXED || cpos == POS_ABS {
-            lay_node(d, cid, 0, 0, avail_w, 0)
+          if cpos == POS_FIXED {
+            let vpw = if r4_get32(d, 12) > 0 { r4_get32(d, 12) } else { avail_w }
+            lay_node(d, cid, 0, 0, vpw, 0)
+            if r4_get32(cst, 4) == CSS_AUTO && r4_get32(cst, 58) != CSS_AUTO {
+              let vph = if r4_get32(d, 13) > 0 { r4_get32(d, 13) } else { 720 }
+              r4_set32(cnd, 13, vph - r4_get32(cnd, 15) - r4_get32(cst, 58))
+            }
+          } else if cpos == POS_ABS {
+            if abs_children == 0 { abs_children = vec_new() }
+            vec_push(abs_children, cid)
           } else if lay_is_inline_elem(d, cid) != 0 {
             let cw_est = if r4_get32(cst, 5) != CSS_AUTO { r4_get32(cst, 5) } else { lay_measure_inline_w(d, cid, r4_get32(cst, 26)) + r4_get32(cst, 15) + r4_get32(cst, 17) + 6 }
             if inline_x > ix && inline_x + cw_est > ix + iw {
@@ -810,7 +854,13 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
 
   let mut outer_h = content_h + bt + bb + pt + pb
   let mut client_h = outer_h
-  if r4_get32(st, 6) != CSS_AUTO {
+  let calc_h_s = r4_get32(st, 61)
+  if calc_h_s > 0 {
+    let ref_h = if is_root_vp != 0 { is_root_vp } else { r4_get32(d, 13) }
+    let sh = u_max(0, css_eval_calc(calc_h_s, ref_h, content_h))
+    outer_h = if b_box != 0 { sh } else { sh + bt + bb + pt + pb }
+    client_h = outer_h
+  } else if r4_get32(st, 6) != CSS_AUTO {
     let sh = r4_get32(st, 6)
     outer_h = if b_box != 0 { sh } else { sh + bt + bb + pt + pb }
     client_h = outer_h
@@ -828,14 +878,38 @@ fn lay_node(d: Int, nid: Int, x: Int, y: Int, avail_w: Int, is_root_vp: Int) -> 
   r4_set32(nd, 26, ix)
   r4_set32(nd, 27, iy)
 
+  if abs_children > 0 {
+    let is_cb = if pos == POS_REL || pos == POS_ABS || pos == POS_FIXED { 1 } else { 0 }
+    let cb_x = if is_cb != 0 { bx } else { 0 }
+    let cb_y = if is_cb != 0 { by } else { 0 }
+    let cb_w = if is_cb != 0 { outer_w } else { if r4_get32(d, 12) > 0 { r4_get32(d, 12) } else { avail_w } }
+    let cb_h = if is_cb != 0 { outer_h } else { if r4_get32(d, 13) > 0 { r4_get32(d, 13) } else { outer_h } }
+    let mut ai = 0
+    while ai < vec_len(abs_children) {
+      let acid = vec_get(abs_children, ai)
+      let acnd = dom_node(d, acid)
+      let acst = r4_get32(acnd, 18)
+      lay_node(d, acid, cb_x, cb_y, cb_w, 0)
+      if r4_get32(acst, 4) == CSS_AUTO && r4_get32(acst, 58) != CSS_AUTO {
+        let new_y = cb_y + cb_h - r4_get32(acnd, 15) - r4_get32(acst, 58)
+        let dy_shift = new_y - r4_get32(acnd, 13)
+        r4_set32(acnd, 13, new_y)
+        r4_set32(acnd, 27, r4_get32(acnd, 27) + dy_shift)
+      }
+      ai = ai + 1
+    }
+    vec_free(abs_children)
+  }
+
   if pos == POS_FIXED || pos == POS_ABS { return 0 }
   return mt + outer_h + mb
 }
 
 //@needs heap
 fn lay_compute(d: Int, vp_w: Int, vp_h: Int) -> Int {
-  css_compute_all(d)
   r4_set32(d, 12, vp_w)
+  if vp_h > 0 { r4_set32(d, 13, vp_h) }
+  css_compute_all(d)
   let h = lay_node(d, 0, 0, 0, vp_w, vp_h)
   r4_set32(d, 13, u_max(vp_h, h))
   r4_set32(d, 10, 0)

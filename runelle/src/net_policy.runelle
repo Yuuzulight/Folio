@@ -253,9 +253,39 @@ fn net_is_allowed(np: Int, url_h: Int) -> Int {
   let sch = url_scheme_of(url_h)
   let host = url_host_of(url_h)
   let allow_priv = r4_get32(np, 0)
+  let origins = r4_get32(np, 1)
   if allow_priv != 0 && s_eq_lit(sch, "http") != 0 && url_is_loopback_host(host) != 0 {
-    r4_free(sch); r4_free(host)
-    return 1
+    let mut has_http_rule = 0
+    let mut hi = 0
+    while hi < vec_len(origins) {
+      let al0 = vec_get(origins, hi)
+      if s_starts_ci_lit(al0, "http://") != 0 { has_http_rule = 1; break }
+      hi = hi + 1
+    }
+    if has_http_rule == 0 {
+      r4_free(sch); r4_free(host)
+      return 1
+    }
+    let port = url_port_of(url_h)
+    let path = url_path_of(url_h)
+    let mut matched = 0
+    hi = 0
+    while hi < vec_len(origins) {
+      let al = vec_get(origins, hi)
+      if s_starts_ci_lit(al, "http://") != 0 {
+        let ah = url_host_of(al)
+        let ap = url_port_of(al)
+        let apath = url_path_of(al)
+        if s_eq_ci(ah, host) != 0 && ap == port && net_under_prefix(path, apath) != 0 {
+          r4_free(ah); r4_free(apath)
+          matched = 1; break
+        }
+        r4_free(ah); r4_free(apath)
+      }
+      hi = hi + 1
+    }
+    r4_free(sch); r4_free(host); r4_free(path)
+    return matched
   }
   if s_eq_lit(sch, "https") == 0 {
     r4_free(sch); r4_free(host)
@@ -263,7 +293,6 @@ fn net_is_allowed(np: Int, url_h: Int) -> Int {
   }
   let port = url_port_of(url_h)
   let path = url_path_of(url_h)
-  let origins = r4_get32(np, 1)
   let mut ok = 0
   let mut i = 0
   while i < vec_len(origins) {
@@ -798,6 +827,10 @@ fn net_fetch(np: Int, url_h: Int, method_h: Int, req_ct_h: Int, req_body_h: Int,
   let rt_copy = s_clone(res_type_lit)
   r4_free(res_type_lit)
   if net_is_allowed(np, url_h) == 0 {
+    let m_tmp = if method_h > 0 && r4_len(method_h) > 0 { s_upper(method_h) } else { "GET" }
+    let em_tmp = "Blocked by origin allowlist policy."
+    net_emit_network(np, "failed", url_h, m_tmp, 0, em_tmp)
+    r4_free(m_tmp); r4_free(em_tmp)
     r4_free(rt_copy)
     return net_res_err("policy_refused", "Navigation requires an HTTPS URL covered by a configured allow-origin policy.")
   }
@@ -937,4 +970,99 @@ fn net_fetch(np: Int, url_h: Int, method_h: Int, req_ct_h: Int, req_body_h: Int,
   r4_free(cur_url); r4_free(cur_meth); r4_free(cur_ct); r4_free(cur_body); r4_free(rt_copy)
   if result == 0 { return net_res_err("navigation_failed", "The navigation produced no response.") }
   return result
+}
+
+// --- Origin-Governed Subresource Loader (<link rel=stylesheet>, <img> + data: URIs) ---
+
+//@needs heap
+fn net_decode_data_image(src_h: Int) -> Int {
+  if src_h <= 0 || s_starts_ci_lit(src_h, "data:image/") == 0 { return 0 }
+  let comma = s_find_byte_from(src_h, 0, 44)
+  if comma <= 11 { return 0 }
+  let meta = s_slice(src_h, 0, comma)
+  let is_b64 = s_contains_ci_lit(meta, ";base64")
+  r4_free(meta)
+  if is_b64 == 0 { return 0 }
+  let payload = s_slice(src_h, comma + 1, r4_len(src_h))
+  let bytes = b64_decode(payload)
+  r4_free(payload)
+  if bytes <= 0 || r4_len(bytes) < 8 {
+    if bytes > 0 { r4_free(bytes) }
+    return 0
+  }
+  let img_id = folio_img_decode(bytes)
+  r4_free(bytes)
+  return img_id
+}
+
+//@needs heap
+fn net_load_img_node(doc: Int, nid: Int, np: Int) -> Int {
+  let nd = dom_node(doc, nid)
+  if nd <= 0 { return 0 }
+  let src = dom_get_attr_lit(doc, nid, "src")
+  if src <= 0 || r4_len(src) == 0 { return 0 }
+  let old_id = r4_get32(nd, 25)
+  if old_id > 0 { return old_id }
+  let mut img_id = 0
+  if s_starts_ci_lit(src, "data:") != 0 {
+    img_id = net_decode_data_image(src)
+  } else if np > 0 {
+    let abs_u = url_resolve_rel(r4_get32(doc, 6), src)
+    if s_starts_ci_lit(abs_u, "http://") != 0 || s_starts_ci_lit(abs_u, "https://") != 0 {
+      let meth = "GET"
+      let res = net_fetch(np, abs_u, meth, 0, 0, "image")
+      r4_free(meth)
+      if r4_get32(res, 0) != 0 && r4_get32(res, 1) >= 200 && r4_get32(res, 1) < 300 {
+        img_id = folio_img_decode(r4_get32(res, 5))
+      }
+      net_res_free(res)
+    }
+    r4_free(abs_u)
+  }
+  if img_id > 0 {
+    r4_set32(nd, 25, img_id)
+    dom_mark_dirty(doc)
+  }
+  return img_id
+}
+
+//@needs heap
+fn net_load_subresources(doc: Int, np: Int) -> Int {
+  if doc <= 0 { return 0 }
+  let cnt = dom_node_count(doc)
+  let base_u = r4_get32(doc, 6)
+  let ext_css = r4_get32(doc, 16)
+  let mut loaded = 0
+  let mut i = 0
+  while i < cnt {
+    let nd = dom_node(doc, i)
+    if nd > 0 && r4_get32(nd, 0) == NODE_ELEM && (r4_get32(nd, 7) & NF_REMOVED) == 0 {
+      let tag = r4_get32(nd, 1)
+      if s_eq_ci_lit(tag, "link") != 0 {
+        let rel = dom_get_attr_lit(doc, i, "rel")
+        let href = dom_get_attr_lit(doc, i, "href")
+        if rel > 0 && href > 0 && r4_len(href) > 0 && s_contains_ci_lit(rel, "stylesheet") != 0 {
+          if np > 0 {
+            let abs_u = url_resolve_rel(base_u, href)
+            if s_starts_ci_lit(abs_u, "http://") != 0 || s_starts_ci_lit(abs_u, "https://") != 0 {
+              let meth = "GET"
+              let res = net_fetch(np, abs_u, meth, 0, 0, "stylesheet")
+              r4_free(meth)
+              if r4_get32(res, 0) != 0 && r4_get32(res, 1) >= 200 && r4_get32(res, 1) < 300 {
+                vec_push(ext_css, s_clone(r4_get32(res, 5)))
+                dom_mark_dirty(doc)
+                loaded = loaded + 1
+              }
+              net_res_free(res)
+            }
+            r4_free(abs_u)
+          }
+        }
+      } else if s_eq_ci_lit(tag, "img") != 0 {
+        if net_load_img_node(doc, i, np) > 0 { loaded = loaded + 1 }
+      }
+    }
+    i = i + 1
+  }
+  return loaded
 }

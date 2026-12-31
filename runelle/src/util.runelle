@@ -51,6 +51,17 @@ extern fn folio_svg_begin(px_h: Int, cw: Int, ch: Int, ox: Int, oy: Int, dw: Int
 extern fn folio_svg_set_viewbox(vb_h: Int) -> Int
 extern fn folio_svg_draw_path(d_h: Int, fill_rgba: Int, stroke_rgba: Int, stroke_w_q8: Int, fill_rule: Int) -> Int
 extern fn folio_svg_end() -> Int
+extern fn folio_px_set_opacity(alpha255: Int) -> Int
+extern fn folio_px_set_shadow_params(ox: Int, oy: Int, blur: Int, spread: Int) -> Int
+extern fn folio_px_draw_shadow(px_h: Int, wh_pack: Int, x: Int, y: Int, rw: Int, rh: Int, rad: Int, rgba: Int) -> Int
+extern fn folio_px_set_grad_dir(angle_deg: Int, rad: Int) -> Int
+extern fn folio_px_fill_grad(px_h: Int, wh_pack: Int, x: Int, y: Int, rw: Int, rh: Int, c0_rgba: Int, c1_rgba: Int) -> Int
+extern fn folio_gui_blit_fb(win_h: Int, px_h: Int, dw: Int, dh: Int) -> Int
+extern fn folio_img_decode(bytes_h: Int) -> Int
+extern fn folio_img_width(img_id: Int) -> Int
+extern fn folio_img_height(img_id: Int) -> Int
+extern fn folio_img_free(img_id: Int) -> Int
+extern fn folio_img_blit(dst_h: Int, wh_pack: Int, img_id: Int, dx: Int, dy: Int, dw: Int, dh: Int) -> Int
 
 // --- Math / Color Helpers ---
 
@@ -1011,6 +1022,73 @@ fn url_escape_form(s_h: Int) -> Int {
   let out = buf_to_str(b)
   buf_free(b)
   return out
+}
+
+//@needs heap
+fn url_unescape_form(s_h: Int) -> Int {
+  let b = buf_new()
+  let n = if s_h > 0 { r4_len(s_h) } else { 0 }
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s_h, i)
+    if c == 43 {
+      buf_push_byte(b, 32)
+      i = i + 1
+    } else if c == 37 && i + 2 < n {
+      let hi = u_hex_val(r4_get8(s_h, i + 1))
+      let lo = u_hex_val(r4_get8(s_h, i + 2))
+      if hi >= 0 && lo >= 0 {
+        buf_push_byte(b, (hi << 4) | lo)
+        i = i + 3
+      } else {
+        buf_push_byte(b, c)
+        i = i + 1
+      }
+    } else {
+      buf_push_byte(b, c)
+      i = i + 1
+    }
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Parse signed decimal number scaled by 256 (e.g. "0.5" -> 128, "1.25" -> 320, "2" -> 512).
+//@needs heap
+fn s_parse_f256_prefix(s_h: Int, def_q8: Int) -> Int {
+  if s_h <= 0 { return def_q8 }
+  let n = r4_len(s_h)
+  let mut i = 0
+  while i < n && s_is_ws_byte(r4_get8(s_h, i)) != 0 { i = i + 1 }
+  if i >= n { return def_q8 }
+  let mut neg = 0
+  if r4_get8(s_h, i) == 45 { neg = 1; i = i + 1 }
+  else if r4_get8(s_h, i) == 43 { i = i + 1 }
+  let mut ip = 0
+  let mut got = 0
+  while i < n && r4_get8(s_h, i) >= 48 && r4_get8(s_h, i) <= 57 {
+    ip = ip * 10 + (r4_get8(s_h, i) - 48)
+    got = 1
+    i = i + 1
+  }
+  let mut frac = 0
+  let mut fscale = 1
+  if i < n && r4_get8(s_h, i) == 46 {
+    i = i + 1
+    while i < n && r4_get8(s_h, i) >= 48 && r4_get8(s_h, i) <= 57 {
+      if fscale < 1000 {
+        frac = frac * 10 + (r4_get8(s_h, i) - 48)
+        fscale = fscale * 10
+      }
+      got = 1
+      i = i + 1
+    }
+  }
+  if got == 0 { return def_q8 }
+  let val = ip * 256 + (frac * 256 + fscale / 2) / fscale
+  if neg != 0 { return -val }
+  return val
 }
 
 // --- Safe Ordered String->String Key-Value Store (immune to '__proto__') ---
