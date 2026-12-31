@@ -1341,6 +1341,8 @@ const BI_SS_GET: Int = 49
 const BI_SS_SET: Int = 50
 const BI_SS_REM: Int = 51
 const BI_SS_CLR: Int = 52
+const BI_LS_KEY: Int = 53
+const BI_SS_KEY: Int = 54
 const BI_JSON_STR: Int = 55
 const BI_JSON_PARSE: Int = 56
 const BI_OBJ_DEFPROP: Int = 57
@@ -1599,6 +1601,78 @@ fn js_get_elem_prop(vm: Int, doc: Int, nid: Int, prop: Int) -> Int {
 }
 
 //@needs heap
+fn js_storage_prefix(origin_h: Int) -> Int {
+  let empty_k = s_empty()
+  let pfx = net_storage_key(origin_h, empty_k)
+  r4_free(empty_k)
+  return pfx
+}
+
+//@needs heap
+fn js_storage_len(net: Int, is_local: Int, origin_h: Int) -> Int {
+  if is_local != 0 { net_load_local_store(net) }
+  let pfx = js_storage_prefix(origin_h)
+  let kv = if is_local != 0 { r4_get32(net, 6) } else { r4_get32(net, 7) }
+  let mut count = 0
+  let mut i = 0
+  while i < kv_len(kv) {
+    if s_starts_with(kv_key_at(kv, i), pfx) != 0 { count = count + 1 }
+    i = i + 1
+  }
+  r4_free(pfx)
+  return count
+}
+
+//@needs heap
+fn js_storage_key_at(net: Int, is_local: Int, origin_h: Int, idx: Int) -> Int {
+  if idx < 0 { return 0 }
+  if is_local != 0 { net_load_local_store(net) }
+  let pfx = js_storage_prefix(origin_h)
+  let plen = r4_len(pfx)
+  let kv = if is_local != 0 { r4_get32(net, 6) } else { r4_get32(net, 7) }
+  let mut seen = 0
+  let mut i = 0
+  while i < kv_len(kv) {
+    let k = kv_key_at(kv, i)
+    if s_starts_with(k, pfx) != 0 {
+      if seen == idx {
+        let out = s_slice(k, plen, r4_len(k))
+        r4_free(pfx)
+        return out
+      }
+      seen = seen + 1
+    }
+    i = i + 1
+  }
+  r4_free(pfx)
+  return 0
+}
+
+//@needs heap
+fn js_storage_keys_arr(vm: Int, is_local: Int) -> Int {
+  let doc = r4_get32(vm, 0)
+  let net = r4_get32(vm, 1)
+  if is_local != 0 { net_load_local_store(net) }
+  let orig = url_origin_of(r4_get32(doc, 6))
+  let pfx = js_storage_prefix(orig)
+  r4_free(orig)
+  let plen = r4_len(pfx)
+  let kv = if is_local != 0 { r4_get32(net, 6) } else { r4_get32(net, 7) }
+  let arr = jv_arr(vm)
+  let av = r4_get32(arr, 1)
+  let mut i = 0
+  while i < kv_len(kv) {
+    let k = kv_key_at(kv, i)
+    if s_starts_with(k, pfx) != 0 {
+      vec_push(av, jv_str(vm, s_slice(k, plen, r4_len(k))))
+    }
+    i = i + 1
+  }
+  r4_free(pfx)
+  return arr
+}
+
+//@needs heap
 fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
   let k = r4_get32(obj, 0)
   if k == JV_OBJ { return jv_obj_get(vm, obj, prop) }
@@ -1692,17 +1766,31 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
       return jv_undef(vm)
     }
     if sk == SP_LOCAL {
+      if s_eq_lit(prop, "length") != 0 {
+        let orig = url_origin_of(r4_get32(r4_get32(vm, 0), 6))
+        let n = js_storage_len(r4_get32(vm, 1), 1, orig)
+        r4_free(orig)
+        return jv_num(vm, n)
+      }
       if s_eq_lit(prop, "getItem") != 0 { return jv_builtin(vm, BI_LS_GET, 0) }
       if s_eq_lit(prop, "setItem") != 0 { return jv_builtin(vm, BI_LS_SET, 0) }
       if s_eq_lit(prop, "removeItem") != 0 { return jv_builtin(vm, BI_LS_REM, 0) }
       if s_eq_lit(prop, "clear") != 0 { return jv_builtin(vm, BI_LS_CLR, 0) }
+      if s_eq_lit(prop, "key") != 0 { return jv_builtin(vm, BI_LS_KEY, 0) }
       return jv_undef(vm)
     }
     if sk == SP_SESSION {
+      if s_eq_lit(prop, "length") != 0 {
+        let orig = url_origin_of(r4_get32(r4_get32(vm, 0), 6))
+        let n = js_storage_len(r4_get32(vm, 1), 0, orig)
+        r4_free(orig)
+        return jv_num(vm, n)
+      }
       if s_eq_lit(prop, "getItem") != 0 { return jv_builtin(vm, BI_SS_GET, 0) }
       if s_eq_lit(prop, "setItem") != 0 { return jv_builtin(vm, BI_SS_SET, 0) }
       if s_eq_lit(prop, "removeItem") != 0 { return jv_builtin(vm, BI_SS_REM, 0) }
       if s_eq_lit(prop, "clear") != 0 { return jv_builtin(vm, BI_SS_CLR, 0) }
+      if s_eq_lit(prop, "key") != 0 { return jv_builtin(vm, BI_SS_KEY, 0) }
       return jv_undef(vm)
     }
     if sk == SP_JSON {
@@ -2048,6 +2136,13 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     r4_free(orig)
     return jv_undef(vm)
   }
+  if bi_id == BI_LS_KEY || bi_id == BI_SS_KEY {
+    let is_loc = if bi_id == BI_LS_KEY { 1 } else { 0 }
+    let orig = url_origin_of(r4_get32(doc, 6))
+    let k = js_storage_key_at(net, is_loc, orig, jv_to_i32(a0))
+    r4_free(orig)
+    return if k > 0 { jv_str(vm, k) } else { jv_null(vm) }
+  }
   if bi_id == BI_JSON_STR {
     let b = buf_new()
     jv_write_json(b, a0, 0)
@@ -2074,8 +2169,14 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     return a0
   }
   if bi_id == BI_OBJ_KEYS {
+    let ak = r4_get32(a0, 0)
+    if ak == JV_SPEC {
+      let sk = r4_get32(a0, 1)
+      if sk == SP_LOCAL { return js_storage_keys_arr(vm, 1) }
+      if sk == SP_SESSION { return js_storage_keys_arr(vm, 0) }
+    }
     let arr = jv_arr(vm)
-    if r4_get32(a0, 0) == JV_OBJ {
+    if ak == JV_OBJ {
       let ks = r4_get32(a0, 1)
       let av = r4_get32(arr, 1)
       let mut i = 0

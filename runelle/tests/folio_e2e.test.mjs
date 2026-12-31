@@ -291,6 +291,25 @@ test('Native Runelle Arcana + Native Runelle Folio E2E: full lifecycle, WS scree
     assert.equal(snap.title, 'Folio Live');
     assert.match(snap.text, /Folio Live Fixture/);
 
+    // 1b. Storage export (GET) and restore (PUT) roundtrip
+    assert.equal((await api.req('POST', `/v1/pages/${pageId}/evaluate`, {
+      body: { expression: "(()=>{localStorage.setItem('alpha','beta');sessionStorage.setItem('gamma','delta');return 'ok';})()" },
+    })).status, 200);
+    const exportedRes = await api.req('GET', `/v1/pages/${pageId}/storage`);
+    assert.equal(exportedRes.status, 200);
+    const exported = await exportedRes.json();
+    assert.equal(exported.origin, site.origin);
+    assert.deepEqual(exported.localStorage, { alpha: 'beta' });
+    assert.deepEqual(exported.sessionStorage, { gamma: 'delta' });
+    assert.equal((await api.req('POST', `/v1/pages/${pageId}/evaluate`, {
+      body: { expression: "(()=>{localStorage.clear();sessionStorage.clear();localStorage.setItem('alpha','stale');return 'ok';})()" },
+    })).status, 200);
+    assert.equal((await api.req('PUT', `/v1/pages/${pageId}/storage`, { body: exported })).status, 200);
+    const restored = await (await api.req('GET', `/v1/pages/${pageId}/storage`)).json();
+    assert.equal(restored.origin, site.origin);
+    assert.deepEqual(restored.localStorage, { alpha: 'beta' });
+    assert.deepEqual(restored.sessionStorage, { gamma: 'delta' });
+
     // 2. Interception + async fetch
     assert.equal((await api.req('POST', `/v1/pages/${pageId}/route`, {
       body: { rules: [{ urlPattern: '*/api', action: 'fulfill', status: 200, contentType: 'application/json', body: '{"message":"intercepted"}' }] },

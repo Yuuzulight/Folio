@@ -111,6 +111,22 @@ fn main() -> Int {
   let r_st = js_eval(vm, js_st); r4_free(js_st)
   fails = fails + t_assert(s_eq_lit(r_st, "safe"), "storage __proto__ safe")
   r4_free(r_st)
+  let js_st_meta = "localStorage.setItem('alpha','beta'); JSON.stringify({len:localStorage.length,k0:localStorage.key(0),k1:localStorage.key(1),k2:localStorage.key(2),kn:localStorage.key(-1),keys:Object.keys(localStorage)})"
+  let r_st_meta = js_eval(vm, js_st_meta); r4_free(js_st_meta)
+  fails = fails + t_assert(s_eq_lit(r_st_meta, "{\"len\":2,\"k0\":\"__proto__\",\"k1\":\"alpha\",\"k2\":null,\"kn\":null,\"keys\":[\"__proto__\",\"alpha\"]}"), "localStorage length/key/Object.keys")
+  r4_free(r_st_meta)
+  let js_ss_meta = "sessionStorage.setItem('s1','v1'); sessionStorage.setItem('s2','v2'); JSON.stringify({len:sessionStorage.length,k0:sessionStorage.key(0),k1:sessionStorage.key(1),k2:sessionStorage.key(2),kn:sessionStorage.key(-1),keys:Object.keys(sessionStorage)})"
+  let r_ss_meta = js_eval(vm, js_ss_meta); r4_free(js_ss_meta)
+  fails = fails + t_assert(s_eq_lit(r_ss_meta, "{\"len\":2,\"k0\":\"s1\",\"k1\":\"s2\",\"k2\":null,\"kn\":null,\"keys\":[\"s1\",\"s2\"]}"), "sessionStorage length/key/Object.keys")
+  r4_free(r_ss_meta)
+  let js_exp = "JSON.stringify((()=>{const e=s=>{const o={};for(let i=0;i<s.length;i++){const k=s.key(i);if(k!==null)o[k]=s.getItem(k);}return o;};return{origin:location.origin,local:e(localStorage),session:e(sessionStorage)};})())"
+  let r_exp = js_eval(vm, js_exp); r4_free(js_exp)
+  fails = fails + t_assert(s_eq_lit(r_exp, "{\"origin\":\"null\",\"local\":{\"__proto__\":\"safe\",\"alpha\":\"beta\"},\"session\":{\"s1\":\"v1\",\"s2\":\"v2\"}}"), "storage export script parity")
+  r4_free(r_exp)
+  let js_ss_clr = "sessionStorage.removeItem('s1'); const l1=sessionStorage.length; sessionStorage.clear(); JSON.stringify([l1,sessionStorage.length,sessionStorage.key(0),Object.keys(sessionStorage)])"
+  let r_ss_clr = js_eval(vm, js_ss_clr); r4_free(js_ss_clr)
+  fails = fails + t_assert(s_eq_lit(r_ss_clr, "[1,0,null,[]]"), "sessionStorage remove/clear updates length/key/keys")
+  r4_free(r_ss_clr)
   let js_fuel = "let k=0; while(true){ k=k+1; }"
   let r_fuel = js_eval(vm, js_fuel); r4_free(js_fuel); r4_free(r_fuel)
   fails = fails + t_assert(r4_get32(vm, 10) == SIG_THROW, "fuel limit stops infinite loop")

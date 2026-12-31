@@ -4,7 +4,7 @@ Standalone native **Runelle `1.1.0`** implementation of Folio's HTML/CSS/layout/
 
 ## Architecture
 
-Compiled into a single self-contained native executable (`target/folio`, **446,280 bytes**, zero .NET runtime dependency) combining 11 Runelle modules (11,853 lines), 13 Runelle `stdlib/stage4` modules, and a portable C11 POSIX/Win32 host bridge (2,508 lines):
+Compiled into a single self-contained native executable (`target/folio`, **446,280 bytes**, zero .NET runtime dependency) combining 11 Runelle modules (11,954 lines), 13 Runelle `stdlib/stage4` modules, and a portable C11 POSIX/Win32 host bridge (2,508 lines):
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
@@ -16,7 +16,7 @@ Compiled into a single self-contained native executable (`target/folio`, **446,2
 | `src/diagrams.runelle` | 789 | Native Chart.js bar/line charts, Mermaid LR flowchart renderer (vector edges/arrowheads), SVG path & shape rasterizer |
 | `src/paint.runelle` | 502 | Display-list painting to C11-backed RGBA Canvas2D buffers, TrueType text w/ bitmap fallback, SVG dispatch |
 | `src/net_policy.runelle` | 940 | Origin allow-list policy, cookies, storage isolation, request interception |
-| `src/js_vm.runelle` | 2,855 | Lexer, parser & tree-walk JS evaluator (`Array.from`, `isArray`, `filter`, `map`, `String.includes`, `?.`, closures, `fetch`, `localStorage`, Canvas2D, `mermaid`, step/depth limits) |
+| `src/js_vm.runelle` | 2,956 | Lexer, parser & tree-walk JS evaluator (`Array.from`, `isArray`, `filter`, `map`, `Object.keys`, `String.includes`, `?.`, closures, `fetch`, `localStorage`/`sessionStorage` incl. `length`/`key(i)`, Canvas2D, `mermaid`, step/depth limits) |
 | `src/broker.runelle` | 1,289 | Arcana JSON-lines broker protocol, snapshots, DOM/input actions, `wait-network-idle`, screencast frames, `cdp` command (`Page.getLayoutMetrics`, `Runtime.evaluate`, `DOM.getDocument`, `Page.captureScreenshot`, `Page.navigate`), parent watchdog |
 | `src/main.runelle` | 202 | Standalone CLI (`--broker`, `render [--profile]`, `version`, `help`) |
 | `runtime/folio_host_bridge.c` | 2,508 | Portable C11 POSIX/Win32 bridge (`prctl` sandbox, `/proc` zombie-aware parent PID check, non-blocking stdio, atomic I/O, 4-slot RGBA framebuffer pool + AA round-rect fill, L2-resident streaming Filter 2/1 PNG encoder w/ O(1) Adler-32 + RLE/hash LZ77, zero-dependency TrueType loader & 4×-AA glyph cache, 4×-AA SVG path/stroke rasterizer) |
@@ -53,11 +53,11 @@ node runelle/tests/bench.mjs         # 7-trial benchmark vs .NET 10 budgets
 | --- | --- | --- |
 | `build.sh --check` | **12/12 OK** | `runelle check` on all `src/` + `tests/unit_test.runelle`, plus `runelle-pkg resolve` |
 | `build.sh` | **PASS** | `target/folio` **446,280 B** ELF, `folio_unit_test` **454,472 B**, zero C warnings under `-std=c11 -O2 -Wall -Wextra -Werror` |
-| `build.sh --test` | **PASS** | Base64/URL/wildcard, DOM/entities/selectors/labels, CSS/layout/Canvas2D/Mermaid, `folio_png_encode_rgba` -> pure-Runelle `png_decode` roundtrip, TrueType glyph rasterization, SVG `<rect>`/`<circle>`/`<path>` rasterization, CSS Grid geometry, broker `cdp` `Page.getLayoutMetrics`, JS VM tests, origin policy, and zero-leak stress loop |
-| `build.sh --cross-check` | **4/4 PASS** | `linux-x64` (545K), `win64` COFF (886K), `linux-arm64` ELF (916K), `darwin-arm64` Mach-O (807K) |
-| `folio_e2e.test.mjs` | **3/3 PASS** | CLI version/help/hero render, broker hello/sandbox/canvas/DOM/watchdog, and full Runelle Arcana + Runelle Folio E2E |
+| `build.sh --test` | **PASS** | Base64/URL/wildcard, DOM/entities/selectors/labels, CSS/layout/Canvas2D/Mermaid, `folio_png_encode_rgba` -> pure-Runelle `png_decode` roundtrip, TrueType glyph rasterization, SVG `<rect>`/`<circle>`/`<path>` rasterization, CSS Grid geometry, broker `cdp` `Page.getLayoutMetrics`, JS VM tests (incl. `localStorage`/`sessionStorage` `length`/`key(i)`/`Object.keys` and export script parity), origin policy, and zero-leak stress loop |
+| `build.sh --cross-check` | **4/4 PASS** | `linux-x64` (548K), `win64` COFF (890K), `linux-arm64` ELF (920K), `darwin-arm64` Mach-O (811K) |
+| `folio_e2e.test.mjs` | **3/3 PASS** | CLI version/help/hero render, broker hello/sandbox/canvas/DOM/watchdog, and full Runelle Arcana + Runelle Folio E2E (incl. `GET`/`PUT` `/v1/pages/{id}/storage` roundtrip) |
 | C# `FolioApiBackendTests` | **10/10 PASS** | Run against `runelle/target/folio` + Runelle `arcana` (6 skipped) |
-| C# `ApiServerTests` (live) | **4/4 PASS** | `V1RequiresTokenOriginAndServesPageActions`, `V1ServesFullLifecycleTabsAndHistory`, `V1ServesFullActionsSnapshotAndEvaluation`, `V1ServesStorageCookiesScreenshotAndDiagnostics` against live Runelle `arcana api --backend=folio` + Runelle `folio` |
+| C# `ApiServerTests` (live) | **4/4 PASS** | `V1RequiresTokenOriginAndServesPageActions`, `V1ServesFullLifecycleTabsAndHistory`, `V1ServesFullActionsSnapshotAndEvaluation`, `V1ServesStorageCookiesScreenshotAndDiagnostics` against live Runelle `arcana api --backend=folio` + Runelle `folio` (1 skipped) |
 
 ## Benchmark (7 Trials vs Folio .NET 10 Budgets)
 
@@ -66,12 +66,12 @@ Measured via `node runelle/tests/bench.mjs`:
 | Metric | Runelle 1.1.0 Native | Folio .NET 10 Budget | Comparison |
 | --- | ---: | ---: | --- |
 | Binary size | **446,280 B** | .NET 10 runtime + app | Standalone ELF, zero runtime |
-| Cold `version` | **3.59 ms** | — | — |
-| Broker cold `hello` | **3.81 ms** | 178 ms | **46.7× faster** |
-| Headless `folio-hero.html` render (119,898 B PNG) | **29.43 ms** | 37 ms | **Beats budget (1.26× faster)** |
-| Broker `load` (`folio-hero.html`) | **25.14 ms** | — | — |
-| Broker `snapshot` | **0.99 ms** | — | — |
-| Broker `screenshot` | **13.08 ms** | — | — |
+| Cold `version` | **3.02 ms** | — | — |
+| Broker cold `hello` | **3.25 ms** | 178 ms | **54.8× faster** |
+| Headless `folio-hero.html` render (119,898 B PNG) | **28.00 ms** | 37 ms | **Beats budget (1.32× faster)** |
+| Broker `load` (`folio-hero.html`) | **19.11 ms** | — | — |
+| Broker `snapshot` | **0.73 ms** | — | — |
+| Broker `screenshot` | **9.30 ms** | — | — |
 | Peak RSS | **7.86 MiB** | 61 MiB | **7.8× smaller** |
 
 In-process `--profile` breakdown on `folio-hero.html` (`1200×1104`, 3 consecutive runs):
@@ -79,5 +79,5 @@ In-process `--profile` breakdown on `folio-hero.html` (`1200×1104`, 3 consecuti
 
 ## Known Caveats & Next Steps
 
-- `js_vm.runelle` does not yet support `for..of` array destructuring, `Object.entries` / `Object.fromEntries`, or `localStorage.length` / `.key(i)` (so `PUT /v1/pages/{id}/storage` restores keys via `Object.keys`, while `GET /v1/pages/{id}/storage` currently exports empty `{}` maps from Folio).
+- `js_vm.runelle` does not yet support `for..of` array destructuring or `Object.entries` / `Object.fromEntries`.
 - TrueType fonts auto-discover system sans/bold/mono `.ttf` files (Linux DejaVu, macOS/Win32 standard paths, or `FOLIO_FONT_SANS` / `FOLIO_FONT_MONO` overrides), falling back to the built-in bitmap font when none are found.
