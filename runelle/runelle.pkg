@@ -1,9 +1,14 @@
-# Folio Headless Renderer & ContentHost Broker (Runelle 1.1.0)
+# Folio Headless Renderer & ContentHost Broker (Runelle 1.2.0)
 name = folio
 version = 1.1.0
 edition = 2026
-min_runelle = 1.1.0
+min_runelle = 1.2.0
+out = target/folio
 entry = src/main.runelle
+stdlib mem buf vec str hashmap path io durable crypto url_policy http canvas2d png shm_ring gui
+runtime portable durable agent synergy-shm gui
+c_src runtime/folio_host_bridge.c
+ldflags -ldl -lm
 lib src/util.runelle
 lib src/json_raw.runelle
 lib src/dom.runelle
