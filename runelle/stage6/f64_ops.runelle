@@ -1,0 +1,295 @@
+// Folio Runelle 2.0 Stage-6c: Native IEEE-754 f64 & v2f64 SIMD Numeric Engine
+// Eliminates Stage-4 folio_f64_pool handle-boxing with unboxed 64-bit hardware f64,
+// bit-exact IEEE-754 predicates/rounding, enum/match/? error propagation, and v2f64 SIMD.
+module folio_f64
+
+extern fn r6_f64_to_bits(v: f64) -> u64
+extern fn r6_bits_to_f64(bits: u64) -> f64
+
+const F64_SIGN_MASK: u64 = 0x8000000000000000u64
+const F64_ABS_MASK: u64  = 0x7FFFFFFFFFFFFFFFu64
+const F64_EXP_MASK: u64  = 0x7FF0000000000000u64
+const F64_FRAC_MASK: u64 = 0x000FFFFFFFFFFFFFu64
+const F64_QNAN_BITS: u64 = 0x7FF8000000000000u64
+const F64_INF_BITS: u64  = 0x7FF0000000000000u64
+const F64_NINF_BITS: u64 = 0xFFF0000000000000u64
+
+// Result enum for checked JS/CSS numeric evaluation (supports postfix '?' propagation).
+// Err codes: 1.0 = division by zero, 2.0 = domain/NaN error, 3.0 = decimal parse error.
+export enum NumResult {
+  Ok(f64),
+  Err(f64),
+}
+
+// Exhaustive ECMAScript / IEEE-754 value classification.
+export enum JsNumClass {
+  Finite,
+  Zero,
+  NegZero,
+  PosInf,
+  NegInf,
+  NaNVal,
+}
+
+export fn f64_nan() -> f64 {
+  return r6_bits_to_f64(F64_QNAN_BITS)
+}
+
+export fn f64_inf() -> f64 {
+  return r6_bits_to_f64(F64_INF_BITS)
+}
+
+export fn f64_ninf() -> f64 {
+  return r6_bits_to_f64(F64_NINF_BITS)
+}
+
+export fn f64_neg0() -> f64 {
+  return r6_bits_to_f64(F64_SIGN_MASK)
+}
+
+export fn f64_is_nan(x: f64) -> Bool {
+  let u: u64 = r6_f64_to_bits(x)
+  let exp: u64 = u & F64_EXP_MASK
+  let frac: u64 = u & F64_FRAC_MASK
+  return exp == F64_EXP_MASK && frac != 0u64
+}
+
+export fn f64_is_inf(x: f64) -> Bool {
+  let u: u64 = r6_f64_to_bits(x)
+  let exp: u64 = u & F64_EXP_MASK
+  let frac: u64 = u & F64_FRAC_MASK
+  return exp == F64_EXP_MASK && frac == 0u64
+}
+
+export fn f64_is_finite(x: f64) -> Bool {
+  let u: u64 = r6_f64_to_bits(x)
+  return (u & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+export fn f64_signbit(x: f64) -> Bool {
+  let u: u64 = r6_f64_to_bits(x)
+  return (u >> 63u64) != 0u64
+}
+
+export fn f64_abs(x: f64) -> f64 {
+  let u: u64 = r6_f64_to_bits(x)
+  return r6_bits_to_f64(u & F64_ABS_MASK)
+}
+
+export fn f64_classify(x: f64) -> JsNumClass {
+  let u: u64 = r6_f64_to_bits(x)
+  let exp: u64 = u & F64_EXP_MASK
+  let frac: u64 = u & F64_FRAC_MASK
+  if exp == F64_EXP_MASK {
+    if frac != 0u64 { return JsNumClass::NaNVal }
+    if (u & F64_SIGN_MASK) != 0u64 { return JsNumClass::NegInf }
+    return JsNumClass::PosInf
+  }
+  if (u & F64_ABS_MASK) == 0u64 {
+    if (u & F64_SIGN_MASK) != 0u64 { return JsNumClass::NegZero }
+    return JsNumClass::Zero
+  }
+  return JsNumClass::Finite
+}
+
+export fn f64_class_code(c: JsNumClass) -> i64 {
+  return match c {
+    JsNumClass::Finite => 0i64,
+    JsNumClass::Zero => 1i64,
+    JsNumClass::NegZero => 2i64,
+    JsNumClass::PosInf => 3i64,
+    JsNumClass::NegInf => 4i64,
+    JsNumClass::NaNVal => 5i64,
+  }
+}
+
+export fn f64_trunc(x: f64) -> f64 {
+  if !f64_is_finite(x) { return x }
+  let u: u64 = r6_f64_to_bits(x)
+  let sign: u64 = u & F64_SIGN_MASK
+  let bexp: i64 = i64((u >> 52u64) & 0x7FFu64)
+  let exp: i64 = bexp - 1023i64
+  if exp < 0i64 { return r6_bits_to_f64(sign) }
+  if exp >= 52i64 { return x }
+  let shift: u64 = u64(52i64 - exp)
+  let mask: u64 = (1u64 << shift) - 1u64
+  let keep: u64 = mask ^ 0xFFFFFFFFFFFFFFFFu64
+  return r6_bits_to_f64(u & keep)
+}
+
+export fn f64_floor(x: f64) -> f64 {
+  if !f64_is_finite(x) || x == 0.0 { return x }
+  let t: f64 = f64_trunc(x)
+  if x < 0.0 && t != x { return t - 1.0 }
+  return t
+}
+
+export fn f64_ceil(x: f64) -> f64 {
+  if !f64_is_finite(x) || x == 0.0 { return x }
+  let t: f64 = f64_trunc(x)
+  if x > 0.0 && t != x { return t + 1.0 }
+  return t
+}
+
+// ECMAScript Math.round: rounds +0.5 toward +Infinity; [-0.5, -0.0] -> -0.0.
+export fn f64_round_js(x: f64) -> f64 {
+  if !f64_is_finite(x) || x == 0.0 { return x }
+  if x >= -0.5 && x < 0.0 { return f64_neg0() }
+  let t: f64 = f64_floor(x)
+  if x - t >= 0.5 { return t + 1.0 }
+  return t
+}
+
+export fn f64_sign_js(x: f64) -> f64 {
+  if f64_is_nan(x) || x == 0.0 { return x }
+  if x < 0.0 { return -1.0 }
+  return 1.0
+}
+
+export fn f64_min(a: f64, b: f64) -> f64 {
+  if f64_is_nan(a) || f64_is_nan(b) { return f64_nan() }
+  if a < b { return a }
+  if b < a { return b }
+  if f64_signbit(a) { return a }
+  return b
+}
+
+export fn f64_max(a: f64, b: f64) -> f64 {
+  if f64_is_nan(a) || f64_is_nan(b) { return f64_nan() }
+  if a > b { return a }
+  if b > a { return b }
+  if !f64_signbit(a) { return a }
+  return b
+}
+
+export fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+  return f64_min(f64_max(x, lo), hi)
+}
+
+export fn f64_lerp(a: f64, b: f64, t: f64) -> f64 {
+  return a + (b - a) * t
+}
+
+// IEEE-754 floating-point remainder for JS '%' (finite quotient reduction).
+export fn f64_fmod(x: f64, y: f64) -> f64 {
+  if !f64_is_finite(x) || f64_is_nan(y) || y == 0.0 { return f64_nan() }
+  if f64_is_inf(y) || x == 0.0 { return x }
+  let neg: Bool = f64_signbit(x)
+  let ax: f64 = f64_abs(x)
+  let ay: f64 = f64_abs(y)
+  if ax < ay { return x }
+  if ax == ay {
+    if neg { return f64_neg0() }
+    return 0.0
+  }
+  let q: f64 = f64_trunc(ax / ay)
+  let mut rem: f64 = ax - q * ay
+  if rem < 0.0 { rem = rem + ay }
+  if rem >= ay { rem = rem - ay }
+  if rem == 0.0 {
+    if neg { return f64_neg0() }
+    return 0.0
+  }
+  if neg { return -rem }
+  return rem
+}
+
+// ECMAScript '===': NaN !== NaN, -0.0 === +0.0.
+export fn f64_js_eq(a: f64, b: f64) -> Bool {
+  if f64_is_nan(a) || f64_is_nan(b) { return false }
+  return a == b
+}
+
+// ECMAScript Object.is (SameValue): NaN is NaN, -0.0 is NOT +0.0.
+export fn f64_same_value(a: f64, b: f64) -> Bool {
+  if f64_is_nan(a) && f64_is_nan(b) { return true }
+  return r6_f64_to_bits(a) == r6_f64_to_bits(b)
+}
+
+// Checked IEEE-754 division returning NumResult for '?' composition.
+export fn f64_safe_div(a: f64, b: f64) -> NumResult {
+  if f64_is_nan(a) || f64_is_nan(b) { return NumResult::Err(2.0) }
+  if b == 0.0 { return NumResult::Err(1.0) }
+  return NumResult::Ok(a / b)
+}
+
+// Checked hardware sqrt (SSE2 sqrtsd / NEON fsqrt) returning NumResult.
+export fn f64_safe_sqrt(x: f64) -> NumResult {
+  if f64_is_nan(x) || x < 0.0 { return NumResult::Err(2.0) }
+  return NumResult::Ok(sqrt(x))
+}
+
+// Evaluates CSS calc((base_px + (pct / 100) * pct_ref) / div_by) via '?' propagation.
+export fn f64_calc_css_expr(base_px: f64, pct: f64, pct_ref: f64, div_by: f64) -> NumResult {
+  let pct_px: f64 = (pct * 0.01) * pct_ref
+  let numer: f64 = base_px + pct_px
+  let out: f64 = f64_safe_div(numer, div_by)?
+  return NumResult::Ok(out)
+}
+
+// Zero-allocation tethered ASCII decimal parser -> native IEEE-754 f64.
+export fn f64_parse_decimal(s: str) -> NumResult {
+  tether s as p, n {
+    let mut i: u64 = 0u64
+    while i < n && (ptr_get8(p, i, n) == 32i64 || ptr_get8(p, i, n) == 9i64) {
+      i = i + 1u64
+    }
+    if i >= n { return NumResult::Err(3.0) }
+    let mut neg: Bool = false
+    let c0: i64 = ptr_get8(p, i, n)
+    if c0 == 45i64 {
+      neg = true
+      i = i + 1u64
+    } else if c0 == 43i64 {
+      i = i + 1u64
+    }
+    let mut saw_digit: Bool = false
+    let mut int_acc: f64 = 0.0
+    while i < n {
+      let ch: i64 = ptr_get8(p, i, n)
+      if ch < 48i64 || ch > 57i64 { break }
+      saw_digit = true
+      int_acc = int_acc * 10.0 + f64(ch - 48i64)
+      i = i + 1u64
+    }
+    let mut frac_acc: f64 = 0.0
+    let mut frac_scale: f64 = 1.0
+    if i < n && ptr_get8(p, i, n) == 46i64 {
+      i = i + 1u64
+      while i < n {
+        let ch: i64 = ptr_get8(p, i, n)
+        if ch < 48i64 || ch > 57i64 { break }
+        saw_digit = true
+        frac_acc = frac_acc * 10.0 + f64(ch - 48i64)
+        frac_scale = frac_scale * 10.0
+        i = i + 1u64
+      }
+    }
+    while i < n && (ptr_get8(p, i, n) == 32i64 || ptr_get8(p, i, n) == 9i64) {
+      i = i + 1u64
+    }
+    if !saw_digit || i != n { return NumResult::Err(3.0) }
+    let mag: f64 = int_acc + (frac_acc / frac_scale)
+    if neg {
+      if mag == 0.0 { return NumResult::Ok(f64_neg0()) }
+      return NumResult::Ok(-mag)
+    }
+    return NumResult::Ok(mag)
+  }
+  return NumResult::Err(3.0)
+}
+
+// 128-bit v2f64 SIMD 2D Euclidean distance (CSS shadow/transform distance).
+export fn f64_hypot2_simd(dx: f64, dy: f64) -> f64 {
+  let v: v2f64 = v2f64_make(dx, dy)
+  let sq: v2f64 = v * v
+  return sqrt(v2f64_hsum(sq))
+}
+
+// 128-bit v2f64 SIMD 2D affine scale+translate: (x*sx + tx, y*sy + ty).
+export fn f64_eval_transform_2d(x: f64, y: f64, sx: f64, sy: f64, tx: f64, ty: f64) -> v2f64 {
+  let pos: v2f64 = v2f64_make(x, y)
+  let sc: v2f64 = v2f64_make(sx, sy)
+  let tr: v2f64 = v2f64_make(tx, ty)
+  return pos * sc + tr
+}
