@@ -1,0 +1,405 @@
+// Folio Runelle 2.0 Stage-6c Native End-to-End Verification Suite
+// Separately compiled against folio_f64.rmi, folio_layout.rmi & folio_dom.rmi.
+// Verifies native IEEE-754 f64 (0 handle-boxing), sret Rect/Edges/ColorRgba/NodeMetrics,
+// exhaustive enum/match/?, v2f64 & v4f32 SIMD, tether/ptr_* pixel blitting, DOM layout/hit-test & 0 vheap leaks.
+program
+import folio_f64
+import folio_layout
+import folio_dom
+
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_f64_to_bits(v: f64) -> u64
+extern fn r6_print_str(s: str) -> i64
+extern fn r6_print_i64(v: i64) -> i64
+extern fn r6_print_u64(v: u64) -> i64
+extern fn r6_vheap_alloc_count() -> u64
+extern fn r6_vheap_live_handles() -> u64
+extern fn r6_vheap_live_bytes() -> u64
+
+fn log_msg(s: str) -> i64 {
+  r6_print_str(s)
+  r6_free(s)
+  return 0i64
+}
+
+fn near_f64(a: f64, b: f64, eps: f64) -> Bool {
+  return f64_abs(a - b) <= eps
+}
+
+fn near_f32(a: f32, b: f32, eps: f64) -> Bool {
+  return f64_abs(f64_from_f32(a) - f64_from_f32(b)) <= eps
+}
+
+fn unwrap_num(r: NumResult) -> f64 {
+  return match r {
+    NumResult::Ok(v) => v,
+    NumResult::Err(_e) => f64_nan(),
+  }
+}
+
+fn unwrap_num_err(r: NumResult) -> f64 {
+  return match r {
+    NumResult::Ok(_v) => 0.0,
+    NumResult::Err(e) => e,
+  }
+}
+
+fn unwrap_dom(r: DomRes) -> i64 {
+  return match r {
+    DomRes::Ok(v) => v,
+    DomRes::Err(_e) => -1i64,
+  }
+}
+
+fn unwrap_dom_err(r: DomRes) -> i64 {
+  return match r {
+    DomRes::Ok(_v) => 0i64,
+    DomRes::Err(e) => e,
+  }
+}
+
+fn test_f64_engine() -> i64 {
+  let allocs_before: u64 = r6_vheap_alloc_count()
+
+  // 1. Exact IEEE-754 binary64 arithmetic: 0.1 + 0.2 === 0x3FD3333333333334
+  let sum01_02: f64 = 0.1 + 0.2
+  geis r6_f64_to_bits(sum01_02) == 0x3FD3333333333334u64
+
+  // 2. Special value classification via exhaustive enum match
+  geis f64_class_code(f64_classify(42.5)) == 0i64
+  geis f64_class_code(f64_classify(0.0)) == 1i64
+  geis f64_class_code(f64_classify(f64_neg0())) == 2i64
+  geis f64_class_code(f64_classify(f64_inf())) == 3i64
+  geis f64_class_code(f64_classify(f64_ninf())) == 4i64
+  geis f64_class_code(f64_classify(f64_nan())) == 5i64
+
+  // 3. ECMAScript '===' vs Object.is (SameValue)
+  geis !f64_js_eq(f64_nan(), f64_nan())
+  geis f64_same_value(f64_nan(), f64_nan())
+  geis f64_js_eq(0.0, f64_neg0())
+  geis !f64_same_value(0.0, f64_neg0())
+
+  // 4. Bit-exact IEEE-754 trunc, floor, ceil, round_js, fmod
+  geis f64_trunc(3.9) == 3.0
+  geis f64_trunc(-3.9) == -3.0
+  geis f64_floor(3.9) == 3.0
+  geis f64_floor(-3.1) == -4.0
+  geis f64_ceil(3.1) == 4.0
+  geis f64_ceil(-3.9) == -3.0
+  geis f64_round_js(2.5) == 3.0
+  geis f64_round_js(-2.5) == -2.0
+  // Math.round(-0.5) must return -0.0 with signbit set
+  let rn0: f64 = f64_round_js(-0.5)
+  geis f64_same_value(rn0, f64_neg0())
+  geis f64_fmod(5.5, 2.0) == 1.5
+  geis f64_fmod(-5.5, 2.0) == -1.5
+  geis f64_is_nan(f64_fmod(1.0, 0.0))
+  geis f64_same_value(f64_min(0.0, f64_neg0()), f64_neg0())
+  geis f64_same_value(f64_max(f64_neg0(), 0.0), 0.0)
+  geis f64_is_nan(f64_min(1.0, f64_nan()))
+  geis f64_sign_js(-7.0) == -1.0
+  geis f64_sign_js(7.0) == 1.0
+  geis f64_clamp(15.0, 0.0, 10.0) == 10.0
+  geis f64_lerp(10.0, 20.0, 0.25) == 12.5
+
+  // 5. Checked CSS calc() with postfix '?' error propagation
+  let calc_ok: NumResult = f64_calc_css_expr(100.0, 25.0, 800.0, 3.0)
+  geis unwrap_num(calc_ok) == 100.0
+  let calc_err: NumResult = f64_calc_css_expr(100.0, 25.0, 800.0, 0.0)
+  geis unwrap_num_err(calc_err) == 1.0
+  let sqrt_ok: NumResult = f64_safe_sqrt(144.0)
+  geis unwrap_num(sqrt_ok) == 12.0
+  let sqrt_err: NumResult = f64_safe_sqrt(-1.0)
+  geis unwrap_num_err(sqrt_err) == 2.0
+
+  // 6. v2f64 SIMD hypot & 2D affine transform
+  geis f64_hypot2_simd(3.0, 4.0) == 5.0
+  let xform: v2f64 = f64_eval_transform_2d(10.0, 20.0, 2.0, 0.5, 5.0, -3.0)
+  geis v2f64_lo(xform) == 25.0
+  geis v2f64_hi(xform) == 7.0
+
+  // Verify ZERO vheap allocations across all native f64/v2f64 computations (0 handle-boxing!)
+  let allocs_after: u64 = r6_vheap_alloc_count()
+  geis allocs_after == allocs_before
+
+  // 7. Tethered zero-copy ASCII decimal parsing (strings freed immediately after parse)
+  let s1: str = "-12.75"
+  let p1: NumResult = f64_parse_decimal(s1)
+  r6_free(s1)
+  geis unwrap_num(p1) == -12.75
+
+  let s2: str = "3.141592653589793"
+  let p2: NumResult = f64_parse_decimal(s2)
+  r6_free(s2)
+  geis near_f64(unwrap_num(p2), 3.141592653589793, 1.0e-15)
+
+  let s3: str = "not-a-number"
+  let p3: NumResult = f64_parse_decimal(s3)
+  r6_free(s3)
+  geis unwrap_num_err(p3) == 3.0
+
+  log_msg("PASS [1/5] native IEEE-754 f64 + v2f64 SIMD + ? propagation (0 pool/vheap allocs)")
+  return 0i64
+}
+
+fn test_layout_and_simd_color() -> i64 {
+  let allocs_before: u64 = r6_vheap_alloc_count()
+
+  // 1. Box-model Rect & Edges via Stage-6c sret ABI across .rmi
+  let outer: Rect = rect_make(10.0, 20.0, 400.0, 200.0)
+  let pad: Edges = edges_make(8.0, 12.0, 16.0, 20.0)
+  let content: Rect = rect_content_box(outer, pad)
+  geis content.x == 30.0
+  geis content.y == 28.0
+  geis content.w == 368.0
+  geis content.h == 176.0
+  geis rect_area(content) == 64768.0
+
+  // 2. Overflow clip rect intersection & hit testing
+  let clip: Rect = rect_make(100.0, 50.0, 200.0, 100.0)
+  let vis: Rect = rect_intersect(content, clip)
+  geis vis.x == 100.0
+  geis vis.y == 50.0
+  geis vis.w == 200.0
+  geis vis.h == 100.0
+  geis rect_contains(vis, 150.0, 75.0)
+  geis !rect_contains(vis, 99.9, 75.0)
+  geis !rect_contains(vis, 300.0, 75.0)
+
+  let disjoint: Rect = rect_intersect(outer, rect_make(500.0, 0.0, 50.0, 50.0))
+  geis disjoint.w == 0.0 && disjoint.h == 0.0
+
+  // 3. Exhaustive Display enum dispatch
+  geis !display_participates_in_layout(Display::None)
+  geis display_participates_in_layout(Display::Block)
+  geis display_is_block_container(Display::Flex)
+  geis display_is_block_container(Display::Grid)
+  geis !display_is_block_container(Display::Inline)
+  geis display_default_width(Display::Block, 800.0, 120.0) == 800.0
+  geis display_default_width(Display::Inline, 800.0, 120.0) == 120.0
+  geis display_default_width(Display::None, 800.0, 120.0) == 0.0
+
+  // 4. CSS Flex & Grid solvers (sret Rect) + checked track '?' propagation
+  let flex_box: Rect = rect_make(0.0, 0.0, 1000.0, 60.0)
+  let f0: Rect = layout_flex_item_rect(flex_box, 0i64, 3i64, 20.0, 48.0)
+  let f1: Rect = layout_flex_item_rect(flex_box, 1i64, 3i64, 20.0, 48.0)
+  let f2: Rect = layout_flex_item_rect(flex_box, 2i64, 3i64, 20.0, 48.0)
+  geis f0.x == 0.0 && f0.w == 320.0 && f0.h == 48.0
+  geis f1.x == 340.0 && f1.w == 320.0
+  geis f2.x == 680.0 && f2.w == 320.0
+
+  let grid_box: Rect = rect_make(10.0, 20.0, 620.0, 300.0)
+  let g11: Rect = layout_grid_cell_rect(grid_box, 1i64, 1i64, 2i64, 20.0, 10.0, 50.0)
+  geis g11.x == 330.0 && g11.y == 80.0 && g11.w == 300.0 && g11.h == 50.0
+
+  geis unwrap_num(layout_calc_track_width(620.0, 20.0, 2i64)) == 300.0
+  geis unwrap_num_err(layout_calc_track_width(620.0, 20.0, 0i64)) == 1.0
+
+  // 5. v4f32 SIMD color/alpha blending & WCAG Rec.709 luminance
+  let red50: ColorRgba = color_rgba(1.0f32, 0.0f32, 0.0f32, 0.5f32)
+  let blue100: ColorRgba = color_rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+  let over: ColorRgba = color_blend_over_simd(red50, blue100)
+  geis near_f32(over.r, 0.5f32, 1.0e-6)
+  geis near_f32(over.g, 0.0f32, 1.0e-6)
+  geis near_f32(over.b, 0.5f32, 1.0e-6)
+  geis near_f32(over.a, 1.0f32, 1.0e-6)
+
+  let green25: ColorRgba = color_rgba(0.0f32, 1.0f32, 0.0f32, 0.25f32)
+  let white50: ColorRgba = color_rgba(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+  let over2: ColorRgba = color_blend_over_simd(green25, white50)
+  geis near_f32(over2.a, 0.625f32, 1.0e-6)
+
+  let white: ColorRgba = color_rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+  let green: ColorRgba = color_rgba(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+  geis near_f32(color_luminance_simd(white), 1.0f32, 1.0e-5)
+  geis near_f32(color_luminance_simd(green), 0.7152f32, 1.0e-5)
+
+  let c0: v4f32 = v4f32_make(0.0f32, 0.2f32, 0.4f32, 1.0f32)
+  let c1: v4f32 = v4f32_make(1.0f32, 0.8f32, 0.6f32, 1.0f32)
+  let mid: v4f32 = color_lerp_v4(c0, c1, 0.5f32)
+  geis near_f32(v4f32_hsum(mid), 2.5f32, 1.0e-5)
+
+  // Verify ZERO vheap allocations across all sret Rect/Edges/ColorRgba & v4f32 SIMD ops!
+  let allocs_after: u64 = r6_vheap_alloc_count()
+  geis allocs_after == allocs_before
+
+  log_msg("PASS [2/5] sret Rect/Edges/ColorRgba + Display match + Flex/Grid + v4f32 SIMD color (0 allocs)")
+  return 0i64
+}
+
+fn test_tether_pixel_blit() -> i64 {
+  let dst: Handle = fb_alloc(16i64, 16i64)
+  let src: Handle = fb_alloc(4i64, 4i64)
+
+  // Fill 16x16 destination with solid blue rgba(20, 60, 220, 255) = 0x143CDCFF
+  let filled_dst: i64 = fb_fill_rect_tether(dst, 16i64, 16i64, 0i64, 0i64, 16i64, 16i64, 20i64, 60i64, 220i64, 255i64)
+  geis filled_dst == 256i64
+
+  // Fill 4x4 sprite with ~50% translucent red rgba(200, 40, 80, 128)
+  let filled_src: i64 = fb_fill_rect_tether(src, 4i64, 4i64, 0i64, 0i64, 4i64, 4i64, 200i64, 40i64, 80i64, 128i64)
+  geis filled_src == 16i64
+
+  // Blit sprite at (6, 6) via nested tether + v4f32 SIMD alpha blending
+  let blitted: i64 = fb_blit_alpha_tether(dst, 16i64, 16i64, src, 4i64, 4i64, 6i64, 6i64)
+  geis blitted == 16i64
+
+  // Unblitted corner stays exact 0x143CDCFF
+  let corner: u64 = fb_read_pixel_rgba(dst, 16i64, 0i64, 0i64)
+  geis corner == 0x143CDCFFu64
+
+  // Blended pixel at (7, 7): a = 128/255 = 0.5019608
+  // r = round(200*a + 20*(1-a)) = 110, g = round(40*a + 60*(1-a)) = 50, b = round(80*a + 220*(1-a)) = 150, a = 255
+  let blended_px: u64 = fb_read_pixel_rgba(dst, 16i64, 7i64, 7i64)
+  let br: u64 = (blended_px >> 24u64) & 255u64
+  let bg: u64 = (blended_px >> 16u64) & 255u64
+  let bb: u64 = (blended_px >> 8u64) & 255u64
+  let ba: u64 = blended_px & 255u64
+  geis br == 110u64 && bg == 50u64 && bb == 150u64 && ba == 255u64
+
+  // Deterministic counted-loop tethered FNV-1a framebuffer digest
+  let h1: u64 = fb_fnv1a_hash(dst)
+  let h2: u64 = fb_fnv1a_hash(dst)
+  geis h1 != 0u64 && h1 == h2
+
+  r6_free(src)
+  r6_free(dst)
+  log_msg("PASS [3/5] nested tether/ptr_* RGBA framebuffer fill, v4f32 SIMD alpha blit & FNV-1a hash")
+  return 0i64
+}
+
+fn add_elem(doc: Handle, parent: i64, disp: Display, tag: str, w: f64, h: f64) -> DomRes {
+  let res: DomRes = dom_create_and_append(doc, parent, NodeKind::Element, disp, tag, w, h)
+  r6_free(tag)
+  return res
+}
+
+fn set_elem_id(doc: Handle, nid: i64, id_s: str) -> DomRes {
+  let res: DomRes = dom_set_id(doc, nid, id_s)
+  r6_free(id_s)
+  return res
+}
+
+fn test_dom_tree_and_layout() -> i64 {
+  // Start with initial_cap = 8 so adding >8 nodes exercises dynamic r6_realloc growth!
+  let doc: Handle = dom_new(1280.0, 720.0, 8i64)
+
+  let body_id: i64 = unwrap_dom(add_elem(doc, 0i64, Display::Block, "body", 1280.0, 0.0))
+  let header_id: i64 = unwrap_dom(add_elem(doc, body_id, Display::Block, "header", 0.0, 64.0))
+  let hidden_id: i64 = unwrap_dom(add_elem(doc, body_id, Display::None, "div", 0.0, 999.0))
+  let toolbar_id: i64 = unwrap_dom(add_elem(doc, body_id, Display::Flex, "div", 0.0, 48.0))
+  let btn_a: i64 = unwrap_dom(add_elem(doc, toolbar_id, Display::InlineBlock, "button", 120.0, 40.0))
+  let btn_b: i64 = unwrap_dom(add_elem(doc, toolbar_id, Display::InlineBlock, "button", 120.0, 40.0))
+  let footer_id: i64 = unwrap_dom(add_elem(doc, body_id, Display::Block, "footer", 0.0, 32.0))
+
+  // Add text & comment nodes and verify appending a child under Text fails via DomRes::Err(2)
+  let t_tag: str = "#text"
+  let text_id: i64 = unwrap_dom(dom_create_and_append(doc, header_id, NodeKind::Text, Display::Inline, t_tag, 80.0, 16.0))
+  r6_free(t_tag)
+  let c_tag: str = "#comment"
+  let comment_id: i64 = unwrap_dom(dom_create_and_append(doc, body_id, NodeKind::Comment, Display::None, c_tag, 0.0, 0.0))
+  r6_free(c_tag)
+  geis text_id > 0i64 && comment_id > 0i64
+
+  let bad_tag: str = "span"
+  let bad_append: DomRes = dom_create_and_append(doc, text_id, NodeKind::Element, Display::Inline, bad_tag, 10.0, 10.0)
+  r6_free(bad_tag)
+  geis unwrap_dom_err(bad_append) == 2i64
+
+  // ID indexing & lookup
+  geis unwrap_dom(set_elem_id(doc, header_id, "site-header")) == header_id
+  geis unwrap_dom(set_elem_id(doc, btn_a, "btn-primary")) == btn_a
+  geis unwrap_dom(set_elem_id(doc, btn_b, "btn-secondary")) == btn_b
+
+  let q_hit: str = "btn-primary"
+  geis unwrap_dom(dom_find_by_id(doc, q_hit)) == btn_a
+  r6_free(q_hit)
+
+  let q_miss: str = "missing-id"
+  geis unwrap_dom_err(dom_find_by_id(doc, q_miss)) == 404i64
+  r6_free(q_miss)
+
+  let q_btn: str = "BUTTON"
+  geis dom_count_by_tag(doc, q_btn) == 2i64
+  r6_free(q_btn)
+
+  // Block + Flex layout pass on body (width 1000px, pad_h 20px => inner width 960px, flex_gap 20px)
+  let flow_h: f64 = dom_layout_block_flow(doc, body_id, 0.0, 0.0, 1000.0, 20.0, 20.0)
+  // header (64) + hidden (0) + toolbar (48) + footer (32) + comment (0) = 144.0
+  geis flow_h == 144.0
+
+  let hr: Rect = dom_get_rect(doc, header_id)
+  geis hr.x == 20.0 && hr.y == 0.0 && hr.w == 960.0 && hr.h == 64.0
+
+  let hid_r: Rect = dom_get_rect(doc, hidden_id)
+  geis hid_r.w == 0.0 && hid_r.h == 0.0
+
+  let tr: Rect = dom_get_rect(doc, toolbar_id)
+  geis tr.x == 20.0 && tr.y == 64.0 && tr.w == 960.0 && tr.h == 48.0
+
+  // Two flex buttons inside toolbar (x=20..980, w=960, gap=20 => each w=470: [20..490], [510..980])
+  let ba_r: Rect = dom_get_rect(doc, btn_a)
+  let bb_r: Rect = dom_get_rect(doc, btn_b)
+  geis ba_r.x == 20.0 && ba_r.y == 64.0 && ba_r.w == 470.0 && ba_r.h == 40.0
+  geis bb_r.x == 510.0 && bb_r.y == 64.0 && bb_r.w == 470.0 && bb_r.h == 40.0
+
+  let fr: Rect = dom_get_rect(doc, footer_id)
+  geis fr.x == 20.0 && fr.y == 112.0 && fr.w == 960.0 && fr.h == 32.0
+
+  // Hit testing (deepest laid-out Element wins)
+  geis dom_hit_test(doc, 100.0, 30.0) == header_id
+  geis dom_hit_test(doc, 100.0, 80.0) == btn_a
+  geis dom_hit_test(doc, 600.0, 80.0) == btn_b
+  geis dom_hit_test(doc, 500.0, 80.0) == toolbar_id
+  geis dom_hit_test(doc, 100.0, 125.0) == footer_id
+  geis dom_hit_test(doc, 100.0, 500.0) == -1i64
+
+  // Verify 7-field mixed NodeMetrics (sret ABI across .rmi)
+  let m: NodeMetrics = dom_get_metrics(doc, toolbar_id)
+  geis m.kind_tag == 1i64
+  geis m.parent_id == body_id
+  geis m.first_child == btn_a
+  geis m.next_sibling == footer_id
+  geis m.display_tag == 4i64
+  geis m.intrinsic_h == 48.0
+
+  dom_free(doc)
+
+  // Dynamic r6_realloc growth & generational handle reuse stress (20 cycles x 32 nodes)
+  let mut iter: i64 = 0i64
+  while iter < 20i64 {
+    let sd: Handle = dom_new(800.0, 600.0, 8i64)
+    let sb: i64 = unwrap_dom(add_elem(sd, 0i64, Display::Block, "section", 800.0, 0.0))
+    let mut k: i64 = 0i64
+    while k < 32i64 {
+      let item_id: i64 = unwrap_dom(add_elem(sd, sb, Display::Block, "p", 0.0, 10.0))
+      geis item_id == k + 2i64
+      k = k + 1i64
+    }
+    let sh: f64 = dom_layout_block_flow(sd, sb, 0.0, 0.0, 800.0, 0.0, 0.0)
+    geis sh == 320.0
+    let last_r: Rect = dom_get_rect(sd, 33i64)
+    geis last_r.y == 310.0 && last_r.h == 10.0
+    dom_free(sd)
+    iter = iter + 1i64
+  }
+
+  log_msg("PASS [4/5] typed Stage-6c DOM tree, NodeKind match, ? errors, block/flex layout, hit-test, sret metrics & 32-node realloc stress")
+  return 0i64
+}
+
+fn main() -> i64 {
+  test_f64_engine()
+  test_layout_and_simd_color()
+  test_tether_pixel_blit()
+  test_dom_tree_and_layout()
+
+  // Final zero-leak vheap verification!
+  let live_h: u64 = r6_vheap_live_handles()
+  let live_b: u64 = r6_vheap_live_bytes()
+  geis live_h == 0u64
+  geis live_b == 0u64
+
+  log_msg("PASS [5/5] zero vheap leaks (live_handles=0, live_bytes=0)")
+  log_msg("ALL FOLIO RUNELLE 2.0 STAGE-6C TESTS PASSED.")
+  return 0i64
+}

@@ -1,0 +1,330 @@
+// Folio Runelle 2.0 Stage-6c: CSS Box-Model Layout, v4f32 SIMD Color Blending & Tethered Pixel Blit
+// Imports folio_f64 via .rmi separate compilation. Zero Stage-4 runtime dependencies.
+module folio_layout
+import folio_f64
+
+extern fn r6_alloc(bytes: u64) -> Handle
+
+// 4-field box-model geometry (Vec4 shape -> Stage-6c hidden-sret return ABI across .rmi).
+export struct Rect {
+  x: f64,
+  y: f64,
+  w: f64,
+  h: f64,
+}
+
+// 4-field box edges (padding / margin / border insets -> hidden-sret ABI).
+export struct Edges {
+  top: f64,
+  right: f64,
+  bottom: f64,
+  left: f64,
+}
+
+// 4-channel normalized [0.0..1.0] RGBA color (Vec4 f32 -> hidden-sret ABI).
+export struct ColorRgba {
+  r: f32,
+  g: f32,
+  b: f32,
+  a: f32,
+}
+
+// CSS display property modeled as a native Stage-6c enum with exhaustive match.
+export enum Display {
+  None,
+  Block,
+  Inline,
+  InlineBlock,
+  Flex,
+  Grid,
+  Table,
+}
+
+export fn rect_make(x: f64, y: f64, w: f64, h: f64) -> Rect {
+  return Rect { x: x, y: y, w: w, h: h }
+}
+
+export fn edges_make(top: f64, right: f64, bottom: f64, left: f64) -> Edges {
+  return Edges { top: top, right: right, bottom: bottom, left: left }
+}
+
+export fn color_rgba(r: f32, g: f32, b: f32, a: f32) -> ColorRgba {
+  return ColorRgba { r: r, g: g, b: b, a: a }
+}
+
+// Compute inner content box from border box and padding edges using v2f64 SIMD.
+export fn rect_content_box(border_box: Rect, pad: Edges) -> Rect {
+  let origin: v2f64 = v2f64_make(border_box.x, border_box.y) + v2f64_make(pad.left, pad.top)
+  let inset: v2f64 = v2f64_make(pad.left + pad.right, pad.top + pad.bottom)
+  let raw_sz: v2f64 = v2f64_make(border_box.w, border_box.h) - inset
+  let cw: f64 = f64_max(0.0, v2f64_lo(raw_sz))
+  let ch: f64 = f64_max(0.0, v2f64_hi(raw_sz))
+  return Rect {
+    x: v2f64_lo(origin),
+    y: v2f64_hi(origin),
+    w: cw,
+    h: ch,
+  }
+}
+
+// CSS overflow:hidden clip intersection returning sret Rect.
+export fn rect_intersect(a: Rect, b: Rect) -> Rect {
+  let x0: f64 = f64_max(a.x, b.x)
+  let y0: f64 = f64_max(a.y, b.y)
+  let x1: f64 = f64_min(a.x + a.w, b.x + b.w)
+  let y1: f64 = f64_min(a.y + a.h, b.y + b.h)
+  if x1 <= x0 || y1 <= y0 {
+    return Rect { x: x0, y: y0, w: 0.0, h: 0.0 }
+  }
+  return Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+export fn rect_contains(r: Rect, px: f64, py: f64) -> Bool {
+  return px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h)
+}
+
+export fn rect_area(r: Rect) -> f64 {
+  if r.w <= 0.0 || r.h <= 0.0 { return 0.0 }
+  return r.w * r.h
+}
+
+export fn display_is_block_container(d: Display) -> Bool {
+  return match d {
+    Display::None => false,
+    Display::Block => true,
+    Display::Inline => false,
+    Display::InlineBlock => true,
+    Display::Flex => true,
+    Display::Grid => true,
+    Display::Table => true,
+  }
+}
+
+export fn display_participates_in_layout(d: Display) -> Bool {
+  return match d {
+    Display::None => false,
+    Display::Block => true,
+    Display::Inline => true,
+    Display::InlineBlock => true,
+    Display::Flex => true,
+    Display::Grid => true,
+    Display::Table => true,
+  }
+}
+
+export fn display_default_width(d: Display, avail_w: f64, intrinsic_w: f64) -> f64 {
+  return match d {
+    Display::None => 0.0,
+    Display::Block => avail_w,
+    Display::Inline => intrinsic_w,
+    Display::InlineBlock => f64_min(avail_w, intrinsic_w),
+    Display::Flex => avail_w,
+    Display::Grid => avail_w,
+    Display::Table => f64_min(avail_w, f64_max(intrinsic_w, avail_w)),
+  }
+}
+
+// Resolves a CSS box rect for a display mode inside available container bounds.
+export fn layout_box_for_display(d: Display, avail: Rect, intrinsic_w: f64, intrinsic_h: f64, pad_h: f64, pad_v: f64) -> Rect {
+  if !display_participates_in_layout(d) {
+    return Rect { x: avail.x, y: avail.y, w: 0.0, h: 0.0 }
+  }
+  let inner_w: f64 = f64_max(0.0, avail.w - pad_h * 2.0)
+  let box_w: f64 = display_default_width(d, inner_w, intrinsic_w)
+  let box_h: f64 = f64_max(0.0, intrinsic_h)
+  return Rect {
+    x: avail.x + pad_h,
+    y: avail.y + pad_v,
+    w: box_w,
+    h: box_h,
+  }
+}
+
+// Checked CSS Grid/Flex equal-track width calculation via '?' propagation across .rmi.
+export fn layout_calc_track_width(avail_w: f64, gap: f64, count: i64) -> NumResult {
+  if count <= 0i64 { return NumResult::Err(1.0) }
+  let total_gap: f64 = gap * f64(count - 1i64)
+  let usable: f64 = f64_max(0.0, avail_w - total_gap)
+  let track: f64 = f64_safe_div(usable, f64(count))?
+  return NumResult::Ok(track)
+}
+
+// Equal-distribution CSS Flex row item rectangle (sret Rect).
+export fn layout_flex_item_rect(container: Rect, item_idx: i64, item_count: i64, gap: f64, item_h: f64) -> Rect {
+  if item_count <= 0i64 || item_idx < 0i64 || item_idx >= item_count {
+    return Rect { x: container.x, y: container.y, w: 0.0, h: 0.0 }
+  }
+  let total_gap: f64 = gap * f64(item_count - 1i64)
+  let item_w: f64 = f64_max(0.0, container.w - total_gap) / f64(item_count)
+  let ix: f64 = container.x + f64(item_idx) * (item_w + gap)
+  return Rect { x: ix, y: container.y, w: item_w, h: item_h }
+}
+
+// Equal-column CSS Grid cell rectangle (sret Rect).
+export fn layout_grid_cell_rect(container: Rect, col: i64, row: i64, cols: i64, col_gap: f64, row_gap: f64, row_h: f64) -> Rect {
+  if cols <= 0i64 || col < 0i64 || col >= cols || row < 0i64 {
+    return Rect { x: container.x, y: container.y, w: 0.0, h: 0.0 }
+  }
+  let total_gap: f64 = col_gap * f64(cols - 1i64)
+  let cell_w: f64 = f64_max(0.0, container.w - total_gap) / f64(cols)
+  let cx: f64 = container.x + f64(col) * (cell_w + col_gap)
+  let cy: f64 = container.y + f64(row) * (row_h + row_gap)
+  return Rect { x: cx, y: cy, w: cell_w, h: row_h }
+}
+
+// 128-bit v4f32 SIMD Porter-Duff source-over RGBA blending (all 4 channels in parallel).
+export fn color_blend_over_simd(src: ColorRgba, dst: ColorRgba) -> ColorRgba {
+  let sv: v4f32 = v4f32_make(src.r, src.g, src.b, 1.0f32)
+  let dv: v4f32 = v4f32_make(dst.r, dst.g, dst.b, dst.a)
+  let sa: v4f32 = v4f32_splat(src.a)
+  let inv_sa: v4f32 = v4f32_splat(1.0f32 - src.a)
+  // Lanes 0..2 compute src.rgb * src.a + dst.rgb * (1 - src.a);
+  // Lane 3 computes 1.0 * src.a + dst.a * (1 - src.a) = src.a + dst.a * (1 - src.a)!
+  let out: v4f32 = sv * sa + dv * inv_sa
+  let out_r: f32 = v4f32_hsum(out * v4f32_make(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+  let out_g: f32 = v4f32_hsum(out * v4f32_make(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+  let out_b: f32 = v4f32_hsum(out * v4f32_make(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+  let out_a: f32 = v4f32_hsum(out * v4f32_make(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+  return ColorRgba { r: out_r, g: out_g, b: out_b, a: out_a }
+}
+
+// 128-bit v4f32 SIMD WCAG Rec.709 relative luminance.
+export fn color_luminance_simd(c: ColorRgba) -> f32 {
+  let cv: v4f32 = v4f32_make(c.r, c.g, c.b, c.a)
+  let weights: v4f32 = v4f32_make(0.2126f32, 0.7152f32, 0.0722f32, 0.0f32)
+  return v4f32_hsum(cv * weights)
+}
+
+// 128-bit v4f32 SIMD linear gradient interpolation between two RGBA vectors.
+export fn color_lerp_v4(c0: v4f32, c1: v4f32, t: f32) -> v4f32 {
+  let w0: v4f32 = v4f32_splat(1.0f32 - t)
+  let w1: v4f32 = v4f32_splat(t)
+  return c0 * w0 + c1 * w1
+}
+
+// Allocate an RGBA8 framebuffer on the 64-bit generational virtual heap.
+export fn fb_alloc(w: i64, h: i64) -> Handle {
+  geis w > 0i64 && h > 0i64
+  return r6_alloc(u64(w * h * 4i64))
+}
+
+fn clamp_u8_f32(v: f32) -> i64 {
+  let scaled: f64 = f64_from_f32(v) * 255.0 + 0.5
+  let iv: i64 = i64_from_f64(f64_clamp(scaled, 0.0, 255.0))
+  return iv
+}
+
+// Zero-copy tethered RGBA8 rectangle fill using inline bounds-checked ptr_set8.
+export fn fb_fill_rect_tether(fb: Handle, fb_w: i64, fb_h: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64, a: i64) -> i64 {
+  let x0: i64 = if rx < 0i64 { 0i64 } else { rx }
+  let y0: i64 = if ry < 0i64 { 0i64 } else { ry }
+  let x1: i64 = if rx + rw > fb_w { fb_w } else { rx + rw }
+  let y1: i64 = if ry + rh > fb_h { fb_h } else { ry + rh }
+  if x0 >= x1 || y0 >= y1 { return 0i64 }
+  let mut written: i64 = 0i64
+  tether fb as p, n {
+    let mut y: i64 = y0
+    while y < y1 {
+      let mut x: i64 = x0
+      while x < x1 {
+        let off: u64 = u64((y * fb_w + x) * 4i64)
+        ptr_set8(p, off, n, r)
+        ptr_set8(p, off + 1u64, n, g)
+        ptr_set8(p, off + 2u64, n, b)
+        ptr_set8(p, off + 3u64, n, a)
+        written = written + 1i64
+        x = x + 1i64
+      }
+      y = y + 1i64
+    }
+  }
+  return written
+}
+
+// Nested scope-tethered RGBA8 pixel blit with v4f32 SIMD source-over alpha compositing.
+export fn fb_blit_alpha_tether(dst: Handle, dw: i64, dh: i64, src: Handle, sw: i64, sh: i64, dx: i64, dy: i64) -> i64 {
+  let mut blitted: i64 = 0i64
+  let inv255: f32 = 1.0f32 / 255.0f32
+  tether dst as dp, dn {
+    tether src as sp, sn {
+      let mut sy: i64 = 0i64
+      while sy < sh {
+        let ty: i64 = dy + sy
+        if ty >= 0i64 && ty < dh {
+          let mut sx: i64 = 0i64
+          while sx < sw {
+            let tx: i64 = dx + sx
+            if tx >= 0i64 && tx < dw {
+              let soff: u64 = u64((sy * sw + sx) * 4i64)
+              let doff: u64 = u64((ty * dw + tx) * 4i64)
+              let sr_i: i64 = ptr_get8(sp, soff, sn)
+              let sg_i: i64 = ptr_get8(sp, soff + 1u64, sn)
+              let sb_i: i64 = ptr_get8(sp, soff + 2u64, sn)
+              let sa_i: i64 = ptr_get8(sp, soff + 3u64, sn)
+              if sa_i == 255i64 {
+                ptr_set8(dp, doff, dn, sr_i)
+                ptr_set8(dp, doff + 1u64, dn, sg_i)
+                ptr_set8(dp, doff + 2u64, dn, sb_i)
+                ptr_set8(dp, doff + 3u64, dn, 255i64)
+                blitted = blitted + 1i64
+              } else if sa_i > 0i64 {
+                let dr_i: i64 = ptr_get8(dp, doff, dn)
+                let dg_i: i64 = ptr_get8(dp, doff + 1u64, dn)
+                let db_i: i64 = ptr_get8(dp, doff + 2u64, dn)
+                let da_i: i64 = ptr_get8(dp, doff + 3u64, dn)
+                let sc: ColorRgba = ColorRgba {
+                  r: f32(sr_i) * inv255,
+                  g: f32(sg_i) * inv255,
+                  b: f32(sb_i) * inv255,
+                  a: f32(sa_i) * inv255,
+                }
+                let dc: ColorRgba = ColorRgba {
+                  r: f32(dr_i) * inv255,
+                  g: f32(dg_i) * inv255,
+                  b: f32(db_i) * inv255,
+                  a: f32(da_i) * inv255,
+                }
+                let bc: ColorRgba = color_blend_over_simd(sc, dc)
+                ptr_set8(dp, doff, dn, clamp_u8_f32(bc.r))
+                ptr_set8(dp, doff + 1u64, dn, clamp_u8_f32(bc.g))
+                ptr_set8(dp, doff + 2u64, dn, clamp_u8_f32(bc.b))
+                ptr_set8(dp, doff + 3u64, dn, clamp_u8_f32(bc.a))
+                blitted = blitted + 1i64
+              }
+            }
+            sx = sx + 1i64
+          }
+        }
+        sy = sy + 1i64
+      }
+    }
+  }
+  return blitted
+}
+
+// Read a single RGBA8 pixel packed as 0xRRGGBBAA via scope tether.
+export fn fb_read_pixel_rgba(fb: Handle, w: i64, x: i64, y: i64) -> u64 {
+  tether fb as p, n {
+    let off: u64 = u64((y * w + x) * 4i64)
+    let r: u64 = u64(ptr_get8(p, off, n))
+    let g: u64 = u64(ptr_get8(p, off + 1u64, n))
+    let b: u64 = u64(ptr_get8(p, off + 2u64, n))
+    let a: u64 = u64(ptr_get8(p, off + 3u64, n))
+    return (r << 24u64) | (g << 16u64) | (b << 8u64) | a
+  }
+  return 0u64
+}
+
+// Counted-loop tethered FNV-1a 64-bit pixel buffer digest (refinement elides bounds traps).
+export fn fb_fnv1a_hash(fb: Handle) -> u64 {
+  let mut h: u64 = 14695981039346656037u64
+  tether fb as p, n {
+    let mut i: u64 = 0u64
+    while i < n {
+      h = h ^ u64(ptr_get8(p, i, n))
+      h = h * 1099511628211u64
+      i = i + 1u64
+    }
+  }
+  return h
+}

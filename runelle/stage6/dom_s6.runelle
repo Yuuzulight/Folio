@@ -1,0 +1,511 @@
+// Folio Runelle 2.0 Stage-6c: Typed DOM Tree, NodeKind/Display Match, '?' Propagation & Flow Layout
+// Imports folio_f64 and folio_layout via .rmi separate compilation. Zero Stage-4 runtime dependencies.
+module folio_dom
+import folio_f64
+import folio_layout
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_realloc(h: Handle, new_bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+
+// DOM node kinds modeled as a native Stage-6c enum with exhaustive match.
+export enum NodeKind {
+  Document,
+  Element,
+  Text,
+  Comment,
+}
+
+// Checked DOM operation result for postfix '?' error propagation.
+// Err codes: 1 = invalid node id, 2 = invalid parent kind (cannot have children), 404 = not found.
+export enum DomRes {
+  Ok(i64),
+  Err(i64),
+}
+
+// 7-field mixed i64/f64 snapshot struct (exercises Stage-6c hidden-sret ABI across .rmi).
+export struct NodeMetrics {
+  kind_tag: i64,
+  parent_id: i64,
+  first_child: i64,
+  next_sibling: i64,
+  display_tag: i64,
+  intrinsic_w: f64,
+  intrinsic_h: f64,
+}
+
+const NODE_STRIDE: u64 = 16u64
+const NODE_BYTES: u64  = 128u64
+
+export fn dom_kind_to_tag(k: NodeKind) -> i64 {
+  return match k {
+    NodeKind::Document => 0i64,
+    NodeKind::Element => 1i64,
+    NodeKind::Text => 2i64,
+    NodeKind::Comment => 3i64,
+  }
+}
+
+export fn dom_tag_to_kind(tag: i64) -> NodeKind {
+  return match tag {
+    0i64 => NodeKind::Document,
+    1i64 => NodeKind::Element,
+    2i64 => NodeKind::Text,
+    _ => NodeKind::Comment,
+  }
+}
+
+export fn dom_kind_can_have_children(k: NodeKind) -> Bool {
+  return match k {
+    NodeKind::Document => true,
+    NodeKind::Element => true,
+    NodeKind::Text => false,
+    NodeKind::Comment => false,
+  }
+}
+
+export fn dom_display_to_tag(d: Display) -> i64 {
+  return match d {
+    Display::None => 0i64,
+    Display::Block => 1i64,
+    Display::Inline => 2i64,
+    Display::InlineBlock => 3i64,
+    Display::Flex => 4i64,
+    Display::Grid => 5i64,
+    Display::Table => 6i64,
+  }
+}
+
+export fn dom_tag_to_display(tag: i64) -> Display {
+  return match tag {
+    0i64 => Display::None,
+    1i64 => Display::Block,
+    2i64 => Display::Inline,
+    3i64 => Display::InlineBlock,
+    4i64 => Display::Flex,
+    5i64 => Display::Grid,
+    _ => Display::Table,
+  }
+}
+
+// ASCII case-insensitive FNV-1a 64-bit hash via scope tether (for HTML tags/ids).
+export fn dom_str_hash64(s: str) -> u64 {
+  let mut h: u64 = 14695981039346656037u64
+  tether s as p, n {
+    let mut i: u64 = 0u64
+    while i < n {
+      let mut b: i64 = ptr_get8(p, i, n)
+      if b >= 65i64 && b <= 90i64 {
+        b = b + 32i64
+      }
+      h = h ^ u64(b)
+      h = h * 1099511628211u64
+      i = i + 1u64
+    }
+  }
+  return h
+}
+
+fn doc_get_nodes(doc: Handle) -> Handle {
+  tether doc as dp, dn {
+    let raw: i64 = ptr_get64(dp, 2u64, dn / 8u64)
+    return Handle(u64(raw))
+  }
+  return Handle(0u64)
+}
+
+export fn dom_node_count(doc: Handle) -> i64 {
+  tether doc as dp, dn {
+    return ptr_get64(dp, 0u64, dn / 8u64)
+  }
+  return 0i64
+}
+
+// Allocate a new DOM document (header handle + flat 128-byte-per-node buffer) with root Document at id 0.
+export fn dom_new(viewport_w: f64, viewport_h: f64, initial_cap: i64) -> Handle {
+  let cap: i64 = if initial_cap < 8i64 { 8i64 } else { initial_cap }
+  let doc: Handle = r6_alloc(40u64)
+  let nodes: Handle = r6_alloc(u64(cap) * NODE_BYTES)
+  tether doc as dp, dn {
+    let words: u64 = dn / 8u64
+    ptr_set64(dp, 0u64, words, 1i64)
+    ptr_set64(dp, 1u64, words, cap)
+    ptr_set64(dp, 2u64, words, i64(u64(nodes)))
+    ptr_setf64(dp, 3u64, words, viewport_w)
+    ptr_setf64(dp, 4u64, words, viewport_h)
+  }
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    ptr_set64(np, 0u64, nw, dom_kind_to_tag(NodeKind::Document))
+    ptr_set64(np, 1u64, nw, -1i64)
+    ptr_set64(np, 2u64, nw, -1i64)
+    ptr_set64(np, 3u64, nw, -1i64)
+    ptr_set64(np, 4u64, nw, -1i64)
+    ptr_set64(np, 5u64, nw, dom_display_to_tag(Display::Block))
+    ptr_set64(np, 6u64, nw, 0i64)
+    ptr_set64(np, 7u64, nw, 0i64)
+    ptr_set64(np, 8u64, nw, 0i64)
+    ptr_set64(np, 9u64, nw, 0i64)
+    ptr_setf64(np, 10u64, nw, viewport_w)
+    ptr_setf64(np, 11u64, nw, viewport_h)
+    ptr_setf64(np, 12u64, nw, 0.0)
+    ptr_setf64(np, 13u64, nw, 0.0)
+    ptr_setf64(np, 14u64, nw, viewport_w)
+    ptr_setf64(np, 15u64, nw, viewport_h)
+  }
+  return doc
+}
+
+export fn dom_free(doc: Handle) -> i64 {
+  let nodes: Handle = doc_get_nodes(doc)
+  r6_free(nodes)
+  r6_free(doc)
+  return 0i64
+}
+
+export fn dom_create_node(doc: Handle, kind: NodeKind, disp: Display, tag: str, intrinsic_w: f64, intrinsic_h: f64) -> DomRes {
+  let mut cnt: i64 = 0i64
+  let mut cap: i64 = 0i64
+  let mut nodes_raw: i64 = 0i64
+  tether doc as dp, dn {
+    let words: u64 = dn / 8u64
+    cnt = ptr_get64(dp, 0u64, words)
+    cap = ptr_get64(dp, 1u64, words)
+    nodes_raw = ptr_get64(dp, 2u64, words)
+  }
+  let mut nodes: Handle = Handle(u64(nodes_raw))
+  if cnt >= cap {
+    let new_cap: i64 = cap * 2i64
+    nodes = r6_realloc(nodes, u64(new_cap) * NODE_BYTES)
+    cap = new_cap
+  }
+  let thash: u64 = dom_str_hash64(tag)
+  let base: u64 = u64(cnt) * NODE_STRIDE
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    ptr_set64(np, base + 0u64, nw, dom_kind_to_tag(kind))
+    ptr_set64(np, base + 1u64, nw, -1i64)
+    ptr_set64(np, base + 2u64, nw, -1i64)
+    ptr_set64(np, base + 3u64, nw, -1i64)
+    ptr_set64(np, base + 4u64, nw, -1i64)
+    ptr_set64(np, base + 5u64, nw, dom_display_to_tag(disp))
+    ptr_set64(np, base + 6u64, nw, i64(thash))
+    ptr_set64(np, base + 7u64, nw, 0i64)
+    ptr_set64(np, base + 8u64, nw, 0i64)
+    ptr_set64(np, base + 9u64, nw, 0i64)
+    ptr_setf64(np, base + 10u64, nw, intrinsic_w)
+    ptr_setf64(np, base + 11u64, nw, intrinsic_h)
+    ptr_setf64(np, base + 12u64, nw, 0.0)
+    ptr_setf64(np, base + 13u64, nw, 0.0)
+    ptr_setf64(np, base + 14u64, nw, 0.0)
+    ptr_setf64(np, base + 15u64, nw, 0.0)
+  }
+  tether doc as dp, dn {
+    let words: u64 = dn / 8u64
+    ptr_set64(dp, 0u64, words, cnt + 1i64)
+    ptr_set64(dp, 1u64, words, cap)
+    ptr_set64(dp, 2u64, words, i64(u64(nodes)))
+  }
+  return DomRes::Ok(cnt)
+}
+
+export fn dom_append_child(doc: Handle, parent_id: i64, child_id: i64) -> DomRes {
+  let cnt: i64 = dom_node_count(doc)
+  if parent_id < 0i64 || parent_id >= cnt || child_id <= 0i64 || child_id >= cnt || parent_id == child_id {
+    return DomRes::Err(1i64)
+  }
+  let nodes: Handle = doc_get_nodes(doc)
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let pb: u64 = u64(parent_id) * NODE_STRIDE
+    let cb: u64 = u64(child_id) * NODE_STRIDE
+    let pkind: NodeKind = dom_tag_to_kind(ptr_get64(np, pb + 0u64, nw))
+    if !dom_kind_can_have_children(pkind) {
+      return DomRes::Err(2i64)
+    }
+    let first: i64 = ptr_get64(np, pb + 2u64, nw)
+    let last: i64 = ptr_get64(np, pb + 3u64, nw)
+    let ccnt: i64 = ptr_get64(np, pb + 9u64, nw)
+    ptr_set64(np, cb + 1u64, nw, parent_id)
+    ptr_set64(np, cb + 4u64, nw, -1i64)
+    if first < 0i64 {
+      ptr_set64(np, pb + 2u64, nw, child_id)
+      ptr_set64(np, pb + 3u64, nw, child_id)
+    } else {
+      let lb: u64 = u64(last) * NODE_STRIDE
+      ptr_set64(np, lb + 4u64, nw, child_id)
+      ptr_set64(np, pb + 3u64, nw, child_id)
+    }
+    ptr_set64(np, pb + 9u64, nw, ccnt + 1i64)
+  }
+  return DomRes::Ok(child_id)
+}
+
+// Create and attach a node using postfix '?' propagation across DomRes.
+export fn dom_create_and_append(doc: Handle, parent_id: i64, kind: NodeKind, disp: Display, tag: str, w: f64, h: f64) -> DomRes {
+  let nid: i64 = dom_create_node(doc, kind, disp, tag, w, h)?
+  let attached: i64 = dom_append_child(doc, parent_id, nid)?
+  return DomRes::Ok(attached)
+}
+
+export fn dom_set_id(doc: Handle, nid: i64, id_str: str) -> DomRes {
+  let cnt: i64 = dom_node_count(doc)
+  if nid < 0i64 || nid >= cnt { return DomRes::Err(1i64) }
+  let ih: u64 = dom_str_hash64(id_str)
+  let nodes: Handle = doc_get_nodes(doc)
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let base: u64 = u64(nid) * NODE_STRIDE
+    ptr_set64(np, base + 7u64, nw, i64(ih))
+  }
+  return DomRes::Ok(nid)
+}
+
+export fn dom_find_by_id(doc: Handle, id_str: str) -> DomRes {
+  let cnt: i64 = dom_node_count(doc)
+  let target: i64 = i64(dom_str_hash64(id_str))
+  let nodes: Handle = doc_get_nodes(doc)
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let mut i: i64 = 1i64
+    while i < cnt {
+      let base: u64 = u64(i) * NODE_STRIDE
+      if ptr_get64(np, base + 7u64, nw) == target {
+        return DomRes::Ok(i)
+      }
+      i = i + 1i64
+    }
+  }
+  return DomRes::Err(404i64)
+}
+
+export fn dom_count_by_tag(doc: Handle, tag: str) -> i64 {
+  let cnt: i64 = dom_node_count(doc)
+  let target: i64 = i64(dom_str_hash64(tag))
+  let nodes: Handle = doc_get_nodes(doc)
+  let mut hits: i64 = 0i64
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let mut i: i64 = 1i64
+    while i < cnt {
+      let base: u64 = u64(i) * NODE_STRIDE
+      let kind: NodeKind = dom_tag_to_kind(ptr_get64(np, base + 0u64, nw))
+      let is_elem: Bool = match kind {
+        NodeKind::Element => true,
+        NodeKind::Document => false,
+        NodeKind::Text => false,
+        NodeKind::Comment => false,
+      }
+      if is_elem && ptr_get64(np, base + 6u64, nw) == target {
+        hits = hits + 1i64
+      }
+      i = i + 1i64
+    }
+  }
+  return hits
+}
+
+fn dom_store_rect(nodes: Handle, nid: i64, r: Rect, laid_out: i64) -> i64 {
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let base: u64 = u64(nid) * NODE_STRIDE
+    ptr_set64(np, base + 8u64, nw, laid_out)
+    ptr_setf64(np, base + 12u64, nw, r.x)
+    ptr_setf64(np, base + 13u64, nw, r.y)
+    ptr_setf64(np, base + 14u64, nw, r.w)
+    ptr_setf64(np, base + 15u64, nw, r.h)
+  }
+  return 0i64
+}
+
+fn dom_layout_flex_children(nodes: Handle, parent_id: i64, container: Rect, gap: f64) -> i64 {
+  // Count participating children first
+  let mut visible_cnt: i64 = 0i64
+  let mut cur: i64 = -1i64
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    cur = ptr_get64(np, u64(parent_id) * NODE_STRIDE + 2u64, nw)
+    let mut scan: i64 = cur
+    while scan >= 0i64 {
+      let sb: u64 = u64(scan) * NODE_STRIDE
+      let disp: Display = dom_tag_to_display(ptr_get64(np, sb + 5u64, nw))
+      if display_participates_in_layout(disp) {
+        visible_cnt = visible_cnt + 1i64
+      }
+      scan = ptr_get64(np, sb + 4u64, nw)
+    }
+  }
+  if visible_cnt <= 0i64 { return 0i64 }
+  let mut idx: i64 = 0i64
+  while cur >= 0i64 {
+    let mut next_sib: i64 = -1i64
+    let mut dtag: i64 = 0i64
+    let mut ih: f64 = 0.0
+    tether nodes as np, nn {
+      let nw: u64 = nn / 8u64
+      let cb: u64 = u64(cur) * NODE_STRIDE
+      dtag = ptr_get64(np, cb + 5u64, nw)
+      ih = ptr_getf64(np, cb + 11u64, nw)
+      next_sib = ptr_get64(np, cb + 4u64, nw)
+    }
+    let disp: Display = dom_tag_to_display(dtag)
+    if display_participates_in_layout(disp) {
+      let item_h: f64 = if ih > 0.0 { ih } else { container.h }
+      let ir: Rect = layout_flex_item_rect(container, idx, visible_cnt, gap, item_h)
+      dom_store_rect(nodes, cur, ir, 1i64)
+      idx = idx + 1i64
+    } else {
+      dom_store_rect(nodes, cur, rect_make(0.0, 0.0, 0.0, 0.0), 0i64)
+    }
+    cur = next_sib
+  }
+  return visible_cnt
+}
+
+// Compute CSS Block & Flex row layout over children of root_id, storing native f64 Rects.
+export fn dom_layout_block_flow(doc: Handle, root_id: i64, avail_x: f64, avail_y: f64, avail_w: f64, pad_h: f64, flex_gap: f64) -> f64 {
+  let cnt: i64 = dom_node_count(doc)
+  if root_id < 0i64 || root_id >= cnt { return 0.0 }
+  let nodes: Handle = doc_get_nodes(doc)
+  let mut cur: i64 = -1i64
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    cur = ptr_get64(np, u64(root_id) * NODE_STRIDE + 2u64, nw)
+  }
+  let mut cur_y: f64 = avail_y
+  while cur >= 0i64 {
+    let mut ktag: i64 = 0i64
+    let mut dtag: i64 = 0i64
+    let mut iw: f64 = 0.0
+    let mut ih: f64 = 0.0
+    let mut next_sib: i64 = -1i64
+    tether nodes as np, nn {
+      let nw: u64 = nn / 8u64
+      let cb: u64 = u64(cur) * NODE_STRIDE
+      ktag = ptr_get64(np, cb + 0u64, nw)
+      dtag = ptr_get64(np, cb + 5u64, nw)
+      iw = ptr_getf64(np, cb + 10u64, nw)
+      ih = ptr_getf64(np, cb + 11u64, nw)
+      next_sib = ptr_get64(np, cb + 4u64, nw)
+    }
+    let kind: NodeKind = dom_tag_to_kind(ktag)
+    let disp: Display = dom_tag_to_display(dtag)
+    let is_visual: Bool = match kind {
+      NodeKind::Document => true,
+      NodeKind::Element => display_participates_in_layout(disp),
+      NodeKind::Text => true,
+      NodeKind::Comment => false,
+    }
+    if is_visual {
+      let avail: Rect = rect_make(avail_x, cur_y, avail_w, ih)
+      let box_r: Rect = layout_box_for_display(disp, avail, iw, ih, pad_h, 0.0)
+      dom_store_rect(nodes, cur, box_r, 1i64)
+      let is_flex: Bool = match disp {
+        Display::Flex => true,
+        Display::None => false,
+        Display::Block => false,
+        Display::Inline => false,
+        Display::InlineBlock => false,
+        Display::Grid => false,
+        Display::Table => false,
+      }
+      if is_flex {
+        dom_layout_flex_children(nodes, cur, box_r, flex_gap)
+      }
+      cur_y = cur_y + box_r.h
+    } else {
+      dom_store_rect(nodes, cur, rect_make(0.0, 0.0, 0.0, 0.0), 0i64)
+    }
+    cur = next_sib
+  }
+  dom_store_rect(nodes, root_id, rect_make(avail_x, avail_y, avail_w, cur_y - avail_y), 1i64)
+  return cur_y - avail_y
+}
+
+// Read computed layout Rect for node nid (hidden-sret ABI across .rmi).
+export fn dom_get_rect(doc: Handle, nid: i64) -> Rect {
+  let cnt: i64 = dom_node_count(doc)
+  if nid < 0i64 || nid >= cnt { return rect_make(0.0, 0.0, 0.0, 0.0) }
+  let nodes: Handle = doc_get_nodes(doc)
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let base: u64 = u64(nid) * NODE_STRIDE
+    let rx: f64 = ptr_getf64(np, base + 12u64, nw)
+    let ry: f64 = ptr_getf64(np, base + 13u64, nw)
+    let rw: f64 = ptr_getf64(np, base + 14u64, nw)
+    let rh: f64 = ptr_getf64(np, base + 15u64, nw)
+    return Rect { x: rx, y: ry, w: rw, h: rh }
+  }
+  return rect_make(0.0, 0.0, 0.0, 0.0)
+}
+
+// Return 7-field mixed NodeMetrics snapshot (hidden-sret ABI across .rmi).
+export fn dom_get_metrics(doc: Handle, nid: i64) -> NodeMetrics {
+  let cnt: i64 = dom_node_count(doc)
+  if nid < 0i64 || nid >= cnt {
+    return NodeMetrics {
+      kind_tag: -1i64,
+      parent_id: -1i64,
+      first_child: -1i64,
+      next_sibling: -1i64,
+      display_tag: 0i64,
+      intrinsic_w: 0.0,
+      intrinsic_h: 0.0,
+    }
+  }
+  let nodes: Handle = doc_get_nodes(doc)
+  tether nodes as np, nn {
+    let nw: u64 = nn / 8u64
+    let base: u64 = u64(nid) * NODE_STRIDE
+    return NodeMetrics {
+      kind_tag: ptr_get64(np, base + 0u64, nw),
+      parent_id: ptr_get64(np, base + 1u64, nw),
+      first_child: ptr_get64(np, base + 2u64, nw),
+      next_sibling: ptr_get64(np, base + 4u64, nw),
+      display_tag: ptr_get64(np, base + 5u64, nw),
+      intrinsic_w: ptr_getf64(np, base + 10u64, nw),
+      intrinsic_h: ptr_getf64(np, base + 11u64, nw),
+    }
+  }
+  return NodeMetrics {
+    kind_tag: -1i64,
+    parent_id: -1i64,
+    first_child: -1i64,
+    next_sibling: -1i64,
+    display_tag: 0i64,
+    intrinsic_w: 0.0,
+    intrinsic_h: 0.0,
+  }
+}
+
+// Hit-test point (px, py) across laid-out Element nodes (topmost / deepest wins).
+export fn dom_hit_test(doc: Handle, px: f64, py: f64) -> i64 {
+  let cnt: i64 = dom_node_count(doc)
+  let nodes: Handle = doc_get_nodes(doc)
+  let mut hit: i64 = -1i64
+  let mut i: i64 = 1i64
+  while i < cnt {
+    let mut is_elem_laid: Bool = false
+    tether nodes as np, nn {
+      let nw: u64 = nn / 8u64
+      let base: u64 = u64(i) * NODE_STRIDE
+      let kind: NodeKind = dom_tag_to_kind(ptr_get64(np, base + 0u64, nw))
+      let laid: i64 = ptr_get64(np, base + 8u64, nw)
+      let is_elem: Bool = match kind {
+        NodeKind::Element => true,
+        NodeKind::Document => false,
+        NodeKind::Text => false,
+        NodeKind::Comment => false,
+      }
+      is_elem_laid = is_elem && laid != 0i64
+    }
+    if is_elem_laid {
+      let r: Rect = dom_get_rect(doc, i)
+      if rect_contains(r, px, py) {
+        hit = i
+      }
+    }
+    i = i + 1i64
+  }
+  return hit
+}
