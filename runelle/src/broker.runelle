@@ -1,0 +1,1390 @@
+// Folio Runelle 1.1.0: Full HeadlessContentBroker Protocol Server
+module broker
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+const BRK_MAX_LINE: Int = 8388608
+
+// Broker state (72 bytes = 18 words):
+//   [0]=parent_pid, [1]=net, [2]=doc (0 or owned), [3]=vm (0 or owned),
+//   [4]=cv (0 or owned Canvas2D), [5]=vp_w, [6]=vp_h, [7]=seq, [8]=frame_seq,
+//   [9]=ref_prefix_h, [10]=ref_counter, [11]=pointer_x, [12]=pointer_y,
+//   [13]=closed, [14]=last_bc_hash, [15]=sandbox_ok,
+//   [16]=shm_h (0 or open shm_ring), [17]=shm_name_h (0 or owned)
+
+//@needs heap
+fn brk_new(parent_pid: Int, allow_priv: Int, stream_events: Int) -> Int {
+  let br = r4_alloc(72)
+  r4_set32(br, 0, parent_pid)
+  r4_set32(br, 1, net_new(allow_priv, stream_events))
+  r4_set32(br, 2, 0)
+  r4_set32(br, 3, 0)
+  r4_set32(br, 4, 0)
+  r4_set32(br, 5, 1280)
+  r4_set32(br, 6, 720)
+  r4_set32(br, 7, 0)
+  r4_set32(br, 8, 0)
+  let rnd = folio_rand_hex12()
+  let pb = buf_new()
+  bp_lit(pb, "folio-")
+  bp_owned(pb, rnd)
+  bp_lit(pb, "-e")
+  r4_set32(br, 9, buf_to_str(pb))
+  buf_free(pb)
+  r4_set32(br, 10, 0)
+  r4_set32(br, 11, 0)
+  r4_set32(br, 12, 0)
+  r4_set32(br, 13, 0)
+  r4_set32(br, 14, 0)
+  r4_set32(br, 15, 0)
+  r4_set32(br, 16, 0)
+  r4_set32(br, 17, 0)
+  return br
+}
+
+//@needs heap
+fn brk_free(br: Int) -> Int {
+  if br <= 0 { return 0 }
+  folio_shm_close_cache()
+  let shm_h = r4_get32(br, 16); if shm_h > 0 { shm_close(shm_h) }
+  let shm_nm = r4_get32(br, 17); if shm_nm > 0 { r4_free(shm_nm) }
+  let vm = r4_get32(br, 3); if vm > 0 { js_free(vm) }
+  let doc = r4_get32(br, 2); if doc > 0 { dom_free(doc) }
+  let cv = r4_get32(br, 4); if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
+  net_free(r4_get32(br, 1))
+  r4_free(r4_get32(br, 9))
+  return r4_free(br)
+}
+
+//@needs heap
+fn brk_write_line(s_h: Int) -> Int {
+  let b = buf_new()
+  buf_push_str(b, s_h)
+  buf_push_byte(b, 10)
+  let out = buf_to_str(b)
+  buf_free(b)
+  folio_stdout_write(out)
+  r4_free(out)
+  return 0
+}
+
+//@needs heap
+fn brk_flush_events(br: Int) -> Int {
+  let np = r4_get32(br, 1)
+  let evs = r4_get32(np, 11)
+  let mut i = 0
+  while i < vec_len(evs) {
+    let line = vec_get(evs, i)
+    brk_write_line(line)
+    r4_free(line)
+    i = i + 1
+  }
+  vec_clear(evs)
+  return 0
+}
+
+//@needs heap
+fn brk_maybe_broadcast_frame(br: Int, force: Int) -> Int {
+  let np = r4_get32(br, 1)
+  if r4_get32(np, 9) == 0 || r4_get32(br, 13) != 0 { return 0 }
+  let cv = r4_get32(br, 4)
+  if cv <= 0 { return 0 }
+  let w = c2d_width(cv)
+  let ht = c2d_height(cv)
+  let h = folio_px_hash(c2d_pixels(cv), w, ht)
+  if force == 0 && h == r4_get32(br, 14) { return 0 }
+  r4_set32(br, 14, h)
+  let png = folio_png_encode_rgba(c2d_pixels(cv), w, ht)
+  if png <= 0 { return 0 }
+  let b64 = b64_encode(png)
+  r4_free(png)
+  let b = buf_new()
+  bp_lit(b, "{\"event\":\"Page.screencastFrame\",\"data\":\"")
+  bp_owned(b, b64)
+  bp_lit(b, "\",\"metadata\":{\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, ht)
+  bp_lit(b, ",\"sequence\":")
+  buf_push_i32(b, r4_get32(br, 8))
+  bp_lit(b, "}}")
+  let line = buf_to_str(b)
+  buf_free(b)
+  brk_write_line(line)
+  r4_free(line)
+  return 1
+}
+
+//@needs heap
+fn brk_write_err(id_node: Int, code_lit: Int, msg_h: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  if id_node > 0 { jr_write_val(b, id_node) } else { bp_lit(b, "null") }
+  bp_lit(b, ",\"ok\":false,\"error\":{\"code\":")
+  jr_write_escaped_str(b, code_lit)
+  bp_lit(b, ",\"message\":")
+  jr_write_escaped_str(b, msg_h)
+  bp_lit(b, "}}")
+  r4_free(code_lit)
+  let line = buf_to_str(b)
+  buf_free(b)
+  brk_write_line(line)
+  r4_free(line)
+  return 0
+}
+
+//@needs heap
+fn brk_write_err_lits(id_node: Int, code_lit: Int, msg_lit: Int) -> Int {
+  brk_write_err(id_node, code_lit, msg_lit)
+  r4_free(msg_lit)
+  return 0
+}
+
+//@needs heap
+fn brk_write_ok_simple(id_node: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  if id_node > 0 { jr_write_val(b, id_node) } else { bp_lit(b, "null") }
+  bp_lit(b, ",\"ok\":true}")
+  let line = buf_to_str(b)
+  buf_free(b)
+  brk_write_line(line)
+  r4_free(line)
+  return 0
+}
+
+//@needs heap
+fn brk_render_now(br: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  if doc <= 0 { return 0 }
+  let w = r4_get32(br, 5)
+  let h = r4_get32(br, 6)
+  let mut cv = r4_get32(br, 4)
+  if cv <= 0 || c2d_width(cv) != w || c2d_height(cv) != h {
+    if cv > 0 { folio_px_release(c2d_pixels(cv)); c2d_free(cv) }
+    cv = c2d_new(w, h)
+    r4_set32(br, 4, cv)
+  }
+  let items = pnt_render_doc(doc, cv)
+  r4_set32(br, 8, r4_get32(br, 8) + 1)
+  return items
+}
+
+//@needs heap
+fn brk_write_frame_resp(br: Int, id_node: Int, val_h: Int, display_items: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  let cv = r4_get32(br, 4)
+  let seq = r4_get32(br, 7) + 1
+  r4_set32(br, 7, seq)
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  if id_node > 0 { jr_write_val(b, id_node) } else { bp_lit(b, "null") }
+  bp_lit(b, ",\"ok\":true,\"url\":")
+  jr_write_escaped_str(b, r4_get32(doc, 6))
+  bp_lit(b, ",\"value\":")
+  if val_h > 0 { jr_write_escaped_str(b, val_h) } else { bp_lit(b, "\"\"") }
+  bp_lit(b, ",\"displayItems\":")
+  buf_push_i32(b, display_items)
+  bp_lit(b, ",\"canvasCommands\":")
+  buf_push_i32(b, r4_get32(doc, 14))
+  bp_lit(b, ",\"diagnostics\":[],\"sequence\":")
+  buf_push_i32(b, seq)
+  bp_lit(b, ",\"rendered\":")
+  if display_items > 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"canvasFrame\":{\"sequence\":")
+  buf_push_i32(b, r4_get32(br, 8))
+  bp_lit(b, ",\"width\":")
+  buf_push_i32(b, c2d_width(cv))
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, c2d_height(cv))
+  bp_lit(b, ",\"stride\":")
+  buf_push_i32(b, c2d_width(cv) * 4)
+  bp_lit(b, ",\"pixelProbe\":")
+  pnt_append_pixel_probe(b, cv)
+  bp_lit(b, "}}")
+  let line = buf_to_str(b)
+  buf_free(b)
+  brk_write_line(line)
+  r4_free(line)
+  return 0
+}
+
+//@needs heap
+fn brk_load_html(br: Int, id_node: Int, html_h: Int, url_h: Int) -> Int {
+  let old_vm = r4_get32(br, 3); if old_vm > 0 { js_free(old_vm) }
+  let old_doc = r4_get32(br, 2); if old_doc > 0 { dom_free(old_doc) }
+  let doc = dom_parse(html_h, url_h)
+  dom_set_ref_prefix(doc, r4_get32(br, 9))
+  r4_set32(doc, 9, r4_get32(br, 10))
+  r4_set32(br, 2, doc)
+  r4_set32(br, 7, 0)
+  let vm = js_new(doc, r4_get32(br, 1))
+  r4_set32(br, 3, vm)
+  net_load_subresources(doc, r4_get32(br, 1))
+  lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6))
+  js_run_inline_scripts(vm)
+  let items = brk_render_now(br)
+  brk_flush_events(br)
+  let empty = s_empty()
+  brk_write_frame_resp(br, id_node, empty, items)
+  r4_free(empty)
+  brk_maybe_broadcast_frame(br, 1)
+  return 0
+}
+
+//@needs heap
+fn brk_ensure_sandbox(br: Int, id_node: Int) -> Int {
+  let env_k = "FOLIO_UNSANDBOXED"
+  let val = folio_env_get(env_k)
+  r4_free(env_k)
+  if val > 0 {
+    let is_one = s_eq_lit(val, "1")
+    r4_free(val)
+    if is_one != 0 {
+      brk_write_err_lits(id_node, "sandbox_bypassed", "FOLIO_UNSANDBOXED disables the required content-process sandbox.")
+      return 0
+    }
+  }
+  if r4_get32(br, 15) == 0 {
+    folio_sandbox_harden()
+    r4_set32(br, 15, 1)
+  }
+  return 1
+}
+
+// --- Snapshot Generation (exact parity with HeadlessContentBroker.SnapshotExpression) ---
+
+//@needs heap
+fn brk_is_control(d: Int, nid: Int) -> Int {
+  let tag = dom_tag(d, nid)
+  if s_eq_ci_lit(tag, "a") != 0 { return dom_has_attr_lit(d, nid, "href") }
+  if s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "textarea") != 0 || s_eq_ci_lit(tag, "select") != 0 { return 1 }
+  let role = dom_get_attr_lit(d, nid, "role")
+  if role > 0 {
+    if s_eq_ci_lit(role, "button") != 0 || s_eq_ci_lit(role, "link") != 0 || s_eq_ci_lit(role, "checkbox") != 0 || s_eq_ci_lit(role, "radio") != 0 || s_eq_ci_lit(role, "combobox") != 0 || s_eq_ci_lit(role, "textbox") != 0 || s_eq_ci_lit(role, "option") != 0 || s_eq_ci_lit(role, "menuitem") != 0 || s_eq_ci_lit(role, "tab") != 0 { return 1 }
+  }
+  let ce = dom_get_attr_lit(d, nid, "contenteditable")
+  if ce > 0 && s_eq_ci_lit(ce, "true") != 0 { return 1 }
+  return 0
+}
+
+// Collect snapshot elements recursively (state 5 words: [0]=buf, [1]=count, [2]=truncated, [3]=ref_counter, [4]=frame_counter)
+//@needs heap
+fn brk_snap_visit(d: Int, nid: Int, ox: Int, oy: Int, frame_id: Int, pfx_h: Int, st_box: Int, text_b: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return 0 }
+  let kind = r4_get32(nd, 0)
+  if kind == NODE_DOC {
+    let body_id = r4_get32(d, 4)
+    let txt = dom_inner_text(d, if body_id >= 0 { body_id } else { 0 })
+    let tr = s_trim(txt); r4_free(txt)
+    if r4_len(tr) > 0 {
+      if buf_len(text_b) > 0 { buf_push_byte(text_b, 10) }
+      buf_push_str(text_b, tr)
+    }
+    r4_free(tr)
+  }
+  if kind == NODE_ELEM && (r4_get32(nd, 7) & NF_REMOVED) == 0 {
+    if css_is_visible(d, nid) != 0 {
+      if brk_is_control(d, nid) != 0 {
+        let cnt = r4_get32(st_box, 1)
+        if cnt >= 500 {
+          r4_set32(st_box, 2, 1)
+        } else {
+          let mut ref_h = dom_get_attr_lit(d, nid, "data-folio-ref")
+          let mut owned_ref = 0
+          if ref_h <= 0 || str_find(ref_h, pfx_h) < 0 {
+            let next = r4_get32(st_box, 3) + 1
+            r4_set32(st_box, 3, next)
+            let rb = buf_new()
+            if frame_id > 0 { bp_lit(rb, "f"); buf_push_i32(rb, frame_id); bp_lit(rb, "e-") }
+            buf_push_str(rb, pfx_h)
+            buf_push_i32(rb, next)
+            ref_h = buf_to_str(rb)
+            buf_free(rb)
+            owned_ref = 1
+            let rk = "data-folio-ref"
+            dom_set_attr(d, nid, rk, ref_h)
+            r4_free(rk)
+          }
+          let tag = r4_get32(nd, 1)
+          let is_input = s_eq_ci_lit(tag, "input")
+          let raw_ty = if is_input != 0 { dom_get_attr_lit(d, nid, "type") } else { 0 }
+          let ty_s = if is_input != 0 {
+            if raw_ty > 0 && r4_len(raw_ty) > 0 { s_lower(raw_ty) } else { "text" }
+          } else { 0 }
+          let ac = dom_get_attr_lit(d, nid, "autocomplete")
+          let is_pw = if is_input != 0 && ty_s > 0 && s_eq_lit(ty_s, "password") != 0 { 1 }
+            else if ac > 0 && (s_eq_ci_lit(ac, "current-password") != 0 || s_eq_ci_lit(ac, "new-password") != 0) { 1 }
+            else { 0 }
+          let ds_sel = "[data-sensitive=\"true\"]"
+          let sens = if is_pw != 0 || dom_closest(d, nid, ds_sel) >= 0 { 1 } else { 0 }
+          r4_free(ds_sel)
+
+          let mut name_s = dom_label_text(d, nid)
+          if r4_len(name_s) == 0 {
+            let ph = dom_get_attr_lit(d, nid, "placeholder")
+            if ph > 0 && r4_len(ph) > 0 { r4_free(name_s); name_s = s_clone(ph) }
+          }
+          if r4_len(name_s) == 0 {
+            if is_input != 0 {
+              let tt = dom_get_attr_lit(d, nid, "title")
+              if tt > 0 && r4_len(tt) > 0 { r4_free(name_s); name_s = s_clone(tt) }
+              else if sens == 0 { r4_free(name_s); name_s = dom_get_value(d, nid) }
+            } else {
+              r4_free(name_s); name_s = dom_text_content(d, nid)
+            }
+          }
+          let name_clean = s_collapse_ws(name_s); r4_free(name_s)
+          let name_cap = s_slice(name_clean, 0, 300); r4_free(name_clean)
+
+          let role_attr = dom_get_attr_lit(d, nid, "role")
+          let role_s = if role_attr > 0 && r4_len(role_attr) > 0 { s_clone(role_attr) }
+            else if s_eq_ci_lit(tag, "a") != 0 { "link" }
+            else if s_eq_ci_lit(tag, "button") != 0 { "button" }
+            else if s_eq_ci_lit(tag, "textarea") != 0 { "textbox" }
+            else if s_eq_ci_lit(tag, "select") != 0 { "combobox" }
+            else if is_input != 0 && ty_s > 0 && s_eq_lit(ty_s, "checkbox") != 0 { "checkbox" }
+            else if is_input != 0 && ty_s > 0 && s_eq_lit(ty_s, "radio") != 0 { "radio" }
+            else if is_input != 0 && ty_s > 0 && (s_eq_lit(ty_s, "submit") != 0 || s_eq_lit(ty_s, "button") != 0 || s_eq_lit(ty_s, "reset") != 0) { "button" }
+            else if is_input != 0 && ty_s > 0 && s_eq_lit(ty_s, "number") != 0 { "spinbutton" }
+            else if is_input != 0 { "input" }
+            else { "textbox" }
+
+          let eb = r4_get32(st_box, 0)
+          if cnt > 0 { buf_push_byte(eb, 44) }
+          bp_lit(eb, "{\"reference\":")
+          jr_write_escaped_str(eb, ref_h)
+          bp_lit(eb, ",\"tag\":")
+          jr_write_escaped_str(eb, tag)
+          bp_lit(eb, ",\"role\":")
+          jr_write_escaped_str(eb, role_s)
+          bp_lit(eb, ",\"name\":")
+          jr_write_escaped_str(eb, name_cap)
+          bp_lit(eb, ",\"href\":")
+          if s_eq_ci_lit(tag, "a") != 0 {
+            let hr = dom_get_attr_lit(d, nid, "href")
+            if hr > 0 {
+              let full = url_resolve_rel(r4_get32(d, 6), hr)
+              jr_write_escaped_str(eb, full)
+              r4_free(full)
+            } else { bp_lit(eb, "null") }
+          } else { bp_lit(eb, "null") }
+          bp_lit(eb, ",\"type\":")
+          if ty_s > 0 { jr_write_escaped_str(eb, ty_s) } else { bp_lit(eb, "null") }
+          bp_lit(eb, ",\"disabled\":")
+          if dom_flag_get(d, nid, NF_DISABLED) != 0 { bp_lit(eb, "true") } else { bp_lit(eb, "false") }
+
+          // Value with password/sensitive redaction
+          let is_check_radio = if is_input != 0 && ty_s > 0 && (s_eq_lit(ty_s, "checkbox") != 0 || s_eq_lit(ty_s, "radio") != 0) { 1 } else { 0 }
+          if (is_input != 0 && is_check_radio == 0) || s_eq_ci_lit(tag, "textarea") != 0 || s_eq_ci_lit(tag, "select") != 0 {
+            let rv = dom_get_value(d, nid)
+            if r4_len(rv) > 0 {
+              bp_lit(eb, ",\"value\":")
+              if sens != 0 { bp_lit(eb, "\"[redacted]\"") }
+              else {
+                let vc = s_slice(rv, 0, 500)
+                jr_write_escaped_str(eb, vc)
+                r4_free(vc)
+              }
+            }
+            r4_free(rv)
+          }
+          if is_check_radio != 0 {
+            bp_lit(eb, ",\"checked\":")
+            if dom_flag_get(d, nid, NF_CHECKED) != 0 { bp_lit(eb, "true") } else { bp_lit(eb, "false") }
+          }
+          if sens != 0 { bp_lit(eb, ",\"sensitive\":true") }
+          let bw = r4_get32(nd, 14); let bh = r4_get32(nd, 15)
+          if bw > 0 || bh > 0 {
+            bp_lit(eb, ",\"bounds\":{\"x\":"); buf_push_i32(eb, r4_get32(nd, 12) + ox)
+            bp_lit(eb, ",\"y\":"); buf_push_i32(eb, r4_get32(nd, 13) + oy)
+            bp_lit(eb, ",\"width\":"); buf_push_i32(eb, bw)
+            bp_lit(eb, ",\"height\":"); buf_push_i32(eb, bh)
+            buf_push_byte(eb, 125)
+          }
+          buf_push_byte(eb, 125)
+          r4_set32(st_box, 1, cnt + 1)
+          r4_free(name_cap); r4_free(role_s)
+          if ty_s > 0 { r4_free(ty_s) }
+          if owned_ref != 0 { r4_free(ref_h) }
+        }
+      }
+      // Recurse into child iframe document
+      if s_eq_ci_lit(r4_get32(nd, 1), "iframe") != 0 {
+        let cdoc = r4_get32(nd, 11)
+        if cdoc > 0 {
+          let nfid = r4_get32(st_box, 4) + 1
+          r4_set32(st_box, 4, nfid)
+          brk_snap_visit(cdoc, 0, ox + r4_get32(nd, 12), oy + r4_get32(nd, 13), nfid, pfx_h, st_box, text_b)
+        }
+      }
+    } else {
+      return 0
+    }
+  }
+  let ch = r4_get32(nd, 3)
+  if ch > 0 {
+    let mut i = 0
+    while i < vec_len(ch) {
+      brk_snap_visit(d, vec_get(ch, i), ox, oy, frame_id, pfx_h, st_box, text_b)
+      i = i + 1
+    }
+  }
+  return 0
+}
+
+//@needs heap
+fn brk_find_ref_any(doc: Int, ref_h: Int, out_pair: Int) -> Int {
+  let f = dom_find_by_ref(doc, ref_h)
+  if f >= 0 { r4_set32(out_pair, 0, doc); r4_set32(out_pair, 1, f); return 1 }
+  let iframes = dom_query_all_lit(doc, 0, "iframe")
+  let mut i = 0
+  while i < vec_len(iframes) {
+    let cdoc = r4_get32(dom_node(doc, vec_get(iframes, i)), 11)
+    if cdoc > 0 {
+      let cf = dom_find_by_ref(cdoc, ref_h)
+      if cf >= 0 {
+        vec_free(iframes)
+        r4_set32(out_pair, 0, cdoc); r4_set32(out_pair, 1, cf); return 1
+      }
+    }
+    i = i + 1
+  }
+  vec_free(iframes)
+  return 0
+}
+
+//@needs heap
+fn brk_handle_snapshot(br: Int, id_node: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  if doc <= 0 || r4_get32(br, 7) == 0 {
+    return brk_write_err_lits(id_node, "invalid_state", "Load a document before requesting page data.")
+  }
+  if r4_get32(doc, 10) != 0 { lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6)) }
+  let els_b = buf_new()
+  let text_b = buf_new()
+  let st_box = r4_alloc(20)
+  r4_set32(st_box, 0, els_b)
+  r4_set32(st_box, 1, 0)
+  r4_set32(st_box, 2, 0)
+  r4_set32(st_box, 3, r4_get32(br, 10))
+  r4_set32(st_box, 4, 0)
+  brk_snap_visit(doc, 0, 0, 0, 0, r4_get32(br, 9), st_box, text_b)
+  r4_set32(br, 10, r4_get32(st_box, 3))
+  let truncated = r4_get32(st_box, 2)
+  r4_free(st_box)
+
+  let full_txt = buf_to_str(text_b); buf_free(text_b)
+  let txt_trunc = if r4_len(full_txt) > 12000 { 1 } else { 0 }
+  let txt_cap = s_slice(full_txt, 0, 12000); r4_free(full_txt)
+  let els_s = buf_to_str(els_b); buf_free(els_b)
+  let seq = r4_get32(br, 7) + 1
+  r4_set32(br, 7, seq)
+
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  jr_write_val(b, id_node)
+  bp_lit(b, ",\"ok\":true,\"snapshot\":{\"url\":")
+  jr_write_escaped_str(b, r4_get32(doc, 6))
+  bp_lit(b, ",\"title\":")
+  jr_write_escaped_str(b, r4_get32(doc, 5))
+  bp_lit(b, ",\"elements\":[")
+  bp_owned(b, els_s)
+  bp_lit(b, "],\"truncated\":")
+  if truncated != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, ",\"text\":")
+  jr_write_escaped_str(b, txt_cap)
+  bp_lit(b, ",\"textTruncated\":")
+  if txt_trunc != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+  bp_lit(b, "},\"sequence\":")
+  buf_push_i32(b, seq)
+  buf_push_byte(b, 125)
+  r4_free(txt_cap)
+  let line = buf_to_str(b); buf_free(b)
+  brk_write_line(line); r4_free(line)
+  return 0
+}
+
+//@needs heap
+fn brk_parse_btn(req: Int) -> Int {
+  let bn = jr_obj_get_ci_lit(req, "button")
+  if bn > 0 && jr_kind(bn) == JR_NUM { return u_clamp(r4_get32(bn, 2), 0, 2) }
+  if bn > 0 && jr_kind(bn) == JR_STR {
+    let s = r4_get32(bn, 1)
+    if s_eq_ci_lit(s, "right") != 0 || s_eq_ci_lit(s, "secondary") != 0 { return 2 }
+    if s_eq_ci_lit(s, "middle") != 0 || s_eq_ci_lit(s, "auxiliary") != 0 { return 1 }
+  }
+  return 0
+}
+
+//@needs heap
+fn brk_dispatch_click_at(br: Int, x: Int, y: Int, btn: Int, count: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  let vm = r4_get32(br, 3)
+  if r4_get32(doc, 10) != 0 { lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6)) }
+  let hit = lay_hit_test(doc, x, y)
+  r4_set32(doc, 7, hit)
+  r4_set32(br, 11, x)
+  r4_set32(br, 12, y)
+
+  let ev_m = jv_obj(vm)
+  let pm = "pointermove"; js_dispatch_event(vm, hit, pm, ev_m); r4_free(pm)
+  let mut k = 1
+  while k <= count {
+    let ev_d = jv_obj(vm)
+    jv_obj_set_lit(ev_d, "button", jv_num(vm, btn))
+    let pd = "pointerdown"; js_dispatch_event(vm, hit, pd, ev_d); r4_free(pd)
+    let pu = "pointerup"; js_dispatch_event(vm, hit, pu, ev_d); r4_free(pu)
+    if btn == 2 {
+      let cm = "contextmenu"; js_dispatch_event(vm, hit, cm, ev_d); r4_free(cm)
+    } else if btn == 0 {
+      let ck = "click"; js_dispatch_event(vm, hit, ck, ev_d); r4_free(ck)
+      if k == 2 {
+        let dc = "dblclick"; js_dispatch_event(vm, hit, dc, ev_d); r4_free(dc)
+      }
+    }
+    k = k + 1
+  }
+  if hit > 0 && dom_is_tag(doc, hit, "input") != 0 {
+    let ty = dom_get_attr_lit(doc, hit, "type")
+    if ty > 0 && s_eq_ci_lit(ty, "checkbox") != 0 {
+      dom_flag_set(doc, hit, NF_CHECKED, if dom_flag_get(doc, hit, NF_CHECKED) == 0 { 1 } else { 0 })
+    }
+  }
+  brk_render_now(br)
+  r4_set32(br, 7, r4_get32(br, 7) + 1)
+  return 0
+}
+
+// Serialize DOM subtree for CDP DOM.getDocument (bounded depth & node count).
+//@needs heap
+fn brk_write_dom_node_cdp(b: Int, doc: Int, nid: Int, depth: Int, budget: Int) -> Int {
+  let rem = r4_get32(budget, 0)
+  if rem <= 0 { return 0 }
+  r4_set32(budget, 0, rem - 1)
+  let nd = dom_node(doc, nid)
+  if nd <= 0 { return 0 }
+  let kind = r4_get32(nd, 0)
+  let ch = r4_get32(nd, 3)
+  let nch = if ch > 0 { vec_len(ch) } else { 0 }
+  bp_lit(b, "{\"nodeId\":"); buf_push_i32(b, nid + 1)
+  bp_lit(b, ",\"backendNodeId\":"); buf_push_i32(b, nid + 1)
+  if kind == NODE_DOC {
+    bp_lit(b, ",\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"documentURL\":")
+    jr_write_escaped_str(b, r4_get32(doc, 6))
+  } else if kind == NODE_ELEM {
+    let tag = r4_get32(nd, 1)
+    let utag = s_upper(tag)
+    bp_lit(b, ",\"nodeType\":1,\"nodeName\":"); jr_write_escaped_str(b, utag)
+    r4_free(utag)
+    bp_lit(b, ",\"localName\":"); jr_write_escaped_str(b, tag)
+    bp_lit(b, ",\"nodeValue\":\"\"")
+  } else {
+    bp_lit(b, ",\"nodeType\":3,\"nodeName\":\"#text\",\"localName\":\"\",\"nodeValue\":")
+    let tx = r4_get32(nd, 5)
+    if tx > 0 { jr_write_escaped_str(b, tx) } else { bp_lit(b, "\"\"") }
+  }
+  bp_lit(b, ",\"childNodeCount\":"); buf_push_i32(b, nch)
+  if ch > 0 && nch > 0 && depth > 0 && r4_get32(budget, 0) > 0 {
+    bp_lit(b, ",\"children\":[")
+    let mut i = 0
+    let mut wrote = 0
+    while i < nch && r4_get32(budget, 0) > 0 {
+      if wrote > 0 { buf_push_byte(b, 44) }
+      brk_write_dom_node_cdp(b, doc, vec_get(ch, i), depth - 1, budget)
+      wrote = wrote + 1
+      i = i + 1
+    }
+    buf_push_byte(b, 93)
+  }
+  buf_push_byte(b, 125)
+  return 0
+}
+
+//@needs heap
+fn brk_handle_cdp(br: Int, id_n: Int, req: Int) -> Int {
+  let doc = r4_get32(br, 2)
+  if doc <= 0 || r4_get32(br, 7) == 0 {
+    return brk_write_err_lits(id_n, "invalid_state", "Load a document before sending CDP commands.")
+  }
+  let meth = jr_obj_get_str_ci(req, "method")
+  if meth <= 0 || r4_len(meth) == 0 {
+    return brk_write_err_lits(id_n, "invalid_request", "CDP method is required.")
+  }
+  let mut params = jr_obj_get_ci_lit(req, "params")
+  if params <= 0 || jr_kind(params) != JR_OBJ {
+    params = jr_obj_get_ci_lit(req, "parameters")
+  }
+  let has_p = if params > 0 && jr_kind(params) == JR_OBJ { 1 } else { 0 }
+
+  if s_eq_ci_lit(meth, "Page.getLayoutMetrics") != 0 {
+    if r4_get32(doc, 10) != 0 { lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6)) }
+    let vpw = r4_get32(br, 5)
+    let vph = r4_get32(br, 6)
+    let cw = u_max(vpw, r4_get32(doc, 12))
+    let ch = u_max(vph, r4_get32(doc, 13))
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"contentSize\":{\"x\":0,\"y\":0,\"width\":")
+    buf_push_i32(b, cw)
+    bp_lit(b, ",\"height\":"); buf_push_i32(b, ch)
+    bp_lit(b, "},\"layoutViewport\":{\"pageX\":0,\"pageY\":0,\"clientWidth\":")
+    buf_push_i32(b, vpw)
+    bp_lit(b, ",\"clientHeight\":"); buf_push_i32(b, vph)
+    bp_lit(b, "},\"cssVisualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":0,\"pageY\":0,\"clientWidth\":")
+    buf_push_i32(b, vpw)
+    bp_lit(b, ",\"clientHeight\":"); buf_push_i32(b, vph)
+    bp_lit(b, ",\"scale\":1}}}")
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Runtime.evaluate") != 0 {
+    let expr = if has_p != 0 { jr_obj_get_str_ci(params, "expression") } else { 0 }
+    if expr <= 0 {
+      return brk_write_err_lits(id_n, "invalid_request", "Runtime.evaluate requires params.expression.")
+    }
+    let vm = r4_get32(br, 3)
+    let val = js_eval(vm, expr)
+    brk_flush_events(br)
+    if r4_get32(vm, 10) == SIG_THROW {
+      r4_free(val)
+      let em = r4_get32(vm, 9)
+      if em > 0 { brk_write_err(id_n, "Runtime", em) }
+      else { brk_write_err_lits(id_n, "Runtime", "Script evaluation failed.") }
+    } else {
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      let b = buf_new()
+      bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"result\":{\"result\":{\"type\":\"string\",\"value\":")
+      jr_write_escaped_str(b, val)
+      bp_lit(b, "}}}")
+      r4_free(val)
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+    return 0
+  }
+  if s_eq_ci_lit(meth, "DOM.getDocument") != 0 {
+    let max_depth = if has_p != 0 { u_clamp(jr_obj_get_i32_ci(params, "depth", 4), 0, 8) } else { 4 }
+    let budget = r4_alloc(4)
+    r4_set32(budget, 0, 128)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"root\":")
+    brk_write_dom_node_cdp(b, doc, 0, max_depth, budget)
+    bp_lit(b, "}}")
+    r4_free(budget)
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Page.captureScreenshot") != 0 {
+    if r4_get32(doc, 11) != 0 || r4_get32(doc, 10) != 0 { brk_render_now(br) }
+    let cv = r4_get32(br, 4)
+    let png = folio_png_encode_rgba(c2d_pixels(cv), c2d_width(cv), c2d_height(cv))
+    let b64 = b64_encode(png); r4_free(png)
+    r4_set32(br, 7, r4_get32(br, 7) + 1)
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+    bp_lit(b, ",\"ok\":true,\"result\":{\"data\":\"")
+    bp_owned(b, b64)
+    bp_lit(b, "\"}}")
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+    return 0
+  }
+  if s_eq_ci_lit(meth, "Page.navigate") != 0 {
+    let url = if has_p != 0 { jr_obj_get_str_ci(params, "url") } else { 0 }
+    if url <= 0 || r4_len(url) == 0 {
+      return brk_write_err_lits(id_n, "invalid_request", "Page.navigate requires params.url.")
+    }
+    if brk_ensure_sandbox(br, id_n) == 0 { return 0 }
+    let m_get = "GET"
+    let res = net_fetch(r4_get32(br, 1), url, m_get, 0, 0, "document")
+    r4_free(m_get)
+    brk_flush_events(br)
+    if r4_get32(res, 0) == 0 {
+      brk_write_err(id_n, s_clone(r4_get32(res, 2)), r4_get32(res, 3))
+    } else {
+      let ct = r4_get32(res, 6)
+      let body = r4_get32(res, 5)
+      let final_u = r4_get32(res, 4)
+      let html = if s_eq_ci_lit(ct, "application/json") != 0 {
+        let pb = buf_new()
+        bp_lit(pb, "<!doctype html><meta charset=\"utf-8\"><pre>")
+        buf_push_str(pb, body)
+        bp_lit(pb, "</pre>")
+        let ps = buf_to_str(pb); buf_free(pb); ps
+      } else { s_clone(body) }
+      let old_vm = r4_get32(br, 3); if old_vm > 0 { js_free(old_vm) }
+      let old_doc = r4_get32(br, 2); if old_doc > 0 { dom_free(old_doc) }
+      let ndoc = dom_parse(html, final_u)
+      r4_free(html)
+      dom_set_ref_prefix(ndoc, r4_get32(br, 9))
+      r4_set32(ndoc, 9, r4_get32(br, 10))
+      r4_set32(br, 2, ndoc)
+      r4_set32(br, 7, 1)
+      let nvm = js_new(ndoc, r4_get32(br, 1))
+      r4_set32(br, 3, nvm)
+      net_load_subresources(ndoc, r4_get32(br, 1))
+      lay_compute(ndoc, r4_get32(br, 5), r4_get32(br, 6))
+      js_run_inline_scripts(nvm)
+      brk_render_now(br)
+      brk_flush_events(br)
+      let b = buf_new()
+      bp_lit(b, "{\"id\":"); jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"result\":{\"frameId\":\"main\",\"loaderId\":\"1\"}}")
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+      brk_maybe_broadcast_frame(br, 1)
+    }
+    net_res_free(res)
+    return 0
+  }
+  return brk_write_err_lits(id_n, "unsupported", "CDP method is not supported by this Folio broker.")
+}
+
+//@needs heap
+fn brk_shm_clear(br: Int) -> Int {
+  folio_shm_close_cache()
+  let old_h = r4_get32(br, 16)
+  if old_h > 0 { shm_close(old_h); r4_set32(br, 16, 0) }
+  let old_nm = r4_get32(br, 17)
+  if old_nm > 0 { r4_free(old_nm); r4_set32(br, 17, 0) }
+  return 0
+}
+
+// Publishes raw RGBA8 pixels into a caller-created shared-memory ring segment.
+// Fast path writes directly from the native C11 framebuffer via a single memcpy;
+// unbound Canvas2D handles fall back to shm_open + shm_write_rgba.
+// Never falls back to creating an unowned segment or leaking OS paths in errors.
+//@needs heap
+fn brk_screenshot_shm(br: Int, id_n: Int, shm_name_h: Int) -> Int {
+  if r4_get32(br, 2) <= 0 || r4_get32(br, 7) == 0 {
+    return brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+  }
+  if r4_get32(r4_get32(br, 2), 11) != 0 || r4_get32(r4_get32(br, 2), 10) != 0 { brk_render_now(br) }
+  let cv = r4_get32(br, 4)
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  let px_h = c2d_pixels(cv)
+  let expected = w * h * 4
+
+  let fast_seq = folio_shm_publish_fb(shm_name_h, px_h, w, h)
+  let mut next_seq = 0
+  let mut wrote = 0
+  if fast_seq > 0 {
+    next_seq = fast_seq
+    wrote = expected
+  } else if fast_seq < 0 {
+    return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment is unavailable, too small, or invalid.")
+  } else {
+    let mut shm_h = r4_get32(br, 16)
+    let cached_nm = r4_get32(br, 17)
+    let mut reused = 0
+    if shm_h > 0 && cached_nm > 0 && str_eq(cached_nm, shm_name_h) != 0 {
+      reused = 1
+    } else {
+      brk_shm_clear(br)
+      shm_h = shm_open(shm_name_h)
+      if shm_h <= 0 {
+        return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment is unavailable or invalid.")
+      }
+      r4_set32(br, 16, shm_h)
+      r4_set32(br, 17, s_clone(shm_name_h))
+    }
+    folio_px_sync_r4(px_h, w, h)
+    let prev = shm_seq(shm_h)
+    next_seq = if prev >= 0 && prev < 2147483647 { prev + 1 } else { 1 }
+    wrote = shm_write_rgba(shm_h, w, h, next_seq, px_h)
+    if wrote != expected && reused != 0 {
+      brk_shm_clear(br)
+      shm_h = shm_open(shm_name_h)
+      if shm_h > 0 {
+        r4_set32(br, 16, shm_h)
+        r4_set32(br, 17, s_clone(shm_name_h))
+        let prev2 = shm_seq(shm_h)
+        next_seq = if prev2 >= 0 && prev2 < 2147483647 { prev2 + 1 } else { 1 }
+        wrote = shm_write_rgba(shm_h, w, h, next_seq, px_h)
+      }
+    }
+    if wrote != expected {
+      return brk_write_err_lits(id_n, "shm_error", "Shared-memory segment capacity is insufficient or write failed.")
+    }
+  }
+  r4_set32(br, 7, r4_get32(br, 7) + 1)
+  let b = buf_new()
+  bp_lit(b, "{\"id\":")
+  jr_write_val(b, id_n)
+  bp_lit(b, ",\"ok\":true,\"shmSeq\":")
+  buf_push_i32(b, next_seq)
+  bp_lit(b, ",\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, h)
+  bp_lit(b, ",\"format\":\"rgba\",\"bytes\":")
+  buf_push_i32(b, wrote)
+  buf_push_byte(b, 125)
+  let out = buf_to_str(b); buf_free(b)
+  brk_write_line(out); r4_free(out)
+  return 0
+}
+
+// --- Dispatch Single Broker JSON Request ---
+//@needs heap
+fn brk_dispatch(br: Int, line_h: Int) -> Int {
+  let req = jr_parse(line_h)
+  if jr_is_err(req) != 0 || jr_kind(req) != JR_OBJ {
+    jr_free(req)
+    return brk_write_err_lits(0, "invalid_request", "Request JSON is malformed.")
+  }
+  let id_n = jr_obj_get_lit(req, "id")
+  if id_n <= 0 {
+    jr_free(req)
+    return brk_write_err_lits(0, "invalid_request", "id is required.")
+  }
+  let op = jr_obj_get_str_ci(req, "op")
+  if op <= 0 || r4_len(op) == 0 {
+    brk_write_err_lits(id_n, "invalid_request", "op is required.")
+    jr_free(req)
+    return 0
+  }
+  if r4_get32(br, 13) != 0 {
+    brk_write_err_lits(id_n, "invalid_state", "The broker has been closed.")
+    jr_free(req)
+    return 0
+  }
+
+  if s_eq_ci_lit(op, "cdp") != 0 {
+    brk_handle_cdp(br, id_n, req)
+  } else if s_eq_ci_lit(op, "hello") != 0 {
+    if brk_ensure_sandbox(br, id_n) != 0 {
+      let net_en = net_has_policy(r4_get32(br, 1))
+      let b = buf_new()
+      bp_lit(b, "{\"id\":")
+      jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"apiVersion\":\"v1\",\"engine\":{\"product\":\"Folio.ContentHost/native\",\"protocol\":1},\"sandboxed\":true,\"networkEnabled\":")
+      if net_en != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+      buf_push_byte(b, 125)
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+    }
+  } else if s_eq_ci_lit(op, "load") != 0 {
+    let html = jr_obj_get_str_ci(req, "html")
+    let ul = jr_obj_get_str_ci(req, "urlLabel")
+    let url_s = if ul > 0 && r4_len(ul) > 0 { ul } else { r4_alloc(0) }
+    let use_url = if r4_len(url_s) > 0 { s_clone(url_s) } else { "about:blank" }
+    if ul <= 0 || r4_len(ul) == 0 { r4_free(url_s) }
+    if html <= 0 {
+      brk_write_err_lits(id_n, "invalid_request", "html is required.")
+    } else if s_eq_ci_lit(use_url, "about:blank") == 0 && (s_starts_lit(use_url, "fixture:") == 0 || s_find_lit(use_url, "..") >= 0) {
+      brk_write_err_lits(id_n, "invalid_request", "urlLabel must be about:blank or a fixture: label.")
+    } else if brk_ensure_sandbox(br, id_n) != 0 {
+      brk_load_html(br, id_n, html, use_url)
+    }
+    r4_free(use_url)
+  } else if s_eq_ci_lit(op, "navigate") != 0 {
+    let url = jr_obj_get_str_ci(req, "url")
+    if url <= 0 || r4_len(url) == 0 {
+      brk_write_err_lits(id_n, "invalid_request", "url is required.")
+    } else if brk_ensure_sandbox(br, id_n) != 0 {
+      let meth = "GET"
+      let res = net_fetch(r4_get32(br, 1), url, meth, 0, 0, "document")
+      r4_free(meth)
+      brk_flush_events(br)
+      if r4_get32(res, 0) == 0 {
+        brk_write_err(id_n, s_clone(r4_get32(res, 2)), r4_get32(res, 3))
+      } else {
+        let ct = r4_get32(res, 6)
+        let body = r4_get32(res, 5)
+        let final_u = r4_get32(res, 4)
+        let html = if s_eq_ci_lit(ct, "application/json") != 0 {
+          let pb = buf_new()
+          bp_lit(pb, "<!doctype html><meta charset=\"utf-8\"><pre>")
+          buf_push_str(pb, body)
+          bp_lit(pb, "</pre>")
+          let ps = buf_to_str(pb); buf_free(pb); ps
+        } else { s_clone(body) }
+        brk_load_html(br, id_n, html, final_u)
+        r4_free(html)
+      }
+      net_res_free(res)
+    }
+  } else if s_eq_ci_lit(op, "snapshot") != 0 {
+    brk_handle_snapshot(br, id_n)
+  } else if s_eq_ci_lit(op, "screenshot") != 0 {
+    let shm_n = jr_obj_get_ci_lit(req, "shmName")
+    if shm_n > 0 && jr_kind(shm_n) != JR_NULL {
+      if jr_kind(shm_n) != JR_STR || r4_len(r4_get32(shm_n, 1)) == 0 {
+        brk_write_err_lits(id_n, "invalid_request", "shmName must be a non-empty string.")
+      } else {
+        brk_screenshot_shm(br, id_n, r4_get32(shm_n, 1))
+      }
+    } else if r4_get32(br, 2) <= 0 || r4_get32(br, 7) == 0 {
+      brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+    } else {
+      if r4_get32(r4_get32(br, 2), 11) != 0 || r4_get32(r4_get32(br, 2), 10) != 0 { brk_render_now(br) }
+      let cv = r4_get32(br, 4)
+      let w = c2d_width(cv); let h = c2d_height(cv)
+      let png = folio_png_encode_rgba(c2d_pixels(cv), w, h)
+      let b64 = b64_encode(png); r4_free(png)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      let b = buf_new()
+      bp_lit(b, "{\"id\":")
+      jr_write_val(b, id_n)
+      bp_lit(b, ",\"ok\":true,\"mimeType\":\"image/png\",\"width\":")
+      buf_push_i32(b, w)
+      bp_lit(b, ",\"height\":")
+      buf_push_i32(b, h)
+      bp_lit(b, ",\"sequence\":")
+      buf_push_i32(b, r4_get32(br, 8))
+      bp_lit(b, ",\"data\":\"")
+      bp_owned(b, b64)
+      bp_lit(b, "\"}")
+      let out = buf_to_str(b); buf_free(b)
+      brk_write_line(out); r4_free(out)
+    }
+  } else if s_eq_ci_lit(op, "evaluate") != 0 {
+    let doc = r4_get32(br, 2)
+    let expr = jr_obj_get_str_ci(req, "expression")
+    if doc <= 0 || r4_get32(br, 7) == 0 {
+      brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+    } else if expr <= 0 {
+      brk_write_err_lits(id_n, "invalid_request", "expression is required.")
+    } else {
+      let vm = r4_get32(br, 3)
+      let val = js_eval(vm, expr)
+      brk_flush_events(br)
+      if r4_get32(vm, 10) == SIG_THROW {
+        r4_free(val)
+        let em = r4_get32(vm, 9)
+        if em > 0 {
+          brk_write_err(id_n, "Runtime", em)
+        } else {
+          brk_write_err_lits(id_n, "Runtime", "Script evaluation failed.")
+        }
+      } else {
+        let items = brk_render_now(br)
+        brk_write_frame_resp(br, id_n, val, items)
+        r4_free(val)
+        brk_maybe_broadcast_frame(br, 0)
+      }
+    }
+  } else if s_eq_ci_lit(op, "click") != 0 || s_eq_ci_lit(op, "hover") != 0 {
+    let is_click = s_eq_ci_lit(op, "click")
+    let doc = r4_get32(br, 2)
+    let ref_s = jr_obj_get_str_ci(req, "reference")
+    if doc <= 0 || r4_get32(br, 7) == 0 {
+      brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+    } else if ref_s <= 0 {
+      brk_write_err_lits(id_n, "invalid_request", "reference is required.")
+    } else {
+      let pair = r4_alloc(8)
+      let found = brk_find_ref_any(doc, ref_s, pair)
+      let td = r4_get32(pair, 0); let nid = r4_get32(pair, 1)
+      r4_free(pair)
+      if found == 0 {
+        brk_write_err_lits(id_n, "Runtime", "Stale element reference; capture a new snapshot.")
+      } else if is_click != 0 && dom_flag_get(td, nid, NF_DISABLED) != 0 {
+        brk_write_err_lits(id_n, "Runtime", "Element is disabled.")
+      } else {
+        if r4_get32(td, 10) != 0 { lay_compute(td, r4_get32(br, 5), r4_get32(br, 6)) }
+        let nd = dom_node(td, nid)
+        let cx = r4_get32(nd, 12) + r4_get32(nd, 14) / 2
+        let cy = r4_get32(nd, 13) + r4_get32(nd, 15) / 2
+        if is_click != 0 {
+          let btn = brk_parse_btn(req)
+          let cnt = u_clamp(jr_obj_get_i32_ci(req, "clickCount", 1), 1, 3)
+          brk_dispatch_click_at(br, cx, cy, btn, cnt)
+        } else {
+          let vm = r4_get32(br, 3)
+          let ev = jv_obj(vm)
+          let pm = "pointermove"; js_dispatch_event(vm, nid, pm, ev); r4_free(pm)
+          r4_set32(br, 11, cx); r4_set32(br, 12, cy)
+          r4_set32(br, 7, r4_get32(br, 7) + 1)
+        }
+        brk_flush_events(br)
+        brk_write_ok_simple(id_n)
+        brk_maybe_broadcast_frame(br, 0)
+      }
+    }
+  } else if s_eq_ci_lit(op, "click-at") != 0 || s_eq_ci_lit(op, "move-at") != 0 {
+    let doc = r4_get32(br, 2)
+    if doc <= 0 || r4_get32(br, 7) == 0 {
+      brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.")
+    } else {
+      let x = jr_obj_get_i32_ci(req, "x", 0)
+      let y = jr_obj_get_i32_ci(req, "y", 0)
+      if s_eq_ci_lit(op, "click-at") != 0 {
+        let btn = brk_parse_btn(req)
+        let cnt = u_clamp(jr_obj_get_i32_ci(req, "clickCount", 1), 1, 3)
+        brk_dispatch_click_at(br, x, y, btn, cnt)
+      } else {
+        let vm = r4_get32(br, 3)
+        let hit = lay_hit_test(doc, x, y)
+        let ev = jv_obj(vm)
+        let pm = "pointermove"; js_dispatch_event(vm, hit, pm, ev); r4_free(pm)
+        r4_set32(br, 11, x); r4_set32(br, 12, y)
+        r4_set32(br, 7, r4_get32(br, 7) + 1)
+      }
+      brk_flush_events(br)
+      brk_write_ok_simple(id_n)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+  } else if s_eq_ci_lit(op, "fill") != 0 {
+    let doc = r4_get32(br, 2)
+    let ref_s = jr_obj_get_str_ci(req, "reference")
+    let val_r = jr_obj_get_str_ci(req, "value")
+    let val_s = if val_r > 0 { val_r } else { s_empty() }
+    let pair = r4_alloc(8)
+    let found = if doc > 0 && ref_s > 0 { brk_find_ref_any(doc, ref_s, pair) } else { 0 }
+    let td = r4_get32(pair, 0); let nid = r4_get32(pair, 1); r4_free(pair)
+    if found == 0 { brk_write_err_lits(id_n, "Runtime", "Stale element reference; capture a new snapshot.") }
+    else if dom_flag_get(td, nid, NF_DISABLED) != 0 { brk_write_err_lits(id_n, "Runtime", "Element is disabled.") }
+    else if dom_flag_get(td, nid, NF_READONLY) != 0 { brk_write_err_lits(id_n, "Runtime", "Element is read-only.") }
+    else {
+      r4_set32(td, 7, nid)
+      dom_set_value_raw(td, nid, val_s, 1)
+      let vm = r4_get32(br, 3)
+      let ev = jv_obj(vm)
+      let i_ev = "input"; js_dispatch_event(vm, nid, i_ev, ev); r4_free(i_ev)
+      let c_ev = "change"; js_dispatch_event(vm, nid, c_ev, ev); r4_free(c_ev)
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_flush_events(br)
+      brk_write_ok_simple(id_n)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+    if val_r <= 0 { r4_free(val_s) }
+  } else if s_eq_ci_lit(op, "select") != 0 {
+    let doc = r4_get32(br, 2)
+    let ref_s = jr_obj_get_str_ci(req, "reference")
+    let val_r = jr_obj_get_str_ci(req, "value")
+    let pair = r4_alloc(8)
+    let found = if doc > 0 && ref_s > 0 { brk_find_ref_any(doc, ref_s, pair) } else { 0 }
+    let td = r4_get32(pair, 0); let nid = r4_get32(pair, 1); r4_free(pair)
+    if found == 0 { brk_write_err_lits(id_n, "Runtime", "Stale element reference; capture a new snapshot.") }
+    else if dom_is_tag(td, nid, "select") == 0 { brk_write_err_lits(id_n, "Runtime", "Element is not a select.") }
+    else {
+      let opts = dom_query_all_lit(td, nid, "option")
+      let mut chosen = -1
+      let mut i = 0
+      while i < vec_len(opts) {
+        let oid = vec_get(opts, i)
+        let ov = dom_get_value(td, oid)
+        let ot = dom_text_content(td, oid)
+        let otr = s_trim(ot); r4_free(ot)
+        if val_r > 0 && (str_eq(ov, val_r) != 0 || str_eq(otr, val_r) != 0) {
+          chosen = oid; r4_free(ov); r4_free(otr); break
+        }
+        r4_free(ov); r4_free(otr)
+        i = i + 1
+      }
+      if chosen < 0 {
+        vec_free(opts)
+        brk_write_err_lits(id_n, "Runtime", "Option unavailable.")
+      } else {
+        i = 0
+        while i < vec_len(opts) {
+          let oid = vec_get(opts, i)
+          dom_flag_set(td, oid, NF_SELECTED, if oid == chosen { 1 } else { 0 })
+          i = i + 1
+        }
+        let cv = dom_get_value(td, chosen)
+        dom_set_value_raw(td, nid, cv, 1)
+        r4_free(cv)
+        vec_free(opts)
+        let vm = r4_get32(br, 3)
+        let ev = jv_obj(vm)
+        let i_ev = "input"; js_dispatch_event(vm, nid, i_ev, ev); r4_free(i_ev)
+        let c_ev = "change"; js_dispatch_event(vm, nid, c_ev, ev); r4_free(c_ev)
+        brk_render_now(br)
+        r4_set32(br, 7, r4_get32(br, 7) + 1)
+        brk_flush_events(br)
+        brk_write_ok_simple(id_n)
+        brk_maybe_broadcast_frame(br, 0)
+      }
+    }
+  } else if s_eq_ci_lit(op, "upload") != 0 {
+    let doc = r4_get32(br, 2)
+    let ref_s = jr_obj_get_str_ci(req, "reference")
+    let pair = r4_alloc(8)
+    let found = if doc > 0 && ref_s > 0 { brk_find_ref_any(doc, ref_s, pair) } else { 0 }
+    let td = r4_get32(pair, 0); let nid = r4_get32(pair, 1); r4_free(pair)
+    if found == 0 { brk_write_err_lits(id_n, "Runtime", "Stale element reference; capture a new snapshot.") }
+    else {
+      let fb = buf_new()
+      buf_push_byte(fb, 91)
+      let mut first_name = 0
+      let mut fc = 0
+      let paths_n = jr_obj_get_ci_lit(req, "paths")
+      if paths_n > 0 && jr_kind(paths_n) == JR_ARR {
+        let mut i = 0
+        while i < jr_arr_len(paths_n) {
+          let pn = jr_arr_get(paths_n, i)
+          if jr_kind(pn) == JR_STR {
+            let bn = s_basename(r4_get32(pn, 1))
+            if first_name == 0 { first_name = s_clone(bn) }
+            if fc > 0 { buf_push_byte(fb, 44) }
+            bp_lit(fb, "{\"name\":"); jr_write_escaped_str(fb, bn); bp_lit(fb, ",\"type\":\"application/octet-stream\"}")
+            r4_free(bn); fc = fc + 1
+          }
+          i = i + 1
+        }
+      }
+      let files_n = jr_obj_get_ci_lit(req, "files")
+      if fc == 0 && files_n > 0 && jr_kind(files_n) == JR_ARR {
+        let mut i = 0
+        while i < jr_arr_len(files_n) {
+          let fn_o = jr_arr_get(files_n, i)
+          if jr_kind(fn_o) == JR_OBJ {
+            let nm = jr_obj_get_str_ci(fn_o, "name")
+            if nm > 0 {
+              if first_name == 0 { first_name = s_clone(nm) }
+              if fc > 0 { buf_push_byte(fb, 44) }
+              bp_lit(fb, "{\"name\":"); jr_write_escaped_str(fb, nm); bp_lit(fb, ",\"type\":\"application/octet-stream\"}")
+              fc = fc + 1
+            }
+          }
+          i = i + 1
+        }
+      }
+      buf_push_byte(fb, 93)
+      let nd = dom_node(td, nid)
+      let old_fj = r4_get32(nd, 20); if old_fj > 0 { r4_free(old_fj) }
+      r4_set32(nd, 20, buf_to_str(fb)); buf_free(fb)
+      if first_name > 0 {
+        let pb = buf_new(); bp_lit(pb, "C:\\fakepath\\"); bp_owned(pb, first_name)
+        let fv = buf_to_str(pb); buf_free(pb)
+        dom_set_value_raw(td, nid, fv, 1); r4_free(fv)
+      }
+      let vm = r4_get32(br, 3); let ev = jv_obj(vm)
+      let i_ev = "input"; js_dispatch_event(vm, nid, i_ev, ev); r4_free(i_ev)
+      let c_ev = "change"; js_dispatch_event(vm, nid, c_ev, ev); r4_free(c_ev)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_write_ok_simple(id_n)
+    }
+  } else if s_eq_ci_lit(op, "press") != 0 {
+    let doc = r4_get32(br, 2)
+    let key = jr_obj_get_str_ci(req, "key")
+    if doc <= 0 || r4_get32(br, 7) == 0 { brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.") }
+    else if key <= 0 || r4_len(key) == 0 { brk_write_err_lits(id_n, "invalid_request", "key must not be empty.") }
+    else {
+      let vm = r4_get32(br, 3)
+      let target = if r4_get32(doc, 7) > 0 { r4_get32(doc, 7) } else { r4_get32(doc, 4) }
+      let ev = jv_obj(vm); jv_obj_set_lit(ev, "key", jv_str_copy(vm, key))
+      let kd = "keydown"; js_dispatch_event(vm, target, kd, ev); r4_free(kd)
+      let ku = "keyup"; js_dispatch_event(vm, target, ku, ev); r4_free(ku)
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_flush_events(br)
+      brk_write_ok_simple(id_n)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+  } else if s_eq_ci_lit(op, "type") != 0 {
+    let doc = r4_get32(br, 2)
+    let txt = jr_obj_get_str_ci(req, "text")
+    if doc <= 0 || r4_get32(br, 7) == 0 { brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.") }
+    else {
+      let target = r4_get32(doc, 7)
+      if target > 0 && txt > 0 && (dom_is_tag(doc, target, "input") != 0 || dom_is_tag(doc, target, "textarea") != 0) {
+        let cur = dom_get_value(doc, target)
+        let nv = str_concat(cur, txt); r4_free(cur)
+        dom_set_value_raw(doc, target, nv, 1); r4_free(nv)
+        let vm = r4_get32(br, 3); let ev = jv_obj(vm)
+        let i_ev = "input"; js_dispatch_event(vm, target, i_ev, ev); r4_free(i_ev)
+      }
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_flush_events(br)
+      brk_write_ok_simple(id_n)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+  } else if s_eq_ci_lit(op, "scroll") != 0 {
+    let doc = r4_get32(br, 2)
+    if doc <= 0 || r4_get32(br, 7) == 0 { brk_write_err_lits(id_n, "invalid_state", "Load a document before requesting page data.") }
+    else {
+      let sx = jr_obj_get_i32_ci(req, "x", r4_get32(br, 11))
+      let sy = jr_obj_get_i32_ci(req, "y", r4_get32(br, 12))
+      let dx = jr_obj_get_i32_ci(req, "deltaX", 0)
+      let dy = jr_obj_get_i32_ci(req, "deltaY", 0)
+      if r4_get32(doc, 10) != 0 { lay_compute(doc, r4_get32(br, 5), r4_get32(br, 6)) }
+      let sc_id = lay_find_scrollable(doc, sx, sy)
+      if sc_id > 0 {
+        let snd = dom_node(doc, sc_id)
+        let max_y = u_max(0, r4_get32(snd, 16) - r4_get32(snd, 17))
+        let ny = u_clamp(r4_get32(snd, 8) + dy, 0, max_y)
+        r4_set32(snd, 8, ny)
+        r4_set32(snd, 9, u_max(0, r4_get32(snd, 9) + dx))
+        let vm = r4_get32(br, 3); let ev = jv_obj(vm)
+        jv_obj_set_lit(ev, "deltaX", jv_num(vm, dx))
+        jv_obj_set_lit(ev, "deltaY", jv_num(vm, dy))
+        let we = "wheel"; js_dispatch_event(vm, sc_id, we, ev); r4_free(we)
+        dom_mark_dirty(doc)
+      }
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_write_ok_simple(id_n)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+  } else if s_eq_ci_lit(op, "viewport") != 0 {
+    let w = u_clamp(jr_obj_get_i32_ci(req, "width", 1280), 1, 8192)
+    let h = u_clamp(jr_obj_get_i32_ci(req, "height", 720), 1, 8192)
+    r4_set32(br, 5, w); r4_set32(br, 6, h)
+    let doc = r4_get32(br, 2)
+    if doc > 0 {
+      dom_mark_dirty(doc)
+      brk_render_now(br)
+      r4_set32(br, 7, r4_get32(br, 7) + 1)
+      brk_maybe_broadcast_frame(br, 0)
+    }
+    brk_write_ok_simple(id_n)
+  } else if s_eq_ci_lit(op, "wait-network-idle") != 0 {
+    let idle_ms = u_clamp(jr_obj_get_i32_ci(req, "idleMs", 300), 50, 10000)
+    let timeout_ms = u_clamp(jr_obj_get_i32_ci(req, "timeoutMs", 10000), 100, 30000)
+    brk_flush_events(br)
+    if timeout_ms < idle_ms {
+      brk_write_err_lits(id_n, "timeout", "Timed out waiting for network idle.")
+    } else {
+      brk_write_ok_simple(id_n)
+    }
+  } else if s_eq_ci_lit(op, "get-cookies") != 0 {
+    let np = r4_get32(br, 1)
+    let cs = r4_get32(np, 3)
+    let qu = jr_obj_get_str_ci(req, "url")
+    let doc = r4_get32(br, 2)
+    let match_u = if qu > 0 && r4_len(qu) > 0 { qu } else if doc > 0 { r4_get32(doc, 6) } else { 0 }
+    let use_filter = if match_u > 0 && (s_starts_ci_lit(match_u, "http://") != 0 || s_starts_ci_lit(match_u, "https://") != 0) { 1 } else { 0 }
+    let b = buf_new()
+    bp_lit(b, "{\"id\":"); jr_write_val(b, id_n); bp_lit(b, ",\"ok\":true,\"cookies\":[")
+    let mut wrote = 0
+    let mut i = 0
+    while i < vec_len(cs) {
+      let c = vec_get(cs, i)
+      if use_filter == 0 || net_cookie_matches(c, match_u) != 0 {
+        if wrote > 0 { buf_push_byte(b, 44) }
+        bp_lit(b, "{\"name\":"); jr_write_escaped_str(b, r4_get32(c, 0))
+        bp_lit(b, ",\"value\":"); jr_write_escaped_str(b, r4_get32(c, 1))
+        bp_lit(b, ",\"domain\":"); jr_write_escaped_str(b, r4_get32(c, 2))
+        bp_lit(b, ",\"path\":"); jr_write_escaped_str(b, r4_get32(c, 3))
+        bp_lit(b, ",\"expires\":null,\"httpOnly\":"); if r4_get32(c, 5) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+        bp_lit(b, ",\"secure\":"); if r4_get32(c, 6) != 0 { bp_lit(b, "true") } else { bp_lit(b, "false") }
+        bp_lit(b, ",\"sameSite\":"); if r4_len(r4_get32(c, 7)) > 0 { jr_write_escaped_str(b, r4_get32(c, 7)) } else { bp_lit(b, "null") }
+        buf_push_byte(b, 125)
+        wrote = wrote + 1
+      }
+      i = i + 1
+    }
+    bp_lit(b, "]}")
+    let out = buf_to_str(b); buf_free(b)
+    brk_write_line(out); r4_free(out)
+  } else if s_eq_ci_lit(op, "set-cookies") != 0 {
+    let arr = jr_obj_get_ci_lit(req, "cookies")
+    if arr <= 0 || jr_kind(arr) != JR_ARR {
+      brk_write_err_lits(id_n, "invalid_request", "cookies array is required.")
+    } else {
+      let np = r4_get32(br, 1)
+      let fb_u = jr_obj_get_str_ci(req, "url")
+      let doc = r4_get32(br, 2)
+      let def_u = if fb_u > 0 && r4_len(fb_u) > 0 { fb_u } else if doc > 0 { r4_get32(doc, 6) } else { 0 }
+      let mut i = 0
+      while i < jr_arr_len(arr) {
+        let co = jr_arr_get(arr, i)
+        if jr_kind(co) == JR_OBJ {
+          let nm = jr_obj_get_str_ci(co, "name")
+          let vl = jr_obj_get_str_ci(co, "value")
+          let dm = jr_obj_get_str_ci(co, "domain")
+          let pt = jr_obj_get_str_ci(co, "path")
+          let cu = jr_obj_get_str_ci(co, "url")
+          let use_u = if cu > 0 && r4_len(cu) > 0 { cu } else { def_u }
+          let dom_s = if dm > 0 && r4_len(dm) > 0 { s_clone(dm) } else if use_u > 0 { url_host_of(use_u) } else { s_empty() }
+          let pt_s = if pt > 0 && r4_len(pt) > 0 { s_clone(pt) } else { "/" }
+          if nm > 0 && r4_len(nm) > 0 {
+            let v_use = if vl > 0 { vl } else { s_empty() }
+            net_cookie_upsert(np, nm, v_use, dom_s, pt_s, 0, 0, 0)
+            if vl <= 0 { r4_free(v_use) }
+          }
+          r4_free(dom_s); r4_free(pt_s)
+        }
+        i = i + 1
+      }
+      brk_write_ok_simple(id_n)
+    }
+  } else if s_eq_ci_lit(op, "set-interception") != 0 {
+    net_set_interception(r4_get32(br, 1), jr_obj_get_ci_lit(req, "rules"))
+    brk_write_ok_simple(id_n)
+  } else if s_eq_ci_lit(op, "close") != 0 {
+    r4_set32(br, 13, 1)
+    brk_write_ok_simple(id_n)
+  } else {
+    brk_write_err_lits(id_n, "unsupported", "Operation is not supported by this Folio broker.")
+  }
+  jr_free(req)
+  return 0
+}
+
+// --- Main Non-Blocking Poll Loop (parent-PID watchdog + timer ticks + streaming) ---
+//@needs heap
+fn brk_run(br: Int) -> Int {
+  let rx = buf_new()
+  let mut running = 1
+  while running != 0 && r4_get32(br, 13) == 0 {
+    let ppid = r4_get32(br, 0)
+    if ppid > 0 && folio_pid_alive(ppid) == 0 { break }
+
+    // Fire any due JS timers and broadcast changed screencast frames
+    let vm = r4_get32(br, 3)
+    if vm > 0 {
+      if js_tick_timers(vm) != 0 {
+        brk_flush_events(br)
+        brk_render_now(br)
+        brk_maybe_broadcast_frame(br, 0)
+      }
+    }
+
+    let pr = folio_stdin_poll(16)
+    if pr > 0 {
+      let chunk = folio_stdin_read_nb(65536)
+      if chunk < 0 { break }
+      if chunk > 0 {
+        if buf_len(rx) + r4_len(chunk) > BRK_MAX_LINE {
+          buf_clear(rx)
+          r4_free(chunk)
+          brk_write_err_lits(0, "invalid_request", "Request exceeds the content protocol size limit.")
+        } else {
+          buf_push_str(rx, chunk)
+          r4_free(chunk)
+          let mut cont = 1
+          while cont != 0 && r4_get32(br, 13) == 0 {
+            let nl = buf_find_byte(rx, 10)
+            if nl < 0 {
+              cont = 0
+            } else {
+              let mut end = nl
+              if end > 0 && buf_byte(rx, end - 1) == 13 { end = end - 1 }
+              let data = r4_get32(rx, 0)
+              let line = s_slice(data, 0, end)
+              buf_drop_prefix(rx, nl + 1)
+              if s_is_blank(line) == 0 { brk_dispatch(br, line) }
+              r4_free(line)
+            }
+          }
+        }
+      }
+    } else if pr < 0 {
+      break
+    }
+  }
+  buf_free(rx)
+  return 0
+}

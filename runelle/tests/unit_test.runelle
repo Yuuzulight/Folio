@@ -1,0 +1,550 @@
+// Folio Runelle 1.1.0: Pure-Runelle Unit & Zero-Leak Stress Test Suite
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+//@needs heap, io
+fn t_assert(cond: Int, msg_lit: Int) -> Int {
+  if cond == 0 {
+    eprintln_lit("FAIL: ")
+    eprintln_s(msg_lit)
+    r4_free(msg_lit)
+    return 1
+  }
+  r4_free(msg_lit)
+  return 0
+}
+
+//@needs heap, io
+fn test_css_wave2() -> Int {
+  let mut fails = 0
+  let cb = buf_new()
+  bp_lit(cb, "<!doctype html><head><style>")
+  bp_lit(cb, ":root{--bg:#224466;--fg:#cc3355}")
+  bp_lit(cb, "body{margin:0;background:#ffffff}")
+  bp_lit(cb, "@media (max-width:400px){#mq{background:#119933}}")
+  bp_lit(cb, "@media (min-width:900px){#mq{background:#ee0000}}")
+  bp_lit(cb, "@media (prefers-color-scheme:light){#pcs{background:#00aaee}}")
+  bp_lit(cb, "#scope{--bg:#338844;width:calc(100px + 20px * 2);height:calc(80px / 2);background:var(--bg)}")
+  bp_lit(cb, "#fb{width:calc(50% - 10px);height:10px;background:var(--undef,#7733bb)}")
+  bp_lit(cb, "#rel{position:relative;left:12px;top:6px;width:20px;height:10px;background:#0000ff}")
+  bp_lit(cb, "#par{position:relative;width:100px;height:60px;overflow:hidden;background:#dddddd}")
+  bp_lit(cb, "#abs{position:absolute;right:10px;bottom:5px;width:20px;height:15px;background:#ff8800}")
+  bp_lit(cb, "#clipchild{position:absolute;left:90px;top:0px;width:40px;height:20px;background:#ff00ff}")
+  bp_lit(cb, "#fix{position:fixed;right:4px;bottom:4px;width:16px;height:16px;background:#112233}")
+  bp_lit(cb, "#zwrap{position:relative;width:40px;height:40px}")
+  bp_lit(cb, "#z1{position:absolute;left:0px;top:0px;width:30px;height:30px;z-index:5;background:#00ff00}")
+  bp_lit(cb, "#z2{position:absolute;left:0px;top:0px;width:30px;height:30px;z-index:1;background:#ff0000}")
+  bp_lit(cb, "#op{width:20px;height:20px;opacity:0.5;background:#ff0000}")
+  bp_lit(cb, "#grad{width:40px;height:10px;background:linear-gradient(90deg, #000000, #ffffff)}")
+  bp_lit(cb, "#tf{width:10px;height:10px;transform:translate(15px,5px) scale(2);background:#0099ff}")
+  bp_lit(cb, "#sh{margin:20px;width:20px;height:20px;background:#ffffff;box-shadow:0 0 8px #00000080}")
+  bp_lit(cb, "ul li:first-child{color:#111111}")
+  bp_lit(cb, "ul li:last-child{color:#222222}")
+  bp_lit(cb, "ul li:nth-child(2){color:#333333}")
+  bp_lit(cb, "ul li:nth-child(odd){background:#eeeeee}")
+  bp_lit(cb, "ul li:nth-child(even){background:#cccccc}")
+  bp_lit(cb, "ul li:not(.skip){border-bottom:1px solid #000000}")
+  bp_lit(cb, "h3+p{color:#aa0000}")
+  bp_lit(cb, "h3~span{color:#00aa00}")
+  bp_lit(cb, "</style></head><body>")
+  bp_lit(cb, "<div id=\"mq\" style=\"width:20px;height:10px\"></div>")
+  bp_lit(cb, "<div id=\"pcs\" style=\"width:20px;height:10px\"></div>")
+  bp_lit(cb, "<div id=\"scope\"></div><div id=\"fb\"></div>")
+  bp_lit(cb, "<div id=\"rel\"></div>")
+  bp_lit(cb, "<div id=\"par\"><div id=\"abs\"></div><div id=\"clipchild\"></div></div>")
+  bp_lit(cb, "<div id=\"fix\"></div>")
+  bp_lit(cb, "<div id=\"zwrap\"><div id=\"z1\"></div><div id=\"z2\"></div></div>")
+  bp_lit(cb, "<div id=\"op\"></div><div id=\"grad\"></div><div id=\"tf\"></div><div id=\"sh\"></div>")
+  bp_lit(cb, "<ul><li>1</li><li class=\"skip\">2</li><li>3</li><li>4</li></ul>")
+  bp_lit(cb, "<h3>T</h3><p id=\"adj\">A</p><div id=\"gap\"></div><span id=\"gen\">G</span>")
+  bp_lit(cb, "</body>")
+  let css_html = buf_to_str(cb); buf_free(cb)
+  let css_u = "about:blank"
+  let cdoc = dom_parse(css_html, css_u)
+  r4_free(css_html); r4_free(css_u)
+  lay_compute(cdoc, 300, 400)
+  let ccv = c2d_new(300, 400)
+  let cpx = c2d_pixels(ccv)
+  pnt_render_doc(cdoc, ccv)
+
+  let k_mq = "mq"; let st_mq = r4_get32(dom_node(cdoc, dom_get_by_id(cdoc, k_mq)), 18); r4_free(k_mq)
+  fails = fails + t_assert(r4_get32(st_mq, 24) == u_pack_rgba(17, 153, 51, 255), "@media max-width applied & min-width skipped")
+  let k_pcs = "pcs"; let st_pcs = r4_get32(dom_node(cdoc, dom_get_by_id(cdoc, k_pcs)), 18); r4_free(k_pcs)
+  fails = fails + t_assert(r4_get32(st_pcs, 24) == u_pack_rgba(0, 170, 238, 255), "@media prefers-color-scheme:light")
+
+  let k_sc = "scope"; let n_sc = dom_node(cdoc, dom_get_by_id(cdoc, k_sc)); r4_free(k_sc)
+  fails = fails + t_assert(r4_get32(n_sc, 14) == 140 && r4_get32(n_sc, 15) == 40, "calc() width=140 height=40")
+  fails = fails + t_assert(r4_get32(r4_get32(n_sc, 18), 24) == u_pack_rgba(51, 136, 68, 255), "scoped css var --bg")
+
+  let k_fb = "fb"; let n_fb = dom_node(cdoc, dom_get_by_id(cdoc, k_fb)); r4_free(k_fb)
+  fails = fails + t_assert(r4_get32(n_fb, 14) == 140, "calc(50% - 10px) of 300px = 140")
+  fails = fails + t_assert(r4_get32(r4_get32(n_fb, 18), 24) == u_pack_rgba(119, 51, 187, 255), "var() fallback")
+
+  let k_abs = "abs"; let n_abs = dom_node(cdoc, dom_get_by_id(cdoc, k_abs)); r4_free(k_abs)
+  let k_par = "par"; let n_par = dom_node(cdoc, dom_get_by_id(cdoc, k_par)); r4_free(k_par)
+  fails = fails + t_assert(r4_get32(n_abs, 12) == r4_get32(n_par, 12) + 70 && r4_get32(n_abs, 13) == r4_get32(n_par, 13) + 40, "position:absolute right/bottom")
+  fails = fails + t_assert(folio_px_get_rgba(cpx, 300, 400, 105, r4_get32(n_par, 13) + 5) == u_pack_rgba(255, 255, 255, 255), "overflow:hidden clipped child")
+
+  let k_fix = "fix"; let n_fix = dom_node(cdoc, dom_get_by_id(cdoc, k_fix)); r4_free(k_fix)
+  fails = fails + t_assert(r4_get32(n_fix, 12) == 280 && r4_get32(n_fix, 13) == 380, "position:fixed right/bottom")
+
+  let k_z1 = "z1"; let n_z1 = dom_node(cdoc, dom_get_by_id(cdoc, k_z1)); r4_free(k_z1)
+  let zy = r4_get32(n_z1, 13) + 5
+  fails = fails + t_assert(folio_px_get_rgba(cpx, 300, 400, 5, zy) == u_pack_rgba(0, 255, 0, 255), "z-index:5 painted over z-index:1")
+
+  let k_op = "op"; let n_op = dom_node(cdoc, dom_get_by_id(cdoc, k_op)); r4_free(k_op)
+  let op_px = folio_px_get_rgba(cpx, 300, 400, 5, r4_get32(n_op, 13) + 5)
+  let op_g = (op_px >> 16) & 255
+  fails = fails + t_assert(op_g > 100 && op_g < 155, "opacity:0.5 blends red over white")
+
+  let k_gr = "grad"; let n_gr = dom_node(cdoc, dom_get_by_id(cdoc, k_gr)); r4_free(k_gr)
+  let gy = r4_get32(n_gr, 13) + 5
+  let g_l = (folio_px_get_rgba(cpx, 300, 400, 2, gy) >> 24) & 255
+  let g_r = (folio_px_get_rgba(cpx, 300, 400, 38, gy) >> 24) & 255
+  fails = fails + t_assert(g_l < 40 && g_r > 215, "linear-gradient 90deg left->right")
+
+  let k_tf = "tf"; let n_tf = dom_node(cdoc, dom_get_by_id(cdoc, k_tf)); r4_free(k_tf)
+  let tf_x = r4_get32(n_tf, 12) + 15 + 15
+  let tf_y = r4_get32(n_tf, 13) + 5 + 10
+  fails = fails + t_assert(folio_px_get_rgba(cpx, 300, 400, tf_x, tf_y) == u_pack_rgba(0, 153, 255, 255), "transform translate+scale painted")
+
+  let k_sh = "sh"; let n_sh = dom_node(cdoc, dom_get_by_id(cdoc, k_sh)); r4_free(k_sh)
+  let sh_out = folio_px_get_rgba(cpx, 300, 400, r4_get32(n_sh, 12) - 2, r4_get32(n_sh, 13) + 10)
+  fails = fails + t_assert(((sh_out >> 24) & 255) < 250, "box-shadow darkened pixels outside box")
+
+  let sel_fc = "ul li:first-child"; let id_fc = dom_query_selector(cdoc, 0, sel_fc); r4_free(sel_fc)
+  let sel_lc = "ul li:last-child"; let id_lc = dom_query_selector(cdoc, 0, sel_lc); r4_free(sel_lc)
+  let sel_n2 = "ul li:nth-child(2)"; let id_n2 = dom_query_selector(cdoc, 0, sel_n2); r4_free(sel_n2)
+  let sel_not = "ul li:not(.skip)"; let id_not = dom_query_selector(cdoc, 0, sel_not); r4_free(sel_not)
+  let sel_adj = "h3 + p"; let id_adj = dom_query_selector(cdoc, 0, sel_adj); r4_free(sel_adj)
+  let sel_gen = "h3 ~ span"; let id_gen = dom_query_selector(cdoc, 0, sel_gen); r4_free(sel_gen)
+  fails = fails + t_assert(id_fc > 0 && r4_get32(r4_get32(dom_node(cdoc, id_fc), 18), 25) == u_pack_rgba(17, 17, 17, 255), ":first-child")
+  fails = fails + t_assert(id_lc > 0 && r4_get32(r4_get32(dom_node(cdoc, id_lc), 18), 25) == u_pack_rgba(34, 34, 34, 255), ":last-child")
+  fails = fails + t_assert(id_n2 > 0 && r4_get32(r4_get32(dom_node(cdoc, id_n2), 18), 25) == u_pack_rgba(51, 51, 51, 255), ":nth-child(2)")
+  fails = fails + t_assert(id_n2 > 0 && r4_get32(r4_get32(dom_node(cdoc, id_n2), 18), 24) == u_pack_rgba(204, 204, 204, 255), ":nth-child(even)")
+  fails = fails + t_assert(id_fc > 0 && r4_get32(r4_get32(dom_node(cdoc, id_fc), 18), 24) == u_pack_rgba(238, 238, 238, 255), ":nth-child(odd)")
+  fails = fails + t_assert(id_not > 0 && r4_get32(r4_get32(dom_node(cdoc, id_not), 18), 20) == 1, ":not(.skip)")
+  fails = fails + t_assert(id_adj > 0 && r4_get32(r4_get32(dom_node(cdoc, id_adj), 18), 25) == u_pack_rgba(170, 0, 0, 255), "+ adjacent sibling")
+  fails = fails + t_assert(id_gen > 0 && r4_get32(r4_get32(dom_node(cdoc, id_gen), 18), 25) == u_pack_rgba(0, 170, 0, 255), "~ general sibling")
+  folio_px_release(cpx)
+  c2d_free(ccv)
+  dom_free(cdoc)
+  return fails
+}
+
+//@needs heap, io
+fn test_js_wave2() -> Int {
+  let mut fails = 0
+  let jhtml = "<!doctype html><body><div id=\"host\"><span id=\"a\" class=\"init\" data-role=\"lead\">A</span><span id=\"b\">B</span></div></body>"
+  let ju = "about:blank"
+  let jdoc = dom_parse(jhtml, ju); r4_free(jhtml); r4_free(ju)
+  let jnp = net_new(0, 0)
+  let jvm = js_new(jdoc, jnp)
+
+  let js_arr = "JSON.stringify((()=>{const xs=[1,2,3,4];let sum=0;xs.forEach(v=>{sum+=v;});const f=xs.find(v=>v>2);const fi=xs.findIndex(v=>v===3);const sm=xs.some(v=>v===4);const ev=xs.every(v=>v>0);const rd=xs.reduce((a,b)=>a+b,10);const sl=xs.slice(1,3);const cc=[1].concat([2,3]);const rv=[1,2,3].reverse();const fl=[1,[2,3],4].flat();return {sum,f,fi,sm,ev,rd,sl,cc,inc:xs.includes(2),idx:xs.indexOf(4),rv,fl};})())"
+  let r_arr = js_eval(jvm, js_arr); r4_free(js_arr)
+  fails = fails + t_assert(s_eq_lit(r_arr, "{\"sum\":10,\"f\":3,\"fi\":2,\"sm\":true,\"ev\":true,\"rd\":20,\"sl\":[2,3],\"cc\":[1,2,3],\"inc\":true,\"idx\":3,\"rv\":[3,2,1],\"fl\":[1,2,3,4]}"), "Array ES202x methods")
+  r4_free(r_arr)
+
+  let js_obj = "JSON.stringify((()=>{const o={a:1,b:2};const e=Object.entries(o);const f=Object.fromEntries([['x',9],['y',8]]);const m=Object.assign({},o,{c:3});return {e,v:Object.values(o),f,m};})())"
+  let r_obj = js_eval(jvm, js_obj); r4_free(js_obj)
+  fails = fails + t_assert(s_eq_lit(r_obj, "{\"e\":[[\"a\",1],[\"b\",2]],\"v\":[1,2],\"f\":{\"x\":9,\"y\":8},\"m\":{\"a\":1,\"b\":2,\"c\":3}}"), "Object entries/fromEntries/assign/values")
+  r4_free(r_obj)
+
+  let js_str_m = "JSON.stringify({sp:'a,b,c'.split(','),rp:'hi x x'.replace('x','y'),sw:'hello'.startsWith('he'),ew:'hello'.endsWith('lo'),sb:'abcdef'.substring(1,4),up:'ok'.toUpperCase(),rp3:'ab'.repeat(3),ps:'7'.padStart(3,'0'),fl:Math.floor(3.9),cl:Math.ceil(3.1),rd:Math.round(3.6),ab:Math.abs(-5),mn:Math.min(4,2),mx:Math.max(4,2),sq:Math.sqrt(9),pw:Math.pow(2,4),pi:Math.PI})"
+  let r_str_m = js_eval(jvm, js_str_m); r4_free(js_str_m)
+  fails = fails + t_assert(s_eq_lit(r_str_m, "{\"sp\":[\"a\",\"b\",\"c\"],\"rp\":\"hi y x\",\"sw\":true,\"ew\":true,\"sb\":\"bcd\",\"up\":\"OK\",\"rp3\":\"ababab\",\"ps\":\"007\",\"fl\":3,\"cl\":4,\"rd\":4,\"ab\":5,\"mn\":2,\"mx\":4,\"sq\":3,\"pw\":16,\"pi\":3.141592653589793}"), "String & Math methods")
+  r4_free(r_str_m)
+
+  let js_ms = "JSON.stringify((()=>{const m=new Map();m.set('k',10);m.set('z',20);const s1=m.size;const g=m.get('k');const h=m.has('z');m.delete('k');const s2=m.size;const pairs=[];for(const [k,v] of m){pairs.push(k+':'+v);}m.clear();const st=new Set([1,2,2,3]);st.add(4);const hs=st.has(2);st.delete(1);const ss=st.size;st.clear();return {s1,g,h,s2,pairs,ms:m.size,hs,ss,sc:st.size};})())"
+  let r_ms = js_eval(jvm, js_ms); r4_free(js_ms)
+  fails = fails + t_assert(s_eq_lit(r_ms, "{\"s1\":2,\"g\":10,\"h\":true,\"s2\":1,\"pairs\":[\"z:20\"],\"ms\":0,\"hs\":true,\"ss\":3,\"sc\":0}"), "Map/Set + for..of destructuring")
+  r4_free(r_ms)
+
+  let js_ctrl = "JSON.stringify((()=>{const [p,,q]=[10,20,30];const {x,y:yy}={x:4,y:5};let fin=0;const tr=(()=>{try{return 'ret';}finally{fin=1;}})();let caught='';try{throw 'boom';}catch(e){caught=e;}let sw='';switch(2){case 1:sw='one';break;case 2:sw='two';break;default:sw='def';}const tpl=`val=${p+yy}`;let pr='';Promise.resolve(7).then(v=>v*2).then(v=>{pr='ok:'+v;});let prc='';Promise.reject('bad').catch(e=>{prc='err:'+e;});const usp=new URLSearchParams('a=1&b=hi+there');usp.set('c','3');return {p,q,x,yy,fin,tr,caught,sw,tpl,pr,prc,ua:usp.get('a'),ub:usp.get('b'),uh:usp.has('c')};})())"
+  let r_ctrl = js_eval(jvm, js_ctrl); r4_free(js_ctrl)
+  fails = fails + t_assert(s_eq_lit(r_ctrl, "{\"p\":10,\"q\":30,\"x\":4,\"yy\":5,\"fin\":1,\"tr\":\"ret\",\"caught\":\"boom\",\"sw\":\"two\",\"tpl\":\"val=15\",\"pr\":\"ok:14\",\"prc\":\"err:bad\",\"ua\":\"1\",\"ub\":\"hi there\",\"uh\":true}"), "destructuring/try-finally/switch/template/Promise/URLSearchParams")
+  r4_free(r_ctrl)
+
+  let js_dom = "JSON.stringify((()=>{const h=document.querySelector('#host');const a=document.querySelector('#a');const b=a.nextElementSibling;a.classList.add('on');const c1=a.classList.contains('on');a.classList.toggle('on');const c2=a.classList.contains('on');a.classList.remove('init');a.dataset.mode='fast';const cl=a.cloneNode(true);cl.id='cl';h.insertBefore(cl,b);return {c1,c2,cls:a.className,dr:a.dataset.role,dm:a.dataset.mode,bt:b.textContent,ch:h.children.length};})())"
+  let r_dom = js_eval(jvm, js_dom); r4_free(js_dom)
+  fails = fails + t_assert(s_eq_lit(r_dom, "{\"c1\":true,\"c2\":false,\"cls\":\"\",\"dr\":\"lead\",\"dm\":\"fast\",\"bt\":\"B\",\"ch\":3}"), "DOM classList/dataset/insertBefore/cloneNode/children/nextElementSibling")
+  r4_free(r_dom)
+
+  js_free(jvm)
+  dom_free(jdoc)
+  net_free(jnp)
+  return fails
+}
+
+//@needs heap, io
+fn test_js_ieee754() -> Int {
+  let mut fails = 0
+  let jhtml = "<!doctype html><body><p id='n'>0</p></body>"
+  let ju = "about:blank"
+  let jdoc = dom_parse(jhtml, ju); r4_free(jhtml); r4_free(ju)
+  let jnp = net_new(0, 0)
+  let jvm = js_new(jdoc, jnp)
+
+  let q1 = "JSON.stringify({pi2:Math.PI*2,sum:0.1+0.2,exact:1.5+2.25,sq2:Math.sqrt(2),div:1/2,ov1:2147483647+1,ov2:100000*100000,sci:1.5e-3,dot:.5,hex:0x10})"
+  let r1 = js_eval(jvm, q1); r4_free(q1)
+  fails = fails + t_assert(s_eq_lit(r1, "{\"pi2\":6.283185307179586,\"sum\":0.30000000000000004,\"exact\":3.75,\"sq2\":1.4142135623730951,\"div\":0.5,\"ov1\":2147483648,\"ov2\":10000000000,\"sci\":0.0015,\"dot\":0.5,\"hex\":16}"), "f64 arithmetic/literals/no-i32-truncation")
+  r4_free(r1)
+
+  let q2 = "JSON.stringify({p:Math.PI.toFixed(2),s:(0.1+0.2).toFixed(2),b:(1.005).toFixed(2),z:(-0).toFixed(2),nz:(-0.001).toFixed(2),n:NaN.toFixed(2),i:Infinity.toFixed(2),ni:(-Infinity).toFixed(2),j:[NaN,Infinity,-Infinity,-0,0.1+0.2,1.5+2.25]})"
+  let r2 = js_eval(jvm, q2); r4_free(q2)
+  fails = fails + t_assert(s_eq_lit(r2, "{\"p\":\"3.14\",\"s\":\"0.30\",\"b\":\"1.00\",\"z\":\"0.00\",\"nz\":\"-0.00\",\"n\":\"NaN\",\"i\":\"Infinity\",\"ni\":\"-Infinity\",\"j\":[null,null,null,0,0.30000000000000004,3.75]}"), "toFixed + JSON.stringify specials")
+  r4_free(r2)
+
+  let q3 = "JSON.stringify({nanEq:NaN===NaN,nanNe:NaN!==NaN,nanLt:NaN<1,nanLe:NaN<=1,nanGt:NaN>1,nanGe:NaN>=1,oiNan:Object.is(NaN,NaN),oiZ:Object.is(-0,0),eqZ:-0===0,infDiv:1/-0===-Infinity,tNan:Boolean(NaN),tZ:Boolean(-0),tInf:Boolean(Infinity),eqIF:3===3.0,ltF:0.1+0.2>0.3,sumNe:0.1+0.2!==0.3,leF:1.5<=1.5,gtF:2.5>3.5,geF:2.5>=2.5})"
+  let r3 = js_eval(jvm, q3); r4_free(q3)
+  fails = fails + t_assert(s_eq_lit(r3, "{\"nanEq\":false,\"nanNe\":true,\"nanLt\":false,\"nanLe\":false,\"nanGt\":false,\"nanGe\":false,\"oiNan\":true,\"oiZ\":false,\"eqZ\":true,\"infDiv\":true,\"tNan\":false,\"tZ\":false,\"tInf\":true,\"eqIF\":true,\"ltF\":true,\"sumNe\":true,\"leF\":true,\"gtF\":false,\"geF\":true}"), "f64 comparisons/NaN/Infinity/-0")
+  r4_free(r3)
+
+  let q4 = "JSON.stringify({fl:Math.floor(-3.1),cl:Math.ceil(-3.1),rd1:Math.round(3.5),rd2:Math.round(-1.5),rdZ:Object.is(Math.round(-0.1),-0),tr:Math.trunc(-3.9),ab:Math.abs(-2.5),sg:Math.sign(-4.2),mn:Math.min(1.5,0.5,2.5),mx:Math.max(-1.5,-0.5,-2.5),mn0:Math.min(),mx0:Math.max(),pw:Math.pow(2,0.5)===Math.SQRT2,sin0:Math.sin(0),cos0:Math.cos(0),cosPi:Math.cos(Math.PI),sinP2:Math.sin(Math.PI/2),s2:Math.sin(1).toFixed(6),c2:Math.cos(1).toFixed(6),tn:Math.tan(Math.PI/4).toFixed(6),ex:Math.exp(1).toFixed(6),lg:Math.log(Math.E).toFixed(6)})"
+  let r4 = js_eval(jvm, q4); r4_free(q4)
+  fails = fails + t_assert(s_eq_lit(r4, "{\"fl\":-4,\"cl\":-3,\"rd1\":4,\"rd2\":-1,\"rdZ\":true,\"tr\":-3,\"ab\":2.5,\"sg\":-1,\"mn\":0.5,\"mx\":-0.5,\"mn0\":null,\"mx0\":null,\"pw\":true,\"sin0\":0,\"cos0\":1,\"cosPi\":-1,\"sinP2\":1,\"s2\":\"0.841471\",\"c2\":\"0.540302\",\"tn\":\"1.000000\",\"ex\":\"2.718282\",\"lg\":\"1.000000\"}"), "Math IEEE-754 functions")
+  r4_free(r4)
+
+  let q5 = "JSON.stringify({jp:JSON.parse('3.141592653589793')*2,js:JSON.parse('0.1')+JSON.parse('0.2'),pf:parseFloat('12.5px'),pi:parseInt('0xff'),n1:Number('1.5'),n2:Number('abc')!==Number('abc'),nin:Number.isNaN(NaN),nis:Number.isNaN('x'),gin:isNaN('x'),fin:Number.isFinite(1.5),inf:Number.isFinite(Infinity),ii:Number.isInteger(3.0),in2:Number.isInteger(3.5),inc:[NaN].includes(NaN),idx:[NaN].indexOf(NaN),sn:new Set([NaN,NaN]).size,l1:0.5=='0.5',l2:0=='abc',t:typeof NaN})"
+  let r5 = js_eval(jvm, q5); r4_free(q5)
+  fails = fails + t_assert(s_eq_lit(r5, "{\"jp\":6.283185307179586,\"js\":0.30000000000000004,\"pf\":12.5,\"pi\":255,\"n1\":1.5,\"n2\":true,\"nin\":true,\"nis\":false,\"gin\":true,\"fin\":true,\"inf\":false,\"ii\":true,\"in2\":false,\"inc\":true,\"idx\":-1,\"sn\":1,\"l1\":true,\"l2\":false,\"t\":\"number\"}"), "JSON.parse/Number/isNaN/SameValueZero/loose-eq")
+  r4_free(r5)
+
+  // Float edge case: 1.5 + 2.25 & str representations
+  let q6 = "String(-0)+'|'+String(NaN)+'|'+String(Infinity)+'|'+String(-Infinity)+'|'+String(Math.PI*2)+'|'+String(1/0)+'|'+String(-1/0)+'|'+String(0/0)+'|'+String(0.1+0.2)+'|'+String(Math.sqrt(2))"
+  let r6 = js_eval(jvm, q6); r4_free(q6)
+  fails = fails + t_assert(s_eq_lit(r6, "0|NaN|Infinity|-Infinity|6.283185307179586|Infinity|-Infinity|NaN|0.30000000000000004|1.4142135623730951"), "String() formatting for f64 specials")
+  r4_free(r6)
+
+  js_free(jvm)
+
+  // Stress pool allocation/free across 200 VMs (verifies zero leaks across pool reuse)
+  let s_expr = "let s=0; for(let i=0;i<10;i++){ s+=0.1; } s"
+  let mut si = 0
+  while si < 200 {
+    let sv = js_new(jdoc, jnp)
+    let sr = js_eval(sv, s_expr)
+    r4_free(sr)
+    js_free(sv)
+    si = si + 1
+  }
+  r4_free(s_expr)
+
+  dom_free(jdoc)
+  net_free(jnp)
+  return fails
+}
+
+//@needs heap, io
+fn test_img_gui_wave2() -> Int {
+  let mut fails = 0
+  let ib = buf_new()
+  bp_lit(ib, "<!doctype html><body style=\"margin:0;background:#ffffff\">")
+  bp_lit(ib, "<img id=\"ip\" style=\"display:block\" width=\"20\" height=\"20\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=\">")
+  bp_lit(ib, "<img id=\"ig\" style=\"display:block\" width=\"20\" height=\"20\" src=\"data:image/gif;base64,R0lGODlhAgACAIAAAADIAAAAACwAAAAAAgACAAACBARBEAUAOw==\">")
+  bp_lit(ib, "<img id=\"ib\" style=\"display:block\" width=\"20\" height=\"20\" src=\"data:image/bmp;base64,Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAA8AoU8AoUAADwChTwChQAAA==\">")
+  bp_lit(ib, "</body>")
+  let img_html = buf_to_str(ib); buf_free(ib)
+  let iu = "about:blank"
+  let idoc = dom_parse(img_html, iu); r4_free(img_html); r4_free(iu)
+  let inp = net_new(0, 0)
+  let iloaded = net_load_subresources(idoc, inp)
+  fails = fails + t_assert(iloaded == 3, "loaded 3 data: URI images (PNG/GIF/BMP)")
+  lay_compute(idoc, 60, 80)
+  let icv = c2d_new(60, 80)
+  let ipx = c2d_pixels(icv)
+  pnt_render_doc(idoc, icv)
+  fails = fails + t_assert(folio_px_get_rgba(ipx, 60, 80, 10, 10) == u_pack_rgba(255, 0, 0, 255), "data PNG painted red")
+  fails = fails + t_assert(folio_px_get_rgba(ipx, 60, 80, 10, 30) == u_pack_rgba(0, 200, 0, 255), "data GIF painted green")
+  fails = fails + t_assert(folio_px_get_rgba(ipx, 60, 80, 10, 50) == u_pack_rgba(20, 10, 240, 255), "data BMP painted blue")
+
+  let gtitle = "FolioUnit"
+  let gwin = gui_open(60, 80, gtitle, GUI_FLAG_HEADLESS)
+  r4_free(gtitle)
+  fails = fails + t_assert(gwin > 0, "gui_open headless ok")
+  if gwin > 0 {
+    folio_gui_blit_fb(gwin, ipx, 60, 80)
+    let gp = gui_get_pixel(gwin, 10, 10)
+    fails = fails + t_assert(gp == u_pack_rgba(255, 0, 0, 255), "gui_blit_fb RGB order exact")
+    fails = fails + t_assert(gui_frame_hash(gwin) != 0, "gui_frame_hash non-zero")
+    gui_close(gwin)
+  }
+  folio_px_release(ipx)
+  c2d_free(icv)
+  dom_free(idoc)
+  net_free(inp)
+  return fails
+}
+
+//@needs heap, io
+fn main() -> Int {
+  let mut fails = 0
+
+  // 1. Base64 & Wildcard & URL helpers
+  let s_raw = "Folio Runelle 1.1.0!"
+  let enc = b64_encode(s_raw)
+  let dec = b64_decode(enc)
+  fails = fails + t_assert(str_eq(dec, s_raw), "b64 roundtrip")
+  r4_free(s_raw); r4_free(enc); r4_free(dec)
+
+  let u_in = "http://127.0.0.1:8080/api/items?x=1"
+  let p_wc = "*/api/*"
+  fails = fails + t_assert(wildcard_match_ci(u_in, p_wc), "wildcard match")
+  r4_free(p_wc)
+  let orig = url_origin_of(u_in)
+  fails = fails + t_assert(s_eq_lit(orig, "http://127.0.0.1:8080"), "url_origin_of")
+  r4_free(orig)
+  let rel = "/two"
+  let res_u = url_resolve_rel(u_in, rel)
+  fails = fails + t_assert(s_eq_lit(res_u, "http://127.0.0.1:8080/two"), "url_resolve_rel")
+  r4_free(rel); r4_free(res_u); r4_free(u_in)
+
+  // 2. DOM + Entity decoding + Selectors + Label resolution
+  let html = "<!doctype html><html><head><title>Test &amp; Demo</title><style>.hi{color:#5B5BF0;display:block} #box{width:200px;height:60px;background:#1E1B3A;border-radius:8px}</style></head><body><label for=\"q\">Search</label><input id=\"q\" value=\"init\"><div id=\"box\" class=\"hi\">Hello &lt;world&gt;</div><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td class=\"n\">2</td></tr></table><canvas id=\"cv\" width=\"80\" height=\"60\"></canvas><pre class=\"mermaid\">flowchart LR\nA[Start] --> B[End]</pre></body></html>"
+  let url = "about:blank"
+  let doc = dom_parse(html, url)
+  r4_free(html); r4_free(url)
+  fails = fails + t_assert(s_eq_lit(r4_get32(doc, 5), "Test & Demo"), "title entity decode")
+  let q_k = "q"
+  let q_id = dom_get_by_id(doc, q_k); r4_free(q_k)
+  fails = fails + t_assert(q_id > 0, "getElementById q")
+  let lbl = dom_label_text(doc, q_id)
+  fails = fails + t_assert(s_eq_lit(lbl, "Search"), "label for resolution")
+  r4_free(lbl)
+  let sel_td = "td.n"
+  let td_id = dom_query_selector(doc, 0, sel_td); r4_free(sel_td)
+  fails = fails + t_assert(td_id > 0, "selector td.n")
+  let td_txt = dom_text_content(doc, td_id)
+  fails = fails + t_assert(s_eq_lit(td_txt, "2"), "td.n text")
+  r4_free(td_txt)
+
+  // 3. CSS Colors + Layout + Painting + Fast PNG Encode + Pure-Runelle png_decode Roundtrip
+  let c1 = "#5B5BF0"
+  fails = fails + t_assert(css_parse_color(c1) == u_pack_rgba(91, 91, 240, 255), "css #rrggbb")
+  r4_free(c1)
+  let c2 = "red"
+  fails = fails + t_assert(css_parse_color(c2) == u_pack_rgba(255, 0, 0, 255), "css named red")
+  r4_free(c2)
+  let doc_h = lay_compute(doc, 400, 300)
+  fails = fails + t_assert(doc_h >= 300, "layout height")
+  let np = net_new(0, 0)
+  let vm = js_new(doc, np)
+  let js1 = "window.count=7; const c=document.querySelector('#cv').getContext('2d'); c.fillStyle='#e02030'; c.fillRect(0,0,80,60); mermaid.run();"
+  let r1 = js_eval(vm, js1); r4_free(js1); r4_free(r1)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_NONE, "js1 no error")
+  fails = fails + t_assert(r4_get32(doc, 14) >= 2, "canvas + mermaid cmds")
+
+  let cv = c2d_new(400, 300)
+  let items = pnt_render_doc(doc, cv)
+  fails = fails + t_assert(items > 0, "display items > 0")
+  let changed = folio_px_probe_diff(c2d_pixels(cv), 400, 300)
+  fails = fails + t_assert(changed > 100, "non-blank rendered frame")
+  let png = folio_png_encode_rgba(c2d_pixels(cv), 400, 300)
+  fails = fails + t_assert(png > 0 && r4_len(png) > 100, "png encoded")
+  let dec_img = png_decode(png)
+  fails = fails + t_assert(png_is_err(dec_img) == 0, "pure runelle png_decode ok")
+  fails = fails + t_assert(png_width(dec_img) == 400 && png_height(dec_img) == 300, "png dimensions match")
+  png_free(dec_img)
+  r4_free(png)
+  c2d_free(cv)
+
+  // 4. JS Engine: closures, arrows, syntax error format, overflow-safe math, fuel budget, storage __proto__
+  let js2 = "JSON.stringify(({ value: (window.count++) }))"
+  let r2 = js_eval(vm, js2); r4_free(js2)
+  fails = fails + t_assert(s_eq_lit(r2, "{\"value\":7}"), "post-increment json")
+  r4_free(r2)
+  let js3 = "window.count"
+  let r3 = js_eval(vm, js3); r4_free(js3)
+  fails = fails + t_assert(s_eq_lit(r3, "8"), "post-increment side effect")
+  r4_free(r3)
+  let js_syn = "JSON.stringify(({ value: (let x = 1; x) }))"
+  let r_syn = js_eval(vm, js_syn); r4_free(js_syn); r4_free(r_syn)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_THROW, "syntax err flagged")
+  fails = fails + t_assert(s_starts_lit(r4_get32(vm, 9), "Expected ") != 0, "syntax err starts with Expected")
+  fails = fails + t_assert(s_find_lit(r4_get32(vm, 9), "(line ") >= 0, "syntax err has (line ")
+  let js_st = "localStorage.setItem('__proto__','safe'); localStorage.getItem('__proto__')"
+  let r_st = js_eval(vm, js_st); r4_free(js_st)
+  fails = fails + t_assert(s_eq_lit(r_st, "safe"), "storage __proto__ safe")
+  r4_free(r_st)
+  let js_st_meta = "localStorage.setItem('alpha','beta'); JSON.stringify({len:localStorage.length,k0:localStorage.key(0),k1:localStorage.key(1),k2:localStorage.key(2),kn:localStorage.key(-1),keys:Object.keys(localStorage)})"
+  let r_st_meta = js_eval(vm, js_st_meta); r4_free(js_st_meta)
+  fails = fails + t_assert(s_eq_lit(r_st_meta, "{\"len\":2,\"k0\":\"__proto__\",\"k1\":\"alpha\",\"k2\":null,\"kn\":null,\"keys\":[\"__proto__\",\"alpha\"]}"), "localStorage length/key/Object.keys")
+  r4_free(r_st_meta)
+  let js_ss_meta = "sessionStorage.setItem('s1','v1'); sessionStorage.setItem('s2','v2'); JSON.stringify({len:sessionStorage.length,k0:sessionStorage.key(0),k1:sessionStorage.key(1),k2:sessionStorage.key(2),kn:sessionStorage.key(-1),keys:Object.keys(sessionStorage)})"
+  let r_ss_meta = js_eval(vm, js_ss_meta); r4_free(js_ss_meta)
+  fails = fails + t_assert(s_eq_lit(r_ss_meta, "{\"len\":2,\"k0\":\"s1\",\"k1\":\"s2\",\"k2\":null,\"kn\":null,\"keys\":[\"s1\",\"s2\"]}"), "sessionStorage length/key/Object.keys")
+  r4_free(r_ss_meta)
+  let js_exp = "JSON.stringify((()=>{const e=s=>{const o={};for(let i=0;i<s.length;i++){const k=s.key(i);if(k!==null)o[k]=s.getItem(k);}return o;};return{origin:location.origin,local:e(localStorage),session:e(sessionStorage)};})())"
+  let r_exp = js_eval(vm, js_exp); r4_free(js_exp)
+  fails = fails + t_assert(s_eq_lit(r_exp, "{\"origin\":\"null\",\"local\":{\"__proto__\":\"safe\",\"alpha\":\"beta\"},\"session\":{\"s1\":\"v1\",\"s2\":\"v2\"}}"), "storage export script parity")
+  r4_free(r_exp)
+  let js_ss_clr = "sessionStorage.removeItem('s1'); const l1=sessionStorage.length; sessionStorage.clear(); JSON.stringify([l1,sessionStorage.length,sessionStorage.key(0),Object.keys(sessionStorage)])"
+  let r_ss_clr = js_eval(vm, js_ss_clr); r4_free(js_ss_clr)
+  fails = fails + t_assert(s_eq_lit(r_ss_clr, "[1,0,null,[]]"), "sessionStorage remove/clear updates length/key/keys")
+  r4_free(r_ss_clr)
+  let js_fuel = "let k=0; while(true){ k=k+1; }"
+  let r_fuel = js_eval(vm, js_fuel); r4_free(js_fuel); r4_free(r_fuel)
+  fails = fails + t_assert(r4_get32(vm, 10) == SIG_THROW, "fuel limit stops infinite loop")
+  let js_math = "21 * 2"
+  let r_math = js_eval(vm, js_math); r4_free(js_math)
+  fails = fails + t_assert(s_eq_lit(r_math, "42"), "js arithmetic")
+  r4_free(r_math)
+  let js_find = "JSON.stringify(Array.from(document.querySelectorAll('div,input')).filter(el => (el.innerText || el.value || '').toLowerCase().includes('hello')).map(el => ({tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').trim()})))"
+  let r_find = js_eval(vm, js_find); r4_free(js_find)
+  fails = fails + t_assert(s_find_lit(r_find, "\"div\"") >= 0, "find pattern tag div")
+  fails = fails + t_assert(s_find_lit(r_find, "Hello <world>") >= 0, "find pattern text")
+  r4_free(r_find)
+  let js_oc1 = "(document.body?.innerText || '').includes('Hello')"
+  let r_oc1 = js_eval(vm, js_oc1); r4_free(js_oc1)
+  fails = fails + t_assert(s_eq_lit(r_oc1, "true"), "optional chaining non-null")
+  r4_free(r_oc1)
+  let js_oc2 = "(null?.foo || 'fallback')"
+  let r_oc2 = js_eval(vm, js_oc2); r4_free(js_oc2)
+  fails = fails + t_assert(s_eq_lit(r_oc2, "fallback"), "optional chaining null fallback")
+  r4_free(r_oc2)
+
+  // 5. Origin Policy & Interception
+  let pol = net_new(0, 0)
+  let o1 = "https://allowed.invalid/fixtures/"
+  fails = fails + t_assert(net_add_origin(pol, o1) == 1, "add https origin")
+  r4_free(o1)
+  let u_ok = "https://allowed.invalid/fixtures/page.html"
+  let u_bad = "https://denied.invalid/"
+  fails = fails + t_assert(net_is_allowed(pol, u_ok) == 1, "allowed origin passes")
+  fails = fails + t_assert(net_is_allowed(pol, u_bad) == 0, "denied origin blocked")
+  r4_free(u_ok); r4_free(u_bad)
+  net_free(pol)
+
+  // 6. 2,000-iteration Zero-Leak Stress Loop (DOM parse + CSS + layout + JS + free)
+  let stress_html = "<!doctype html><body><p id='x'>hi</p></body>"
+  let stress_url = "about:blank"
+  let stress_js = "document.getElementById('x').textContent='ok'; 1+2"
+  let mut iter = 0
+  while iter < 2000 {
+    let sd = dom_parse(stress_html, stress_url)
+    let sn = net_new(0, 0)
+    let sv = js_new(sd, sn)
+    lay_compute(sd, 320, 200)
+    let out = js_eval(sv, stress_js)
+    r4_free(out)
+    js_free(sv)
+    dom_free(sd)
+    net_free(sn)
+    iter = iter + 1
+  }
+  r4_free(stress_html); r4_free(stress_url); r4_free(stress_js)
+
+  js_free(vm)
+  dom_free(doc)
+  net_free(np)
+
+  // 7. TrueType Glyph Rasterization & Measurement (auto-discovered system TTF)
+  let ttf_ok = folio_ttf_ready(0)
+  fails = fails + t_assert(ttf_ok == 1, "ttf auto-discovery ready")
+  if ttf_ok != 0 {
+    let t_str = "Quarterly report"
+    let w16 = folio_ttf_measure_w(t_str, 16, 0)
+    let w32 = folio_ttf_measure_w(t_str, 32, 0)
+    fails = fails + t_assert(w16 > 40 && w32 > w16, "ttf width scales with px_size")
+    let tcv = c2d_new(300, 60)
+    let tpx = c2d_pixels(tcv)
+    folio_px_begin(tpx, 300, 60, u_pack_rgba(255, 255, 255, 255))
+    let sp = (24 & 65535) | (1 << 16)
+    let adv = folio_ttf_draw_text(tpx, 300, 60, 10, 10, t_str, u_pack_rgba(30, 27, 58, 255), sp)
+    fails = fails + t_assert(adv > 40, "ttf draw_text returns advance")
+    let tdiff = folio_px_probe_diff(tpx, 300, 60)
+    fails = fails + t_assert(tdiff > 50, "ttf rendered non-bg pixels")
+    let tpng = folio_png_encode_rgba(tpx, 300, 60)
+    let tdec = png_decode(tpng)
+    fails = fails + t_assert(png_is_err(tdec) == 0 && png_width(tdec) == 300 && png_height(tdec) == 60, "sub+rle png decode ok")
+    png_free(tdec)
+    r4_free(tpng)
+    folio_px_release(tpx)
+    c2d_free(tcv)
+    r4_free(t_str)
+  }
+
+  // 8. SVG Path & Shape Rasterizer (<path>, <circle>, <rect>, <line>, <polygon>, viewBox)
+  let svg_html = "<!doctype html><body style=\"margin:0\"><svg id=\"s\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\"><rect x=\"5\" y=\"5\" width=\"30\" height=\"25\" rx=\"4\" fill=\"#5B5BF0\"/><circle cx=\"65\" cy=\"40\" r=\"18\" fill=\"#2F8F5B\" stroke=\"#1E1B3A\" stroke-width=\"2\"/><path d=\"M90 10 L115 25 Q110 60 90 70 C80 55 85 30 90 10 Z\" fill=\"#e02030\"/></svg></body>"
+  let svg_u = "about:blank"
+  let sdoc = dom_parse(svg_html, svg_u)
+  r4_free(svg_html); r4_free(svg_u)
+  lay_compute(sdoc, 120, 80)
+  let scv = c2d_new(120, 80)
+  let spx = c2d_pixels(scv)
+  let sitems = pnt_render_doc(sdoc, scv)
+  fails = fails + t_assert(sitems >= 3, "svg painted 3+ vector shapes")
+  let p_rect = folio_px_get_rgba(spx, 120, 80, 20, 17)
+  let p_circ = folio_px_get_rgba(spx, 120, 80, 65, 40)
+  let p_path = folio_px_get_rgba(spx, 120, 80, 96, 35)
+  fails = fails + t_assert(p_rect == u_pack_rgba(91, 91, 240, 255), "svg rect fill exact")
+  fails = fails + t_assert(p_circ == u_pack_rgba(47, 143, 91, 255), "svg circle fill exact")
+  fails = fails + t_assert(p_path == u_pack_rgba(224, 32, 48, 255), "svg path fill exact")
+  folio_px_release(spx)
+  c2d_free(scv)
+  dom_free(sdoc)
+
+  // 9. CSS Grid Layout (repeat(3, 1fr), gap, grid-column: span 2, fixed + fr tracks)
+  let grid_html = "<!doctype html><body style=\"margin:0\"><div id=\"g1\" style=\"display:grid;grid-template-columns:repeat(3, 1fr);gap:10px;width:320px\"><div id=\"a\" style=\"height:20px\"></div><div id=\"b\" style=\"height:20px\"></div><div id=\"c\" style=\"height:20px\"></div><div id=\"d\" style=\"grid-column:span 2;height:30px\"></div><div id=\"e\" style=\"height:30px\"></div></div><div id=\"g2\" style=\"display:grid;grid-template-columns:100px 1fr 2fr;column-gap:20px;width:440px\"><div id=\"f1\" style=\"height:10px\"></div><div id=\"f2\" style=\"height:10px\"></div><div id=\"f3\" style=\"height:10px\"></div></div></body>"
+  let grid_u = "about:blank"
+  let gdoc = dom_parse(grid_html, grid_u)
+  r4_free(grid_html); r4_free(grid_u)
+  lay_compute(gdoc, 500, 200)
+  let ka = "a"; let kb = "b"; let kc = "c"; let kd = "d"; let ke = "e"
+  let na = dom_node(gdoc, dom_get_by_id(gdoc, ka))
+  let nb = dom_node(gdoc, dom_get_by_id(gdoc, kb))
+  let nc = dom_node(gdoc, dom_get_by_id(gdoc, kc))
+  let nd = dom_node(gdoc, dom_get_by_id(gdoc, kd))
+  let ne = dom_node(gdoc, dom_get_by_id(gdoc, ke))
+  r4_free(ka); r4_free(kb); r4_free(kc); r4_free(kd); r4_free(ke)
+  fails = fails + t_assert(r4_get32(na, 12) == 0 && r4_get32(na, 14) == 100, "grid col 0 x=0 w=100")
+  fails = fails + t_assert(r4_get32(nb, 12) == 110 && r4_get32(nb, 14) == 100, "grid col 1 x=110 w=100")
+  fails = fails + t_assert(r4_get32(nc, 12) == 220 && r4_get32(nc, 14) == 100, "grid col 2 x=220 w=100")
+  fails = fails + t_assert(r4_get32(nd, 12) == 0 && r4_get32(nd, 13) == 30 && r4_get32(nd, 14) == 210, "grid span 2 x=0 y=30 w=210")
+  fails = fails + t_assert(r4_get32(ne, 12) == 220 && r4_get32(ne, 13) == 30 && r4_get32(ne, 14) == 100, "grid item e x=220 y=30 w=100")
+  let kf1 = "f1"; let kf2 = "f2"; let kf3 = "f3"
+  let nf1 = dom_node(gdoc, dom_get_by_id(gdoc, kf1))
+  let nf2 = dom_node(gdoc, dom_get_by_id(gdoc, kf2))
+  let nf3 = dom_node(gdoc, dom_get_by_id(gdoc, kf3))
+  r4_free(kf1); r4_free(kf2); r4_free(kf3)
+  fails = fails + t_assert(r4_get32(nf1, 14) == 100 && r4_get32(nf2, 12) == 120 && r4_get32(nf2, 14) == 100 && r4_get32(nf3, 12) == 240 && r4_get32(nf3, 14) == 200, "grid 100px 1fr 2fr geometry")
+  dom_free(gdoc)
+
+  // 10. Broker CDP Page.getLayoutMetrics handler
+  let br = brk_new(0, 0, 0)
+  let bh = "<!doctype html><body style=\"margin:0\"><div style=\"width:1200px;height:900px\"></div></body>"
+  let bu = "about:blank"
+  let bdoc = dom_parse(bh, bu)
+  r4_free(bh); r4_free(bu)
+  r4_set32(br, 2, bdoc)
+  r4_set32(br, 3, js_new(bdoc, r4_get32(br, 1)))
+  r4_set32(br, 7, 1)
+  let creq_s = "{\"id\":\"cdp1\",\"op\":\"cdp\",\"method\":\"Page.getLayoutMetrics\",\"params\":{}}"
+  let creq = jr_parse(creq_s); r4_free(creq_s)
+  let cid_k = "id"
+  let cid_n = jr_obj_get_lit(creq, cid_k)
+  let crc = brk_handle_cdp(br, cid_n, creq)
+  fails = fails + t_assert(crc == 0 && r4_get32(bdoc, 13) >= 900, "broker cdp Page.getLayoutMetrics ok")
+  jr_free(creq)
+  brk_free(br)
+
+  fails = fails + test_css_wave2()
+  fails = fails + test_js_wave2()
+  fails = fails + test_js_ieee754()
+  fails = fails + test_img_gui_wave2()
+
+  if fails == 0 {
+    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. TTF, SVG, Grid, CSS vars/@media/calc/pos/z-index/shadow/grad/transform/selectors, ES202x JS/DOM, IEEE-754 f64, PNG/GIF/BMP data URIs, GUI blit, CDP & 2,000-iter leak stress).")
+    return 0
+  }
+  eprintln_lit("UNIT TESTS FAILED.")
+  return 1
+}

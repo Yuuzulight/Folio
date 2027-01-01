@@ -1,0 +1,1672 @@
+// Folio Runelle 1.1.0: CSS Color Parser, Stylesheet Parser, Specificity & Computed Styles
+module css
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+export const CSS_AUTO: Int = -1000000
+
+export const DISP_NONE: Int = 0
+export const DISP_BLOCK: Int = 1
+export const DISP_INLINE: Int = 2
+export const DISP_INLINE_BLOCK: Int = 3
+export const DISP_FLEX: Int = 4
+export const DISP_TABLE: Int = 5
+export const DISP_TABLE_ROW: Int = 6
+export const DISP_TABLE_CELL: Int = 7
+export const DISP_TABLE_GROUP: Int = 8
+export const DISP_GRID: Int = 9
+
+export const POS_STATIC: Int = 0
+export const POS_REL: Int = 1
+export const POS_ABS: Int = 2
+export const POS_FIXED: Int = 3
+
+export const OV_VISIBLE: Int = 0
+export const OV_HIDDEN: Int = 1
+export const OV_AUTO: Int = 2
+export const OV_SCROLL: Int = 3
+
+// --- Color Parsing (returns 0xRRGGBBAA, or 0 for transparent/invalid) ---
+
+//@needs heap
+fn css_parse_color(raw_h: Int) -> Int {
+  if raw_h <= 0 { return 0 }
+  let tr = s_trim(raw_h)
+  let n = r4_len(tr)
+  if n == 0 { r4_free(tr); return 0 }
+  let mut res = 0
+  if r4_get8(tr, 0) == 35 {
+    if n == 4 {
+      let r = u_hex_val(r4_get8(tr, 1))
+      let g = u_hex_val(r4_get8(tr, 2))
+      let b = u_hex_val(r4_get8(tr, 3))
+      if r >= 0 && g >= 0 && b >= 0 {
+        res = u_pack_rgba(r * 17, g * 17, b * 17, 255)
+      }
+    } else if n == 5 {
+      let r = u_hex_val(r4_get8(tr, 1))
+      let g = u_hex_val(r4_get8(tr, 2))
+      let b = u_hex_val(r4_get8(tr, 3))
+      let a = u_hex_val(r4_get8(tr, 4))
+      if r >= 0 && g >= 0 && b >= 0 && a >= 0 {
+        res = u_pack_rgba(r * 17, g * 17, b * 17, a * 17)
+      }
+    } else if n == 7 || n == 9 {
+      let r0 = u_hex_val(r4_get8(tr, 1))
+      let r1 = u_hex_val(r4_get8(tr, 2))
+      let g0 = u_hex_val(r4_get8(tr, 3))
+      let g1 = u_hex_val(r4_get8(tr, 4))
+      let b0 = u_hex_val(r4_get8(tr, 5))
+      let b1 = u_hex_val(r4_get8(tr, 6))
+      let mut a = 255
+      if n == 9 {
+        let a0 = u_hex_val(r4_get8(tr, 7))
+        let a1 = u_hex_val(r4_get8(tr, 8))
+        if a0 >= 0 && a1 >= 0 { a = (a0 << 4) | a1 }
+      }
+      if r0 >= 0 && r1 >= 0 && g0 >= 0 && g1 >= 0 && b0 >= 0 && b1 >= 0 {
+        res = u_pack_rgba((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1, a)
+      }
+    }
+  } else if s_starts_ci_lit(tr, "rgb(") != 0 || s_starts_ci_lit(tr, "rgba(") != 0 {
+    let lp = s_find_byte_from(tr, 0, 40)
+    let rp = s_find_byte_from(tr, lp + 1, 41)
+    if lp >= 0 && rp > lp {
+      let inner = s_slice(tr, lp + 1, rp)
+      let mut i = 0
+      let il = r4_len(inner)
+      let mut comp = 0
+      let mut r = 0
+      let mut g = 0
+      let mut b = 0
+      let mut a = 255
+      while i < il && comp < 4 {
+        while i < il && (s_is_ws_byte(r4_get8(inner, i)) != 0 || r4_get8(inner, i) == 44 || r4_get8(inner, i) == 47) { i = i + 1 }
+        let s = i
+        while i < il && r4_get8(inner, i) != 44 && r4_get8(inner, i) != 47 && s_is_ws_byte(r4_get8(inner, i)) == 0 { i = i + 1 }
+        if i > s {
+          let tok = s_slice(inner, s, i)
+          if comp < 3 {
+            let v = u_clamp(s_parse_i32_prefix(tok, 0), 0, 255)
+            if comp == 0 { r = v }
+            else if comp == 1 { g = v }
+            else { b = v }
+          } else {
+            if r4_len(tok) > 0 && r4_get8(tok, 0) == 46 {
+              let frac = s_slice(tok, 1, r4_len(tok))
+              let fv = s_parse_i32_prefix(frac, 0)
+              r4_free(frac)
+              a = u_clamp((fv * 255) / (if r4_len(tok) == 2 { 10 } else { 100 }), 0, 255)
+            } else {
+              let iv = s_parse_i32_prefix(tok, 1)
+              a = if iv >= 1 { 255 } else { 0 }
+            }
+          }
+          r4_free(tok)
+          comp = comp + 1
+        }
+      }
+      r4_free(inner)
+      res = u_pack_rgba(r, g, b, a)
+    }
+  } else {
+    if s_eq_ci_lit(tr, "transparent") != 0 || s_eq_ci_lit(tr, "none") != 0 { res = 0 }
+    else if s_eq_ci_lit(tr, "white") != 0 { res = u_pack_rgba(255, 255, 255, 255) }
+    else if s_eq_ci_lit(tr, "black") != 0 { res = u_pack_rgba(0, 0, 0, 255) }
+    else if s_eq_ci_lit(tr, "red") != 0 { res = u_pack_rgba(255, 0, 0, 255) }
+    else if s_eq_ci_lit(tr, "green") != 0 { res = u_pack_rgba(0, 128, 0, 255) }
+    else if s_eq_ci_lit(tr, "lime") != 0 { res = u_pack_rgba(0, 255, 0, 255) }
+    else if s_eq_ci_lit(tr, "blue") != 0 { res = u_pack_rgba(0, 0, 255, 255) }
+    else if s_eq_ci_lit(tr, "yellow") != 0 { res = u_pack_rgba(255, 255, 0, 255) }
+    else if s_eq_ci_lit(tr, "cyan") != 0 || s_eq_ci_lit(tr, "aqua") != 0 { res = u_pack_rgba(0, 255, 255, 255) }
+    else if s_eq_ci_lit(tr, "magenta") != 0 { res = u_pack_rgba(255, 0, 255, 255) }
+    else if s_eq_ci_lit(tr, "orange") != 0 { res = u_pack_rgba(255, 165, 0, 255) }
+    else if s_eq_ci_lit(tr, "purple") != 0 { res = u_pack_rgba(128, 0, 128, 255) }
+    else if s_eq_ci_lit(tr, "pink") != 0 { res = u_pack_rgba(255, 192, 203, 255) }
+    else if s_eq_ci_lit(tr, "gray") != 0 || s_eq_ci_lit(tr, "grey") != 0 { res = u_pack_rgba(128, 128, 128, 255) }
+    else if s_eq_ci_lit(tr, "silver") != 0 { res = u_pack_rgba(192, 192, 192, 255) }
+    else if s_eq_ci_lit(tr, "navy") != 0 { res = u_pack_rgba(0, 0, 128, 255) }
+    else if s_eq_ci_lit(tr, "teal") != 0 { res = u_pack_rgba(0, 128, 128, 255) }
+    else if s_eq_ci_lit(tr, "maroon") != 0 { res = u_pack_rgba(128, 0, 0, 255) }
+    else if s_eq_ci_lit(tr, "olive") != 0 { res = u_pack_rgba(128, 128, 0, 255) }
+  }
+  r4_free(tr)
+  return res
+}
+
+//@needs heap
+fn css_calc_prec(op: Int) -> Int {
+  if op == 42 || op == 47 { return 2 } // * /
+  if op == 43 || op == 45 { return 1 } // + -
+  return 0
+}
+
+//@needs heap
+fn css_calc_apply(vals: Int, ops: Int) -> Int {
+  let olen = vec_len(ops)
+  let vlen = vec_len(vals)
+  if olen <= 0 || vlen < 2 { return 0 }
+  let op = vec_get(ops, olen - 1)
+  r4_set32(ops, 1, olen - 1)
+  let b = vec_get(vals, vlen - 1)
+  let a = vec_get(vals, vlen - 2)
+  r4_set32(vals, 1, vlen - 1)
+  let mut r = 0
+  if op == 43 { r = a + b }
+  else if op == 45 { r = a - b }
+  else if op == 42 { r = (a * b + 128) / 256 }
+  else if op == 47 { r = if b != 0 { (a * 256) / b } else { 0 } }
+  vec_set(vals, vlen - 2, r)
+  return 0
+}
+
+// Iterative shunting-yard evaluator for CSS calc(...) in Q8 fixed-point (px * 256).
+//@needs heap
+fn css_eval_calc(raw_h: Int, ref_px: Int, def_val: Int) -> Int {
+  if raw_h <= 0 { return def_val }
+  let tr = s_trim(raw_h)
+  if s_starts_ci_lit(tr, "calc(") == 0 {
+    let v = s_parse_i32_prefix(tr, def_val)
+    r4_free(tr)
+    return v
+  }
+  let n = r4_len(tr)
+  let mut inner_end = n
+  if n > 0 && r4_get8(tr, n - 1) == 41 { inner_end = n - 1 }
+  let inner = s_slice(tr, 5, inner_end)
+  r4_free(tr)
+  let il = r4_len(inner)
+  let vals = vec_new()
+  let ops = vec_new()
+  let mut i = 0
+  let mut expect_val = 1
+  while i < il {
+    while i < il && s_is_ws_byte(r4_get8(inner, i)) != 0 { i = i + 1 }
+    if i >= il { break }
+    let c = r4_get8(inner, i)
+    if c == 40 {
+      vec_push(ops, 40)
+      i = i + 1
+      expect_val = 1
+    } else if c == 41 {
+      while vec_len(ops) > 0 && vec_get(ops, vec_len(ops) - 1) != 40 {
+        css_calc_apply(vals, ops)
+      }
+      if vec_len(ops) > 0 { r4_set32(ops, 1, vec_len(ops) - 1) }
+      i = i + 1
+      expect_val = 0
+    } else if expect_val != 0 && ((c >= 48 && c <= 57) || c == 46 || c == 45 || c == 43) {
+      let ns = i
+      if c == 45 || c == 43 { i = i + 1 }
+      while i < il && ((r4_get8(inner, i) >= 48 && r4_get8(inner, i) <= 57) || r4_get8(inner, i) == 46) {
+        i = i + 1
+      }
+      let num_s = s_slice(inner, ns, i)
+      let mut q8 = s_parse_f256_prefix(num_s, 0)
+      r4_free(num_s)
+      let us = i
+      while i < il && ((r4_get8(inner, i) >= 65 && r4_get8(inner, i) <= 90) || (r4_get8(inner, i) >= 97 && r4_get8(inner, i) <= 122) || r4_get8(inner, i) == 37) {
+        i = i + 1
+      }
+      if i > us {
+        let u = s_slice(inner, us, i)
+        if s_eq_lit(u, "%") != 0 {
+          q8 = (q8 * ref_px) / 100
+        } else if s_eq_ci_lit(u, "rem") != 0 || s_eq_ci_lit(u, "em") != 0 {
+          q8 = q8 * 16
+        }
+        r4_free(u)
+      }
+      vec_push(vals, q8)
+      expect_val = 0
+    } else if c == 43 || c == 45 || c == 42 || c == 47 {
+      while vec_len(ops) > 0 && css_calc_prec(vec_get(ops, vec_len(ops) - 1)) >= css_calc_prec(c) {
+        css_calc_apply(vals, ops)
+      }
+      vec_push(ops, c)
+      i = i + 1
+      expect_val = 1
+    } else {
+      i = i + 1
+    }
+  }
+  while vec_len(ops) > 0 {
+    if vec_get(ops, vec_len(ops) - 1) == 40 { r4_set32(ops, 1, vec_len(ops) - 1) }
+    else { css_calc_apply(vals, ops) }
+  }
+  let res = if vec_len(vals) > 0 {
+    let q = vec_get(vals, 0)
+    if q >= 0 { (q + 128) / 256 } else { (q - 128) / 256 }
+  } else { def_val }
+  vec_free(vals)
+  vec_free(ops)
+  r4_free(inner)
+  return res
+}
+
+//@needs heap
+fn css_parse_px(raw_h: Int, def_val: Int) -> Int {
+  if raw_h <= 0 { return def_val }
+  let tr = s_trim(raw_h)
+  if s_eq_ci_lit(tr, "auto") != 0 { r4_free(tr); return CSS_AUTO }
+  if s_eq_ci_lit(tr, "0") != 0 { r4_free(tr); return 0 }
+  if s_starts_ci_lit(tr, "calc(") != 0 {
+    let cv = css_eval_calc(tr, 0, def_val)
+    r4_free(tr)
+    return cv
+  }
+  let v = s_parse_i32_prefix(tr, def_val)
+  r4_free(tr)
+  return v
+}
+
+// Resolve var(--name, fallback) recursively (depth-limited). Returns an owned string handle.
+//@needs heap
+fn css_resolve_vars_rec(val_h: Int, vars_kv: Int, depth: Int) -> Int {
+  if val_h <= 0 { return s_empty() }
+  if depth > 8 || s_find_lit(val_h, "var(") < 0 { return s_clone(val_h) }
+  let n = r4_len(val_h)
+  let b = buf_new()
+  let mut i = 0
+  while i < n {
+    if i + 4 <= n && s_starts_ci_at(val_h, i, "var(") != 0 {
+      let mut j = i + 4
+      let mut pd = 1
+      while j < n && pd > 0 {
+        let ch = r4_get8(val_h, j)
+        if ch == 40 { pd = pd + 1 }
+        else if ch == 41 { pd = pd - 1 }
+        if pd > 0 { j = j + 1 }
+      }
+      let inner = s_slice(val_h, i + 4, j)
+      let comma = s_find_byte_from(inner, 0, 44)
+      let name_r = if comma >= 0 { s_slice(inner, 0, comma) } else { s_clone(inner) }
+      let name_t = s_trim(name_r); r4_free(name_r)
+      let fb_r = if comma >= 0 { s_slice(inner, comma + 1, r4_len(inner)) } else { s_empty() }
+      let fb_t = s_trim(fb_r); r4_free(fb_r)
+      r4_free(inner)
+      let found = if vars_kv > 0 { kv_get(vars_kv, name_t) } else { 0 }
+      r4_free(name_t)
+      if found > 0 {
+        let rep = css_resolve_vars_rec(found, vars_kv, depth + 1)
+        bp_owned(b, rep)
+      } else if r4_len(fb_t) > 0 {
+        let rep = css_resolve_vars_rec(fb_t, vars_kv, depth + 1)
+        bp_owned(b, rep)
+      }
+      r4_free(fb_t)
+      i = if j < n { j + 1 } else { n }
+    } else {
+      buf_push_byte(b, r4_get8(val_h, i))
+      i = i + 1
+    }
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn css_resolve_vars(val_h: Int, vars_kv: Int) -> Int {
+  return css_resolve_vars_rec(val_h, vars_kv, 0)
+}
+
+// --- Property Name Normalization (camelCase -> kebab-case) ---
+
+//@needs heap
+fn css_norm_prop(name_h: Int) -> Int {
+  let b = buf_new()
+  let n = r4_len(name_h)
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(name_h, i)
+    if c >= 65 && c <= 90 {
+      buf_push_byte(b, 45)
+      buf_push_byte(b, c + 32)
+    } else {
+      buf_push_byte(b, c)
+    }
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// --- Declaration List Parsing (into kv handle, quote- and paren-safe) ---
+
+//@needs heap
+fn css_parse_decls_into(kv: Int, raw_h: Int) -> Int {
+  if raw_h <= 0 { return 0 }
+  let n = r4_len(raw_h)
+  let mut i = 0
+  while i < n {
+    let mut j = i
+    let mut pd = 0
+    let mut q = 0
+    let mut colon = -1
+    while j < n {
+      let c = r4_get8(raw_h, j)
+      if q != 0 {
+        if c == q { q = 0 }
+      } else if c == 34 || c == 39 {
+        q = c
+      } else if c == 40 {
+        pd = pd + 1
+      } else if c == 41 && pd > 0 {
+        pd = pd - 1
+      } else if c == 58 && pd == 0 && colon < 0 {
+        colon = j
+      } else if c == 59 && pd == 0 {
+        break
+      }
+      j = j + 1
+    }
+    let end = j
+    if colon > i && colon < end {
+      let kr = s_slice(raw_h, i, colon)
+      let kt = s_trim(kr)
+      r4_free(kr)
+      let kl = s_lower(kt)
+      r4_free(kt)
+      let vr = s_slice(raw_h, colon + 1, end)
+      let vt = s_trim(vr)
+      r4_free(vr)
+      if r4_len(kl) > 0 {
+        kv_set_owned(kv, kl, vt)
+      } else {
+        r4_free(kl)
+        r4_free(vt)
+      }
+    }
+    i = end + 1
+  }
+  return 0
+}
+
+// Compute CSS selector specificity = id*100 + class_or_attr_or_pseudo*10 + tag.
+//@needs heap
+fn css_specificity(sel_h: Int) -> Int {
+  let mut spec = 0
+  let n = r4_len(sel_h)
+  let mut i = 0
+  let mut in_word = 0
+  let mut in_br = 0
+  while i < n {
+    let c = r4_get8(sel_h, i)
+    if c == 91 { spec = spec + 10; in_br = 1; in_word = 0 }
+    else if c == 93 { in_br = 0 }
+    else if in_br == 0 {
+      if c == 35 { spec = spec + 100; in_word = 1 }
+      else if c == 46 { spec = spec + 10; in_word = 1 }
+      else if c == 58 {
+        if i + 4 <= n && s_starts_ci_at(sel_h, i, ":not") != 0 {
+          in_word = 1
+        } else {
+          spec = spec + 10
+          in_word = 1
+        }
+      } else if c == 42 || c == 40 || c == 41 || c == 44 || s_is_ws_byte(c) != 0 || c == 62 || c == 43 || c == 126 {
+        in_word = 0
+      } else if in_word == 0 {
+        spec = spec + 1
+        in_word = 1
+      }
+    }
+    i = i + 1
+  }
+  return spec
+}
+
+// Strip /* ... */ comments from stylesheet.
+//@needs heap
+fn css_strip_comments(s_h: Int) -> Int {
+  let n = r4_len(s_h)
+  let b = buf_new()
+  let mut i = 0
+  while i < n {
+    if i + 1 < n && r4_get8(s_h, i) == 47 && r4_get8(s_h, i + 1) == 42 {
+      let mut j = i + 2
+      while j + 1 < n && !(r4_get8(s_h, j) == 42 && r4_get8(s_h, j + 1) == 47) { j = j + 1 }
+      i = if j + 1 < n { j + 2 } else { n }
+    } else {
+      buf_push_byte(b, r4_get8(s_h, i))
+      i = i + 1
+    }
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Evaluate a single @media feature clause against vp_w and dark_mode.
+//@needs heap
+fn css_eval_media_clause(clause_h: Int, vp_w: Int, dark_mode: Int) -> Int {
+  let tr = s_trim(clause_h)
+  let lw = s_lower(tr)
+  r4_free(tr)
+  let n = r4_len(lw)
+  if n == 0 { r4_free(lw); return 1 }
+  let mut neg = 0
+  let mut body = s_clone(lw)
+  if s_starts_lit(lw, "not ") != 0 {
+    neg = 1
+    let sub = s_slice(lw, 4, n)
+    r4_free(body)
+    body = s_trim(sub)
+    r4_free(sub)
+  }
+  r4_free(lw)
+  let bl = r4_len(body)
+  let mut ok = 1
+  if s_starts_lit(body, "only ") != 0 {
+    let sub = s_slice(body, 5, bl)
+    r4_free(body)
+    body = s_trim(sub)
+    r4_free(sub)
+  }
+  if s_eq_lit(body, "all") != 0 || s_eq_lit(body, "screen") != 0 {
+    ok = 1
+  } else if s_eq_lit(body, "print") != 0 {
+    ok = 0
+  } else if r4_len(body) >= 2 && r4_get8(body, 0) == 40 && r4_get8(body, r4_len(body) - 1) == 41 {
+    let inner = s_slice(body, 1, r4_len(body) - 1)
+    let colon = s_find_byte_from(inner, 0, 58)
+    if colon > 0 {
+      let fk_r = s_slice(inner, 0, colon); let fk = s_trim(fk_r); r4_free(fk_r)
+      let fv_r = s_slice(inner, colon + 1, r4_len(inner)); let fv = s_trim(fv_r); r4_free(fv_r)
+      if s_eq_lit(fk, "max-width") != 0 {
+        ok = if vp_w <= css_parse_px(fv, 99999) { 1 } else { 0 }
+      } else if s_eq_lit(fk, "min-width") != 0 {
+        ok = if vp_w >= css_parse_px(fv, 0) { 1 } else { 0 }
+      } else if s_eq_lit(fk, "prefers-color-scheme") != 0 {
+        if s_eq_lit(fv, "dark") != 0 { ok = if dark_mode != 0 { 1 } else { 0 } }
+        else if s_eq_lit(fv, "light") != 0 { ok = if dark_mode == 0 { 1 } else { 0 } }
+        else { ok = 0 }
+      } else {
+        ok = 0
+      }
+      r4_free(fk); r4_free(fv)
+    }
+    r4_free(inner)
+  }
+  r4_free(body)
+  if neg != 0 { return if ok == 0 { 1 } else { 0 } }
+  return ok
+}
+
+//@needs heap
+fn css_eval_media(cond_h: Int, vp_w: Int, dark_mode: Int) -> Int {
+  let n = r4_len(cond_h)
+  let mut i = 0
+  let mut g0 = 0
+  while i <= n {
+    let is_end = if i == n { 1 } else { 0 }
+    let ch = if is_end == 0 { r4_get8(cond_h, i) } else { 44 }
+    if is_end != 0 || ch == 44 {
+      let grp_r = s_slice(cond_h, g0, i)
+      let grp = s_trim(grp_r); r4_free(grp_r)
+      let gl = r4_len(grp)
+      if gl > 0 {
+        let mut all_ok = 1
+        let mut j = 0
+        let mut c0 = 0
+        let mut pd = 0
+        while j <= gl {
+          let end_g = if j == gl { 1 } else { 0 }
+          let c = if end_g == 0 { r4_get8(grp, j) } else { 0 }
+          if c == 40 { pd = pd + 1 }
+          else if c == 41 && pd > 0 { pd = pd - 1 }
+          let is_and = if end_g == 0 && pd == 0 && j + 5 <= gl &&
+            s_is_ws_byte(r4_get8(grp, j)) != 0 &&
+            s_starts_ci_at(grp, j + 1, "and") != 0 &&
+            s_is_ws_byte(r4_get8(grp, j + 4)) != 0 { 1 } else { 0 }
+          if end_g != 0 || is_and != 0 {
+            let cl_s = s_slice(grp, c0, j)
+            if css_eval_media_clause(cl_s, vp_w, dark_mode) == 0 { all_ok = 0 }
+            r4_free(cl_s)
+            if all_ok == 0 { break }
+            if is_and != 0 { j = j + 4; c0 = j + 1 }
+          }
+          j = j + 1
+        }
+        r4_free(grp)
+        if all_ok != 0 { return 1 }
+      } else {
+        r4_free(grp)
+      }
+      g0 = i + 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Parse stylesheet text with brace-depth matching, @media evaluation, and rule appending.
+//@needs heap
+fn css_parse_stylesheet(d: Int, css_h: Int) -> Int {
+  let clean = css_strip_comments(css_h)
+  let rules = r4_get32(d, 15)
+  let vp_w = if r4_get32(d, 12) > 0 { r4_get32(d, 12) } else { 1280 }
+  let cs_env = "FOLIO_COLOR_SCHEME"
+  let cs_val = folio_env_get(cs_env)
+  r4_free(cs_env)
+  let dark_mode = if cs_val > 0 {
+    let dm = if s_eq_ci_lit(cs_val, "dark") != 0 { 1 } else { 0 }
+    r4_free(cs_val)
+    dm
+  } else { 0 }
+  let n = r4_len(clean)
+  let mut i = 0
+  while i < n {
+    let lb = s_find_byte_from(clean, i, 123)
+    if lb < 0 { break }
+    // Find matching '}' respecting nested braces and quotes
+    let mut j = lb + 1
+    let mut depth = 1
+    let mut q = 0
+    while j < n && depth > 0 {
+      let c = r4_get8(clean, j)
+      if q != 0 {
+        if c == q { q = 0 }
+      } else if c == 34 || c == 39 {
+        q = c
+      } else if c == 123 {
+        depth = depth + 1
+      } else if c == 125 {
+        depth = depth - 1
+      }
+      if depth > 0 { j = j + 1 }
+    }
+    if depth != 0 { break }
+    let rb = j
+    let sel_list = s_slice(clean, i, lb)
+    let body = s_slice(clean, lb + 1, rb)
+    let st = s_trim(sel_list)
+    r4_free(sel_list)
+    if r4_len(st) > 0 {
+      if r4_get8(st, 0) == 64 {
+        if s_starts_ci_lit(st, "@media") != 0 {
+          let cond_r = s_slice(st, 6, r4_len(st))
+          let cond_t = s_trim(cond_r); r4_free(cond_r)
+          if css_eval_media(cond_t, vp_w, dark_mode) != 0 {
+            css_parse_stylesheet(d, body)
+          }
+          r4_free(cond_t)
+        }
+      } else {
+        let sl = r4_len(st)
+        let mut si = 0
+        let mut s0 = 0
+        let mut pd = 0
+        let mut br = 0
+        while si <= sl {
+          let end = if si == sl { 1 } else { 0 }
+          let ch = if end == 0 { r4_get8(st, si) } else { 44 }
+          if ch == 91 { br = 1 }
+          else if ch == 93 { br = 0 }
+          else if ch == 40 && br == 0 { pd = pd + 1 }
+          else if ch == 41 && br == 0 && pd > 0 { pd = pd - 1 }
+          if end != 0 || (ch == 44 && br == 0 && pd == 0) {
+            let sr = s_slice(st, s0, si)
+            let one_sel = s_trim(sr)
+            r4_free(sr)
+            if r4_len(one_sel) > 0 {
+              let decls = kv_new()
+              css_parse_decls_into(decls, body)
+              let rule = r4_alloc(12)
+              r4_set32(rule, 0, one_sel)
+              r4_set32(rule, 1, css_specificity(one_sel))
+              r4_set32(rule, 2, decls)
+              vec_push(rules, rule)
+            } else {
+              r4_free(one_sel)
+            }
+            s0 = si + 1
+          }
+          si = si + 1
+        }
+      }
+    }
+    r4_free(st)
+    r4_free(body)
+    i = rb + 1
+  }
+  r4_free(clean)
+  return 0
+}
+
+// --- Computed Style Struct ---
+
+// Computed style layout (256 bytes = 64 words):
+//   [40]=grid_cols_vec, [41]=col_gap, [42]=row_gap, [43]=grid_col_span
+//   [44]=z_index, [45]=opacity (0..255, default 255)
+//   [46]=grad_c0, [47]=grad_c1, [48]=grad_angle (deg, default 180)
+//   [49]=shadow_col, [50]=shadow_ox, [51]=shadow_oy, [52]=shadow_blur, [53]=shadow_spread
+//   [54]=tf_tx, [55]=tf_ty, [56]=tf_scale_q8 (default 256)
+//   [57]=right (CSS_AUTO), [58]=bottom (CSS_AUTO), [59]=has_z
+//   [60]=calc_w_h (0 or owned string), [61]=calc_h_h (0 or owned string)
+//@needs heap
+fn css_style_new() -> Int {
+  let st = r4_alloc(256)
+  let mut i = 0
+  while i < 64 { r4_set32(st, i, 0); i = i + 1 }
+  r4_set32(st, 0, DISP_BLOCK)
+  r4_set32(st, 3, CSS_AUTO)
+  r4_set32(st, 4, CSS_AUTO)
+  r4_set32(st, 5, CSS_AUTO)
+  r4_set32(st, 6, CSS_AUTO)
+  r4_set32(st, 8, CSS_AUTO)
+  r4_set32(st, 25, u_pack_rgba(0, 0, 0, 255))
+  r4_set32(st, 26, 16)
+  r4_set32(st, 27, 400)
+  r4_set32(st, 28, 24)
+  r4_set32(st, 40, 0)
+  r4_set32(st, 41, -1)
+  r4_set32(st, 42, -1)
+  r4_set32(st, 43, 1)
+  r4_set32(st, 45, 255)
+  r4_set32(st, 48, 180)
+  r4_set32(st, 56, 256)
+  r4_set32(st, 57, CSS_AUTO)
+  r4_set32(st, 58, CSS_AUTO)
+  return st
+}
+
+//@needs heap
+fn css_style_free(st: Int) -> Int {
+  if st <= 0 { return 0 }
+  let gc = r4_get32(st, 40)
+  if gc > 0 { vec_free(gc) }
+  let cw_s = r4_get32(st, 60)
+  if cw_s > 0 { r4_free(cw_s) }
+  let ch_s = r4_get32(st, 61)
+  if ch_s > 0 { r4_free(ch_s) }
+  return r4_free(st)
+}
+
+//@needs heap
+fn css_parse_grid_track_tok(tok_h: Int) -> Int {
+  let tr = s_trim(tok_h)
+  let mut res = CSS_AUTO
+  if s_ends_ci_lit(tr, "fr") != 0 {
+    let f = u_clamp(s_parse_i32_prefix(tr, 1), 1, 1000)
+    res = -f
+  } else if s_eq_ci_lit(tr, "auto") != 0 {
+    res = CSS_AUTO
+  } else {
+    res = u_max(0, s_parse_i32_prefix(tr, 0))
+  }
+  r4_free(tr)
+  return res
+}
+
+//@needs heap
+fn css_parse_grid_tracks_into(out_vec: Int, raw_h: Int) -> Int {
+  let n = r4_len(raw_h)
+  let mut i = 0
+  while i < n && vec_len(out_vec) < 64 {
+    while i < n && s_is_ws_byte(r4_get8(raw_h, i)) != 0 { i = i + 1 }
+    if i >= n { break }
+    let s = i
+    let mut depth = 0
+    while i < n {
+      let c = r4_get8(raw_h, i)
+      if c == 40 { depth = depth + 1 }
+      else if c == 41 { if depth > 0 { depth = depth - 1 } }
+      else if depth == 0 && s_is_ws_byte(c) != 0 { break }
+      i = i + 1
+    }
+    let tk = s_slice(raw_h, s, i)
+    if s_starts_ci_lit(tk, "repeat(") != 0 {
+      let lp = s_find_byte_from(tk, 0, 40)
+      let cm = s_find_byte_from(tk, lp + 1, 44)
+      let rp = s_last_byte(tk, 41)
+      if lp >= 0 && cm > lp && rp > cm {
+        let cnt_s = s_slice(tk, lp + 1, cm)
+        let cnt = u_clamp(s_parse_i32_prefix(cnt_s, 1), 1, 64)
+        r4_free(cnt_s)
+        let body_r = s_slice(tk, cm + 1, rp)
+        let body = s_trim(body_r)
+        r4_free(body_r)
+        let sub = vec_new()
+        let bn = r4_len(body)
+        let mut bi = 0
+        while bi < bn && vec_len(sub) < 16 {
+          while bi < bn && s_is_ws_byte(r4_get8(body, bi)) != 0 { bi = bi + 1 }
+          let bs = bi
+          let mut bd = 0
+          while bi < bn {
+            let bc = r4_get8(body, bi)
+            if bc == 40 { bd = bd + 1 }
+            else if bc == 41 { if bd > 0 { bd = bd - 1 } }
+            else if bd == 0 && s_is_ws_byte(bc) != 0 { break }
+            bi = bi + 1
+          }
+          if bi > bs {
+            let stk = s_slice(body, bs, bi)
+            if s_starts_ci_lit(stk, "minmax(") != 0 {
+              let mc = s_find_byte_from(stk, 7, 44)
+              let mr = s_last_byte(stk, 41)
+              if mc > 0 && mr > mc {
+                let mx = s_slice(stk, mc + 1, mr)
+                vec_push(sub, css_parse_grid_track_tok(mx))
+                r4_free(mx)
+              } else {
+                vec_push(sub, -1)
+              }
+            } else {
+              vec_push(sub, css_parse_grid_track_tok(stk))
+            }
+            r4_free(stk)
+          }
+        }
+        r4_free(body)
+        let mut r = 0
+        while r < cnt && vec_len(out_vec) < 64 {
+          let mut si = 0
+          while si < vec_len(sub) && vec_len(out_vec) < 64 {
+            vec_push(out_vec, vec_get(sub, si))
+            si = si + 1
+          }
+          r = r + 1
+        }
+        vec_free(sub)
+      }
+    } else if s_starts_ci_lit(tk, "minmax(") != 0 {
+      let mc = s_find_byte_from(tk, 7, 44)
+      let mr = s_last_byte(tk, 41)
+      if mc > 0 && mr > mc {
+        let mx = s_slice(tk, mc + 1, mr)
+        vec_push(out_vec, css_parse_grid_track_tok(mx))
+        r4_free(mx)
+      } else {
+        vec_push(out_vec, -1)
+      }
+    } else if r4_len(tk) > 0 {
+      vec_push(out_vec, css_parse_grid_track_tok(tk))
+    }
+    r4_free(tk)
+  }
+  return vec_len(out_vec)
+}
+
+//@needs heap
+fn css_parse_grid_span(val_h: Int) -> Int {
+  let tr = s_trim(val_h)
+  let mut sp = 1
+  if s_starts_ci_lit(tr, "span ") != 0 {
+    let rest = s_slice(tr, 5, r4_len(tr))
+    sp = u_clamp(s_parse_i32_prefix(rest, 1), 1, 64)
+    r4_free(rest)
+  } else {
+    let sl = s_find_byte_from(tr, 0, 47)
+    if sl > 0 {
+      let a_s = s_slice(tr, 0, sl)
+      let b_r = s_slice(tr, sl + 1, r4_len(tr))
+      let b_s = s_trim(b_r)
+      r4_free(b_r)
+      if s_starts_ci_lit(b_s, "span ") != 0 {
+        let rest = s_slice(b_s, 5, r4_len(b_s))
+        sp = u_clamp(s_parse_i32_prefix(rest, 1), 1, 64)
+        r4_free(rest)
+      } else {
+        let a = s_parse_i32_prefix(a_s, 1)
+        let b = s_parse_i32_prefix(b_s, a + 1)
+        sp = u_clamp(b - a, 1, 64)
+      }
+      r4_free(a_s)
+      r4_free(b_s)
+    }
+  }
+  r4_free(tr)
+  return sp
+}
+
+//@needs heap
+fn css_parse_4box(st: Int, base_idx: Int, val_h: Int) -> Int {
+  let toks = vec_new()
+  let n = r4_len(val_h)
+  let mut i = 0
+  while i < n && vec_len(toks) < 4 {
+    while i < n && s_is_ws_byte(r4_get8(val_h, i)) != 0 { i = i + 1 }
+    let s = i
+    while i < n && s_is_ws_byte(r4_get8(val_h, i)) == 0 { i = i + 1 }
+    if i > s {
+      let tk = s_slice(val_h, s, i)
+      vec_push(toks, css_parse_px(tk, 0))
+      r4_free(tk)
+    }
+  }
+  let nt = vec_len(toks)
+  if nt == 1 {
+    let v0 = vec_get(toks, 0)
+    r4_set32(st, base_idx + 0, v0)
+    r4_set32(st, base_idx + 1, v0)
+    r4_set32(st, base_idx + 2, v0)
+    r4_set32(st, base_idx + 3, v0)
+  } else if nt == 2 {
+    let v0 = vec_get(toks, 0)
+    let v1 = vec_get(toks, 1)
+    r4_set32(st, base_idx + 0, v0)
+    r4_set32(st, base_idx + 1, v1)
+    r4_set32(st, base_idx + 2, v0)
+    r4_set32(st, base_idx + 3, v1)
+  } else if nt == 3 {
+    let v0 = vec_get(toks, 0)
+    let v1 = vec_get(toks, 1)
+    let v2 = vec_get(toks, 2)
+    r4_set32(st, base_idx + 0, v0)
+    r4_set32(st, base_idx + 1, v1)
+    r4_set32(st, base_idx + 2, v2)
+    r4_set32(st, base_idx + 3, v1)
+  } else if nt >= 4 {
+    r4_set32(st, base_idx + 0, vec_get(toks, 0))
+    r4_set32(st, base_idx + 1, vec_get(toks, 1))
+    r4_set32(st, base_idx + 2, vec_get(toks, 2))
+    r4_set32(st, base_idx + 3, vec_get(toks, 3))
+  }
+  vec_free(toks)
+  return 0
+}
+
+//@needs heap
+fn css_apply_border(st: Int, side: Int, val_h: Int) -> Int {
+  let tr = s_trim(val_h)
+  if s_eq_ci_lit(tr, "none") != 0 || s_eq_ci_lit(tr, "0") != 0 {
+    r4_free(tr)
+    if side < 0 {
+      r4_set32(st, 18, 0); r4_set32(st, 19, 0); r4_set32(st, 20, 0); r4_set32(st, 21, 0)
+    } else {
+      r4_set32(st, 18 + side, 0)
+    }
+    return 0
+  }
+  let mut bw = 1
+  let mut bcol = u_pack_rgba(200, 200, 216, 255)
+  let n = r4_len(tr)
+  let mut i = 0
+  while i < n {
+    while i < n && s_is_ws_byte(r4_get8(tr, i)) != 0 { i = i + 1 }
+    let s = i
+    while i < n && s_is_ws_byte(r4_get8(tr, i)) == 0 { i = i + 1 }
+    if i > s {
+      let tk = s_slice(tr, s, i)
+      let c0 = r4_get8(tk, 0)
+      if c0 >= 48 && c0 <= 57 { bw = u_max(0, s_parse_i32_prefix(tk, 1)) }
+      else if c0 == 35 || s_starts_ci_lit(tk, "rgb") != 0 { bcol = css_parse_color(tk) }
+      else if s_eq_ci_lit(tk, "solid") == 0 && s_eq_ci_lit(tk, "dashed") == 0 {
+        let nc = css_parse_color(tk)
+        if nc != 0 { bcol = nc }
+      }
+      r4_free(tk)
+    }
+  }
+  r4_free(tr)
+  if side < 0 {
+    r4_set32(st, 18, bw); r4_set32(st, 19, bw); r4_set32(st, 20, bw); r4_set32(st, 21, bw)
+    r4_set32(st, 22, bcol)
+  } else {
+    r4_set32(st, 18 + side, bw)
+    if side == 2 { r4_set32(st, 38, bcol); r4_set32(st, 39, 1) }
+    else { r4_set32(st, 22, bcol) }
+  }
+  return 0
+}
+
+// Parse shorthand `font: [weight] size[/lh] family`
+//@needs heap
+fn css_apply_font(st: Int, val_h: Int) -> Int {
+  if s_eq_ci_lit(val_h, "inherit") != 0 { return 0 }
+  if s_contains_ci_lit(val_h, "monospace") != 0 || s_contains_ci_lit(val_h, "Code") != 0 || s_contains_ci_lit(val_h, "Courier") != 0 {
+    r4_set32(st, 37, 1)
+  }
+  let n = r4_len(val_h)
+  let mut i = 0
+  while i < n {
+    while i < n && s_is_ws_byte(r4_get8(val_h, i)) != 0 { i = i + 1 }
+    let s = i
+    while i < n && s_is_ws_byte(r4_get8(val_h, i)) == 0 { i = i + 1 }
+    if i > s {
+      let tk = s_slice(val_h, s, i)
+      if s_eq_ci_lit(tk, "bold") != 0 || s_eq_ci_lit(tk, "700") != 0 || s_eq_ci_lit(tk, "600") != 0 {
+        r4_set32(st, 27, 700)
+      } else if s_contains_ci_lit(tk, "px") != 0 {
+        let sl = s_find_byte_from(tk, 0, 47)
+        let fs = u_clamp(s_parse_i32_prefix(tk, 16), 8, 96)
+        r4_set32(st, 26, fs)
+        if sl >= 0 {
+          let lh_s = s_slice(tk, sl + 1, r4_len(tk))
+          if s_contains_ci_lit(lh_s, "px") != 0 {
+            r4_set32(st, 28, u_max(fs, s_parse_i32_prefix(lh_s, fs * 3 / 2)))
+          } else {
+            let mul = s_parse_i32_prefix(lh_s, 1)
+            r4_set32(st, 28, u_max(fs, if mul >= 2 { fs * mul } else { fs * 3 / 2 }))
+          }
+          r4_free(lh_s)
+        } else {
+          r4_set32(st, 28, fs * 3 / 2)
+        }
+      }
+      r4_free(tk)
+    }
+  }
+  return 0
+}
+
+// Parse linear-gradient([dir,] c0, ..., c1) into st[46..48].
+//@needs heap
+fn css_parse_gradient(st: Int, raw_h: Int) -> Int {
+  let pos = s_find_lit(raw_h, "linear-gradient(")
+  let lc = if pos >= 0 { pos } else { -1 }
+  if lc < 0 { return 0 }
+  let start = lc + 16
+  let n = r4_len(raw_h)
+  let mut j = start
+  let mut pd = 1
+  while j < n && pd > 0 {
+    let ch = r4_get8(raw_h, j)
+    if ch == 40 { pd = pd + 1 }
+    else if ch == 41 { pd = pd - 1 }
+    if pd > 0 { j = j + 1 }
+  }
+  let inner = s_slice(raw_h, start, j)
+  let il = r4_len(inner)
+  let parts = vec_new()
+  let mut i = 0
+  let mut p0 = 0
+  let mut ipd = 0
+  while i <= il {
+    let end_i = if i == il { 1 } else { 0 }
+    let c = if end_i == 0 { r4_get8(inner, i) } else { 44 }
+    if c == 40 { ipd = ipd + 1 }
+    else if c == 41 && ipd > 0 { ipd = ipd - 1 }
+    if end_i != 0 || (c == 44 && ipd == 0) {
+      let sr = s_slice(inner, p0, i)
+      let st_ = s_trim(sr); r4_free(sr)
+      if r4_len(st_) > 0 { vec_push(parts, st_) } else { r4_free(st_) }
+      p0 = i + 1
+    }
+    i = i + 1
+  }
+  r4_free(inner)
+  let np = vec_len(parts)
+  let mut angle = 180
+  let mut idx = 0
+  if np >= 2 {
+    let first = vec_get(parts, 0)
+    if s_starts_ci_lit(first, "to ") != 0 {
+      if s_contains_ci_lit(first, "right") != 0 && s_contains_ci_lit(first, "bottom") != 0 { angle = 135 }
+      else if s_contains_ci_lit(first, "right") != 0 && s_contains_ci_lit(first, "top") != 0 { angle = 45 }
+      else if s_contains_ci_lit(first, "left") != 0 && s_contains_ci_lit(first, "bottom") != 0 { angle = 225 }
+      else if s_contains_ci_lit(first, "left") != 0 && s_contains_ci_lit(first, "top") != 0 { angle = 315 }
+      else if s_contains_ci_lit(first, "right") != 0 { angle = 90 }
+      else if s_contains_ci_lit(first, "left") != 0 { angle = 270 }
+      else if s_contains_ci_lit(first, "top") != 0 { angle = 0 }
+      else { angle = 180 }
+      idx = 1
+    } else if s_contains_ci_lit(first, "deg") != 0 {
+      angle = s_parse_i32_prefix(first, 180)
+      idx = 1
+    }
+  }
+  if np - idx >= 2 {
+    let c0_tok = vec_get(parts, idx)
+    let c1_tok = vec_get(parts, np - 1)
+    let sp0 = s_find_byte_from(c0_tok, 0, 32)
+    let c0_s = if sp0 > 0 && s_starts_ci_lit(c0_tok, "rgb") == 0 { s_slice(c0_tok, 0, sp0) } else { s_clone(c0_tok) }
+    let sp1 = s_find_byte_from(c1_tok, 0, 32)
+    let c1_s = if sp1 > 0 && s_starts_ci_lit(c1_tok, "rgb") == 0 { s_slice(c1_tok, 0, sp1) } else { s_clone(c1_tok) }
+    let c0 = css_parse_color(c0_s)
+    let c1 = css_parse_color(c1_s)
+    r4_free(c0_s); r4_free(c1_s)
+    r4_set32(st, 46, c0)
+    r4_set32(st, 47, c1)
+    r4_set32(st, 48, angle)
+  }
+  let mut k = 0
+  while k < np { r4_free(vec_get(parts, k)); k = k + 1 }
+  vec_free(parts)
+  return 1
+}
+
+// Parse box-shadow: ox oy [blur] [spread] color (or none).
+//@needs heap
+fn css_parse_shadow(st: Int, raw_h: Int) -> Int {
+  let tr = s_trim(raw_h)
+  if s_eq_ci_lit(tr, "none") != 0 || r4_len(tr) == 0 {
+    r4_set32(st, 49, 0)
+    r4_free(tr)
+    return 0
+  }
+  // Use first shadow if comma-separated outside parens
+  let n = r4_len(tr)
+  let mut i = 0
+  let mut pd = 0
+  let mut end_first = n
+  while i < n {
+    let ch = r4_get8(tr, i)
+    if ch == 40 { pd = pd + 1 }
+    else if ch == 41 && pd > 0 { pd = pd - 1 }
+    else if ch == 44 && pd == 0 { end_first = i; break }
+    i = i + 1
+  }
+  let first = s_slice(tr, 0, end_first)
+  r4_free(tr)
+  let fl = r4_len(first)
+  let mut ox = 0
+  let mut oy = 0
+  let mut blur = 0
+  let mut spread = 0
+  let mut col = u_pack_rgba(0, 0, 0, 64)
+  let mut num_i = 0
+  i = 0
+  while i < fl {
+    while i < fl && s_is_ws_byte(r4_get8(first, i)) != 0 { i = i + 1 }
+    if i >= fl { break }
+    let s = i
+    let mut tpd = 0
+    while i < fl {
+      let c = r4_get8(first, i)
+      if c == 40 { tpd = tpd + 1 }
+      else if c == 41 && tpd > 0 { tpd = tpd - 1 }
+      else if tpd == 0 && s_is_ws_byte(c) != 0 { break }
+      i = i + 1
+    }
+    let tok = s_slice(first, s, i)
+    let c0 = r4_get8(tok, 0)
+    if s_eq_ci_lit(tok, "inset") != 0 {
+      // skip inset flag gracefully
+    } else if (c0 >= 48 && c0 <= 57) || c0 == 45 || c0 == 43 {
+      let v = css_parse_px(tok, 0)
+      if num_i == 0 { ox = v }
+      else if num_i == 1 { oy = v }
+      else if num_i == 2 { blur = u_max(0, v) }
+      else if num_i == 3 { spread = v }
+      num_i = num_i + 1
+    } else {
+      let cc = css_parse_color(tok)
+      if cc != 0 { col = cc }
+    }
+    r4_free(tok)
+  }
+  r4_free(first)
+  r4_set32(st, 49, col)
+  r4_set32(st, 50, ox)
+  r4_set32(st, 51, oy)
+  r4_set32(st, 52, blur)
+  r4_set32(st, 53, spread)
+  return 0
+}
+
+// Parse transform: translate(x,y) translateX(x) translateY(y) scale(s)
+//@needs heap
+fn css_parse_transform(st: Int, raw_h: Int) -> Int {
+  let tr = s_trim(raw_h)
+  let mut tx = 0
+  let mut ty = 0
+  let mut sc_q8 = 256
+  if s_eq_ci_lit(tr, "none") == 0 {
+    let n = r4_len(tr)
+    let mut i = 0
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(tr, i)) != 0 { i = i + 1 }
+      let fs = i
+      while i < n && r4_get8(tr, i) != 40 && s_is_ws_byte(r4_get8(tr, i)) == 0 { i = i + 1 }
+      if i >= n || r4_get8(tr, i) != 40 { break }
+      let fn_name = s_slice(tr, fs, i)
+      i = i + 1
+      let a_s = i
+      while i < n && r4_get8(tr, i) != 41 { i = i + 1 }
+      let args = s_slice(tr, a_s, i)
+      if i < n { i = i + 1 }
+      if s_eq_ci_lit(fn_name, "translate") != 0 {
+        let cm = s_find_byte_from(args, 0, 44)
+        if cm >= 0 {
+          let ax = s_slice(args, 0, cm)
+          let ay = s_slice(args, cm + 1, r4_len(args))
+          tx = tx + css_parse_px(ax, 0)
+          ty = ty + css_parse_px(ay, 0)
+          r4_free(ax); r4_free(ay)
+        } else {
+          tx = tx + css_parse_px(args, 0)
+        }
+      } else if s_eq_ci_lit(fn_name, "translatex") != 0 {
+        tx = tx + css_parse_px(args, 0)
+      } else if s_eq_ci_lit(fn_name, "translatey") != 0 {
+        ty = ty + css_parse_px(args, 0)
+      } else if s_eq_ci_lit(fn_name, "scale") != 0 {
+        let cm = s_find_byte_from(args, 0, 44)
+        let ax = if cm >= 0 { s_slice(args, 0, cm) } else { s_clone(args) }
+        let sq = s_parse_f256_prefix(ax, 256)
+        r4_free(ax)
+        if sq > 0 { sc_q8 = (sc_q8 * sq + 128) / 256 }
+      }
+      r4_free(fn_name)
+      r4_free(args)
+    }
+  }
+  r4_free(tr)
+  r4_set32(st, 54, tx)
+  r4_set32(st, 55, ty)
+  r4_set32(st, 56, u_clamp(sc_q8, 16, 2048))
+  return 0
+}
+
+//@needs heap
+fn css_apply_prop(st: Int, k: Int, v: Int) -> Int {
+  if s_eq_ci_lit(k, "display") != 0 {
+    if s_eq_ci_lit(v, "none") != 0 { r4_set32(st, 0, DISP_NONE) }
+    else if s_eq_ci_lit(v, "block") != 0 { r4_set32(st, 0, DISP_BLOCK) }
+    else if s_eq_ci_lit(v, "inline") != 0 { r4_set32(st, 0, DISP_INLINE) }
+    else if s_eq_ci_lit(v, "inline-block") != 0 { r4_set32(st, 0, DISP_INLINE_BLOCK) }
+    else if s_eq_ci_lit(v, "flex") != 0 { r4_set32(st, 0, DISP_FLEX) }
+    else if s_eq_ci_lit(v, "grid") != 0 { r4_set32(st, 0, DISP_GRID) }
+    else if s_eq_ci_lit(v, "table") != 0 { r4_set32(st, 0, DISP_TABLE) }
+    else if s_eq_ci_lit(v, "table-row") != 0 { r4_set32(st, 0, DISP_TABLE_ROW) }
+    else if s_eq_ci_lit(v, "table-cell") != 0 { r4_set32(st, 0, DISP_TABLE_CELL) }
+    else if s_eq_ci_lit(v, "table-row-group") != 0 || s_eq_ci_lit(v, "table-header-group") != 0 { r4_set32(st, 0, DISP_TABLE_GROUP) }
+  } else if s_eq_ci_lit(k, "visibility") != 0 {
+    if s_eq_ci_lit(v, "hidden") != 0 || s_eq_ci_lit(v, "collapse") != 0 { r4_set32(st, 1, 1) }
+    else { r4_set32(st, 1, 0) }
+  } else if s_eq_ci_lit(k, "position") != 0 {
+    if s_eq_ci_lit(v, "fixed") != 0 { r4_set32(st, 2, POS_FIXED) }
+    else if s_eq_ci_lit(v, "absolute") != 0 { r4_set32(st, 2, POS_ABS) }
+    else if s_eq_ci_lit(v, "relative") != 0 { r4_set32(st, 2, POS_REL) }
+    else { r4_set32(st, 2, POS_STATIC) }
+  } else if s_eq_ci_lit(k, "left") != 0 { r4_set32(st, 3, css_parse_px(v, CSS_AUTO)) }
+  else if s_eq_ci_lit(k, "top") != 0 { r4_set32(st, 4, css_parse_px(v, CSS_AUTO)) }
+  else if s_eq_ci_lit(k, "right") != 0 { r4_set32(st, 57, css_parse_px(v, CSS_AUTO)) }
+  else if s_eq_ci_lit(k, "bottom") != 0 { r4_set32(st, 58, css_parse_px(v, CSS_AUTO)) }
+  else if s_eq_ci_lit(k, "z-index") != 0 {
+    r4_set32(st, 44, s_parse_i32_prefix(v, 0))
+    r4_set32(st, 59, 1)
+  } else if s_eq_ci_lit(k, "opacity") != 0 {
+    let q8 = s_parse_f256_prefix(v, 256)
+    r4_set32(st, 45, u_clamp((q8 * 255 + 128) / 256, 0, 255))
+  } else if s_eq_ci_lit(k, "width") != 0 {
+    let old_cw = r4_get32(st, 60)
+    if old_cw > 0 { r4_free(old_cw); r4_set32(st, 60, 0) }
+    if s_starts_ci_lit(v, "calc(") != 0 && s_find_byte_from(v, 0, 37) >= 0 {
+      r4_set32(st, 60, s_clone(v))
+      r4_set32(st, 5, CSS_AUTO)
+      r4_set32(st, 36, 0)
+    } else if s_ends_ci_lit(v, "%") != 0 {
+      r4_set32(st, 36, u_clamp(s_parse_i32_prefix(v, 100), 1, 100))
+      r4_set32(st, 5, CSS_AUTO)
+    } else {
+      r4_set32(st, 5, css_parse_px(v, CSS_AUTO))
+      r4_set32(st, 36, 0)
+    }
+  } else if s_eq_ci_lit(k, "height") != 0 {
+    let old_ch = r4_get32(st, 61)
+    if old_ch > 0 { r4_free(old_ch); r4_set32(st, 61, 0) }
+    if s_starts_ci_lit(v, "calc(") != 0 && s_find_byte_from(v, 0, 37) >= 0 {
+      r4_set32(st, 61, s_clone(v))
+      r4_set32(st, 6, CSS_AUTO)
+    } else {
+      r4_set32(st, 6, css_parse_px(v, CSS_AUTO))
+    }
+  } else if s_eq_ci_lit(k, "min-width") != 0 { r4_set32(st, 7, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "max-width") != 0 {
+    if s_eq_ci_lit(v, "none") != 0 { r4_set32(st, 8, CSS_AUTO) }
+    else { r4_set32(st, 8, css_parse_px(v, CSS_AUTO)) }
+  } else if s_eq_ci_lit(k, "box-sizing") != 0 {
+    r4_set32(st, 9, if s_eq_ci_lit(v, "border-box") != 0 { 1 } else { 0 })
+  } else if s_eq_ci_lit(k, "margin") != 0 { css_parse_4box(st, 10, v) }
+  else if s_eq_ci_lit(k, "margin-top") != 0 { r4_set32(st, 10, css_parse_px(v, 0)) }
+  else if s_eq_ci_lit(k, "margin-right") != 0 { r4_set32(st, 11, css_parse_px(v, 0)) }
+  else if s_eq_ci_lit(k, "margin-bottom") != 0 { r4_set32(st, 12, css_parse_px(v, 0)) }
+  else if s_eq_ci_lit(k, "margin-left") != 0 { r4_set32(st, 13, css_parse_px(v, 0)) }
+  else if s_eq_ci_lit(k, "padding") != 0 { css_parse_4box(st, 14, v) }
+  else if s_eq_ci_lit(k, "padding-top") != 0 { r4_set32(st, 14, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "padding-right") != 0 { r4_set32(st, 15, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "padding-bottom") != 0 { r4_set32(st, 16, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "padding-left") != 0 { r4_set32(st, 17, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "border") != 0 { css_apply_border(st, -1, v) }
+  else if s_eq_ci_lit(k, "border-top") != 0 { css_apply_border(st, 0, v) }
+  else if s_eq_ci_lit(k, "border-right") != 0 { css_apply_border(st, 1, v) }
+  else if s_eq_ci_lit(k, "border-bottom") != 0 { css_apply_border(st, 2, v) }
+  else if s_eq_ci_lit(k, "border-left") != 0 { css_apply_border(st, 3, v) }
+  else if s_eq_ci_lit(k, "border-radius") != 0 { r4_set32(st, 23, u_max(0, css_parse_px(v, 0))) }
+  else if s_eq_ci_lit(k, "background") != 0 || s_eq_ci_lit(k, "background-image") != 0 {
+    if s_contains_ci_lit(v, "linear-gradient(") != 0 {
+      css_parse_gradient(st, v)
+    } else if s_eq_ci_lit(k, "background") != 0 {
+      r4_set32(st, 46, 0)
+      r4_set32(st, 24, css_parse_color(v))
+    } else {
+      r4_set32(st, 46, 0)
+    }
+  } else if s_eq_ci_lit(k, "background-color") != 0 {
+    r4_set32(st, 24, css_parse_color(v))
+  } else if s_eq_ci_lit(k, "box-shadow") != 0 {
+    css_parse_shadow(st, v)
+  } else if s_eq_ci_lit(k, "transform") != 0 {
+    css_parse_transform(st, v)
+  } else if s_eq_ci_lit(k, "color") != 0 {
+    let c = css_parse_color(v)
+    if c != 0 { r4_set32(st, 25, c) }
+  } else if s_eq_ci_lit(k, "font") != 0 { css_apply_font(st, v) }
+  else if s_eq_ci_lit(k, "font-size") != 0 {
+    let fs = u_clamp(css_parse_px(v, 16), 8, 96)
+    r4_set32(st, 26, fs)
+    r4_set32(st, 28, fs * 3 / 2)
+  } else if s_eq_ci_lit(k, "font-weight") != 0 {
+    if s_eq_ci_lit(v, "bold") != 0 || s_parse_i32_prefix(v, 400) >= 600 { r4_set32(st, 27, 700) }
+    else { r4_set32(st, 27, 400) }
+  } else if s_eq_ci_lit(k, "line-height") != 0 {
+    let fs = r4_get32(st, 26)
+    if s_contains_ci_lit(v, "px") != 0 { r4_set32(st, 28, u_max(fs, css_parse_px(v, fs))) }
+    else { r4_set32(st, 28, u_max(fs, fs * 3 / 2)) }
+  } else if s_eq_ci_lit(k, "text-align") != 0 {
+    if s_eq_ci_lit(v, "center") != 0 { r4_set32(st, 29, 1) }
+    else if s_eq_ci_lit(v, "right") != 0 { r4_set32(st, 29, 2) }
+    else { r4_set32(st, 29, 0) }
+  } else if s_eq_ci_lit(k, "text-transform") != 0 {
+    if s_eq_ci_lit(v, "uppercase") != 0 { r4_set32(st, 30, 1) }
+    else if s_eq_ci_lit(v, "lowercase") != 0 { r4_set32(st, 30, 2) }
+    else { r4_set32(st, 30, 0) }
+  } else if s_eq_ci_lit(k, "flex-direction") != 0 {
+    r4_set32(st, 31, if s_eq_ci_lit(v, "column") != 0 { 1 } else { 0 })
+  } else if s_eq_ci_lit(k, "flex") != 0 {
+    r4_set32(st, 32, u_max(0, s_parse_i32_prefix(v, 1)))
+  } else if s_eq_ci_lit(k, "gap") != 0 {
+    let tr = s_trim(v)
+    let sp = s_find_byte_from(tr, 0, 32)
+    if sp > 0 {
+      let s0 = s_slice(tr, 0, sp)
+      let s1 = s_slice(tr, sp + 1, r4_len(tr))
+      let rg = u_max(0, css_parse_px(s0, 0))
+      let cg = u_max(0, css_parse_px(s1, rg))
+      r4_free(s0); r4_free(s1)
+      r4_set32(st, 33, rg)
+      r4_set32(st, 42, rg)
+      r4_set32(st, 41, cg)
+    } else {
+      let g = u_max(0, css_parse_px(tr, 0))
+      r4_set32(st, 33, g)
+      r4_set32(st, 41, g)
+      r4_set32(st, 42, g)
+    }
+    r4_free(tr)
+  } else if s_eq_ci_lit(k, "column-gap") != 0 || s_eq_ci_lit(k, "grid-column-gap") != 0 {
+    r4_set32(st, 41, u_max(0, css_parse_px(v, 0)))
+  } else if s_eq_ci_lit(k, "row-gap") != 0 || s_eq_ci_lit(k, "grid-row-gap") != 0 {
+    r4_set32(st, 42, u_max(0, css_parse_px(v, 0)))
+  } else if s_eq_ci_lit(k, "grid-template-columns") != 0 {
+    let old_gc = r4_get32(st, 40)
+    if old_gc > 0 { vec_free(old_gc) }
+    let gv = vec_new()
+    css_parse_grid_tracks_into(gv, v)
+    r4_set32(st, 40, gv)
+  } else if s_eq_ci_lit(k, "grid-column") != 0 || s_eq_ci_lit(k, "grid-column-end") != 0 {
+    r4_set32(st, 43, css_parse_grid_span(v))
+  } else if s_eq_ci_lit(k, "justify-content") != 0 {
+    if s_eq_ci_lit(v, "space-between") != 0 { r4_set32(st, 34, 1) }
+    else if s_eq_ci_lit(v, "center") != 0 { r4_set32(st, 34, 2) }
+    else if s_eq_ci_lit(v, "flex-end") != 0 || s_eq_ci_lit(v, "end") != 0 { r4_set32(st, 34, 3) }
+    else { r4_set32(st, 34, 0) }
+  } else if s_eq_ci_lit(k, "overflow") != 0 || s_eq_ci_lit(k, "overflow-y") != 0 {
+    if s_eq_ci_lit(v, "hidden") != 0 { r4_set32(st, 35, OV_HIDDEN) }
+    else if s_eq_ci_lit(v, "auto") != 0 { r4_set32(st, 35, OV_AUTO) }
+    else if s_eq_ci_lit(v, "scroll") != 0 { r4_set32(st, 35, OV_SCROLL) }
+    else { r4_set32(st, 35, OV_VISIBLE) }
+  }
+  return 0
+}
+
+// Live inline style mutation from JS (el.style.background = 'red')
+//@needs heap
+fn css_set_inline_prop(d: Int, nid: Int, prop_h: Int, val_h: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 || r4_get32(nd, 0) != NODE_ELEM { return 0 }
+  let mut ikv = r4_get32(nd, 19)
+  if ikv <= 0 {
+    ikv = kv_new()
+    let attr = dom_get_attr_lit(d, nid, "style")
+    if attr > 0 { css_parse_decls_into(ikv, attr) }
+    r4_set32(nd, 19, ikv)
+  }
+  let k_norm = css_norm_prop(prop_h)
+  kv_set_owned(ikv, k_norm, s_clone(val_h))
+  dom_mark_dirty(d)
+  return 0
+}
+
+//@needs heap
+fn css_get_inline_prop(d: Int, nid: Int, prop_h: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 || r4_get32(nd, 0) != NODE_ELEM { return s_empty() }
+  let k_norm = css_norm_prop(prop_h)
+  let ikv = r4_get32(nd, 19)
+  if ikv > 0 {
+    let v = kv_get(ikv, k_norm)
+    r4_free(k_norm)
+    if v > 0 { return s_clone(v) }
+    return s_empty()
+  }
+  let attr = dom_get_attr_lit(d, nid, "style")
+  if attr > 0 {
+    let tmp = kv_new()
+    css_parse_decls_into(tmp, attr)
+    let v = kv_get(tmp, k_norm)
+    let out = if v > 0 { s_clone(v) } else { s_empty() }
+    kv_free(tmp)
+    r4_free(k_norm)
+    return out
+  }
+  r4_free(k_norm)
+  return s_empty()
+}
+
+// Apply UA defaults for element tag
+//@needs heap
+fn css_apply_ua(d: Int, nid: Int, st: Int) -> Int {
+  let tag = dom_tag(d, nid)
+  if s_eq_ci_lit(tag, "head") != 0 || s_eq_ci_lit(tag, "style") != 0 || s_eq_ci_lit(tag, "script") != 0 || s_eq_ci_lit(tag, "title") != 0 || s_eq_ci_lit(tag, "meta") != 0 || s_eq_ci_lit(tag, "link") != 0 || s_eq_ci_lit(tag, "noscript") != 0 || s_eq_ci_lit(tag, "option") != 0 {
+    r4_set32(st, 0, DISP_NONE)
+  } else if s_eq_ci_lit(tag, "body") != 0 {
+    r4_set32(st, 0, DISP_BLOCK)
+    r4_set32(st, 10, 8); r4_set32(st, 11, 8); r4_set32(st, 12, 8); r4_set32(st, 13, 8)
+    r4_set32(st, 24, u_pack_rgba(255, 255, 255, 255))
+  } else if s_eq_ci_lit(tag, "h1") != 0 {
+    r4_set32(st, 26, 32); r4_set32(st, 27, 700); r4_set32(st, 28, 40)
+    r4_set32(st, 10, 12); r4_set32(st, 12, 12)
+  } else if s_eq_ci_lit(tag, "h2") != 0 {
+    r4_set32(st, 26, 22); r4_set32(st, 27, 700); r4_set32(st, 28, 30)
+    r4_set32(st, 10, 10); r4_set32(st, 12, 8)
+  } else if s_eq_ci_lit(tag, "h3") != 0 {
+    r4_set32(st, 26, 18); r4_set32(st, 27, 700); r4_set32(st, 28, 24)
+  } else if s_eq_ci_lit(tag, "p") != 0 {
+    r4_set32(st, 10, 8); r4_set32(st, 12, 8)
+  } else if s_eq_ci_lit(tag, "pre") != 0 {
+    r4_set32(st, 37, 1)
+  } else if s_eq_ci_lit(tag, "table") != 0 {
+    r4_set32(st, 0, DISP_TABLE)
+  } else if s_eq_ci_lit(tag, "thead") != 0 || s_eq_ci_lit(tag, "tbody") != 0 {
+    r4_set32(st, 0, DISP_TABLE_GROUP)
+  } else if s_eq_ci_lit(tag, "tr") != 0 {
+    r4_set32(st, 0, DISP_TABLE_ROW)
+  } else if s_eq_ci_lit(tag, "td") != 0 || s_eq_ci_lit(tag, "th") != 0 {
+    r4_set32(st, 0, DISP_TABLE_CELL)
+    r4_set32(st, 14, 4); r4_set32(st, 15, 6); r4_set32(st, 16, 4); r4_set32(st, 17, 6)
+    if s_eq_ci_lit(tag, "th") != 0 { r4_set32(st, 27, 700) }
+  } else if s_eq_ci_lit(tag, "span") != 0 || s_eq_ci_lit(tag, "a") != 0 || s_eq_ci_lit(tag, "label") != 0 || s_eq_ci_lit(tag, "strong") != 0 || s_eq_ci_lit(tag, "em") != 0 {
+    r4_set32(st, 0, DISP_INLINE)
+    if s_eq_ci_lit(tag, "a") != 0 { r4_set32(st, 25, u_pack_rgba(40, 80, 200, 255)) }
+    if s_eq_ci_lit(tag, "strong") != 0 { r4_set32(st, 27, 700) }
+  } else if s_eq_ci_lit(tag, "button") != 0 || s_eq_ci_lit(tag, "input") != 0 || s_eq_ci_lit(tag, "select") != 0 || s_eq_ci_lit(tag, "textarea") != 0 {
+    r4_set32(st, 0, DISP_INLINE_BLOCK)
+    r4_set32(st, 14, 4); r4_set32(st, 15, 8); r4_set32(st, 16, 4); r4_set32(st, 17, 8)
+    r4_set32(st, 18, 1); r4_set32(st, 19, 1); r4_set32(st, 20, 1); r4_set32(st, 21, 1)
+    r4_set32(st, 22, u_pack_rgba(180, 180, 200, 255))
+    r4_set32(st, 24, if s_eq_ci_lit(tag, "button") != 0 { u_pack_rgba(235, 235, 245, 255) } else { u_pack_rgba(255, 255, 255, 255) })
+    r4_set32(st, 23, 4)
+  } else if s_eq_ci_lit(tag, "canvas") != 0 || s_eq_ci_lit(tag, "iframe") != 0 || s_eq_ci_lit(tag, "svg") != 0 || s_eq_ci_lit(tag, "img") != 0 {
+    r4_set32(st, 0, DISP_INLINE_BLOCK)
+  }
+  if dom_has_attr_lit(d, nid, "hidden") != 0 || dom_has_attr_lit(d, nid, "inert") != 0 {
+    r4_set32(st, 0, DISP_NONE)
+  }
+  return 0
+}
+
+//@needs heap
+fn css_collect_styles_rec(d: Int, nid: Int) -> Int {
+  if dom_kind(d, nid) == NODE_ELEM && dom_is_tag(d, nid, "style") != 0 {
+    let txt = dom_text_content(d, nid)
+    css_parse_stylesheet(d, txt)
+    r4_free(txt)
+    return 0
+  }
+  let ch = dom_children(d, nid)
+  if ch > 0 {
+    let mut i = 0
+    while i < vec_len(ch) {
+      css_collect_styles_rec(d, vec_get(ch, i))
+      i = i + 1
+    }
+  }
+  return 0
+}
+
+//@needs heap
+fn css_apply_decl_with_vars(st: Int, vars_kv: Int, k: Int, v: Int, saved_keys: Int, saved_vals: Int) -> Int {
+  if r4_len(k) >= 2 && r4_get8(k, 0) == 45 && r4_get8(k, 1) == 45 {
+    let old = kv_get(vars_kv, k)
+    vec_push(saved_keys, s_clone(k))
+    vec_push(saved_vals, if old > 0 { s_clone(old) } else { 0 })
+    let rv = css_resolve_vars(v, vars_kv)
+    kv_set_owned(vars_kv, s_clone(k), rv)
+    return 0
+  }
+  if kv_len(vars_kv) > 0 && s_find_lit(v, "var(") >= 0 {
+    let rv = css_resolve_vars(v, vars_kv)
+    css_apply_prop(st, k, rv)
+    r4_free(rv)
+    return 0
+  }
+  if s_find_lit(v, "var(") >= 0 {
+    let rv = css_resolve_vars(v, vars_kv)
+    css_apply_prop(st, k, rv)
+    r4_free(rv)
+    return 0
+  }
+  return css_apply_prop(st, k, v)
+}
+
+//@needs heap
+fn css_compute_rec(d: Int, nid: Int, parent_st: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return 0 }
+  if r4_get32(nd, 0) == NODE_ELEM && (r4_get32(nd, 7) & NF_REMOVED) == 0 {
+    let st = css_style_new()
+    // Inherit from parent computed style
+    if parent_st > 0 {
+      r4_set32(st, 1, r4_get32(parent_st, 1))
+      r4_set32(st, 25, r4_get32(parent_st, 25))
+      r4_set32(st, 26, r4_get32(parent_st, 26))
+      r4_set32(st, 27, r4_get32(parent_st, 27))
+      r4_set32(st, 28, r4_get32(parent_st, 28))
+      r4_set32(st, 29, r4_get32(parent_st, 29))
+      r4_set32(st, 30, r4_get32(parent_st, 30))
+      r4_set32(st, 37, r4_get32(parent_st, 37))
+    }
+    css_apply_ua(d, nid, st)
+
+    let vars_kv = r4_get32(d, 17)
+    let saved_keys = vec_new()
+    let saved_vals = vec_new()
+
+    // Match stylesheet rules sorted by (spec, order)
+    let rules = r4_get32(d, 15)
+    let matched_idx = vec_new()
+    let matched_spec = vec_new()
+    let mut ri = 0
+    while ri < vec_len(rules) {
+      let rule = vec_get(rules, ri)
+      if dom_matches(d, nid, r4_get32(rule, 0)) != 0 {
+        vec_push(matched_idx, ri)
+        vec_push(matched_spec, r4_get32(rule, 1))
+      }
+      ri = ri + 1
+    }
+    // Insertion sort ascending by specificity (preserves source order on ties)
+    let nm = vec_len(matched_idx)
+    let mut i = 1
+    while i < nm {
+      let ki = vec_get(matched_idx, i)
+      let ks = vec_get(matched_spec, i)
+      let mut j = i - 1
+      while j >= 0 && vec_get(matched_spec, j) > ks {
+        vec_set(matched_idx, j + 1, vec_get(matched_idx, j))
+        vec_set(matched_spec, j + 1, vec_get(matched_spec, j))
+        j = j - 1
+      }
+      vec_set(matched_idx, j + 1, ki)
+      vec_set(matched_spec, j + 1, ks)
+      i = i + 1
+    }
+    // Pass 1: apply custom properties (--*) before normal properties in same element
+    i = 0
+    while i < nm {
+      let rule = vec_get(rules, vec_get(matched_idx, i))
+      let decls = r4_get32(rule, 2)
+      let mut di = 0
+      while di < kv_len(decls) {
+        let dk = kv_key_at(decls, di)
+        if r4_len(dk) >= 2 && r4_get8(dk, 0) == 45 && r4_get8(dk, 1) == 45 {
+          css_apply_decl_with_vars(st, vars_kv, dk, kv_val_at(decls, di), saved_keys, saved_vals)
+        }
+        di = di + 1
+      }
+      i = i + 1
+    }
+    let mut ikv = r4_get32(nd, 19)
+    if ikv <= 0 {
+      let sa = dom_get_attr_lit(d, nid, "style")
+      if sa > 0 {
+        ikv = kv_new()
+        css_parse_decls_into(ikv, sa)
+        r4_set32(nd, 19, ikv)
+      }
+    }
+    if ikv > 0 {
+      let mut di = 0
+      while di < kv_len(ikv) {
+        let dk = kv_key_at(ikv, di)
+        if r4_len(dk) >= 2 && r4_get8(dk, 0) == 45 && r4_get8(dk, 1) == 45 {
+          css_apply_decl_with_vars(st, vars_kv, dk, kv_val_at(ikv, di), saved_keys, saved_vals)
+        }
+        di = di + 1
+      }
+    }
+    // Pass 2: apply normal properties with var(...) resolved
+    i = 0
+    while i < nm {
+      let rule = vec_get(rules, vec_get(matched_idx, i))
+      let decls = r4_get32(rule, 2)
+      let mut di = 0
+      while di < kv_len(decls) {
+        let dk = kv_key_at(decls, di)
+        if !(r4_len(dk) >= 2 && r4_get8(dk, 0) == 45 && r4_get8(dk, 1) == 45) {
+          css_apply_decl_with_vars(st, vars_kv, dk, kv_val_at(decls, di), saved_keys, saved_vals)
+        }
+        di = di + 1
+      }
+      i = i + 1
+    }
+    vec_free(matched_idx)
+    vec_free(matched_spec)
+
+    if ikv > 0 {
+      let mut di = 0
+      while di < kv_len(ikv) {
+        let dk = kv_key_at(ikv, di)
+        if !(r4_len(dk) >= 2 && r4_get8(dk, 0) == 45 && r4_get8(dk, 1) == 45) {
+          css_apply_decl_with_vars(st, vars_kv, dk, kv_val_at(ikv, di), saved_keys, saved_vals)
+        }
+        di = di + 1
+      }
+    }
+
+    // Re-enforce hidden/inert HTML attributes
+    if dom_has_attr_lit(d, nid, "hidden") != 0 || dom_has_attr_lit(d, nid, "inert") != 0 {
+      r4_set32(st, 0, DISP_NONE)
+    }
+
+    let old = r4_get32(nd, 18)
+    if old > 0 { css_style_free(old) }
+    r4_set32(nd, 18, st)
+
+    if r4_get32(st, 0) != DISP_NONE {
+      let ch = r4_get32(nd, 3)
+      if ch > 0 {
+        let mut ci = 0
+        while ci < vec_len(ch) {
+          css_compute_rec(d, vec_get(ch, ci), st)
+          ci = ci + 1
+        }
+      }
+    }
+
+    // Restore scoped custom properties in reverse order
+    let mut si = vec_len(saved_keys) - 1
+    while si >= 0 {
+      let sk = vec_get(saved_keys, si)
+      let sv = vec_get(saved_vals, si)
+      if sv > 0 {
+        kv_set_owned(vars_kv, sk, sv)
+      } else {
+        kv_del(vars_kv, sk)
+        r4_free(sk)
+      }
+      si = si - 1
+    }
+    vec_free(saved_keys)
+    vec_free(saved_vals)
+    return 0
+  }
+  let ch = r4_get32(nd, 3)
+  if ch > 0 {
+    let mut ci = 0
+    while ci < vec_len(ch) {
+      css_compute_rec(d, vec_get(ch, ci), parent_st)
+      ci = ci + 1
+    }
+  }
+  return 0
+}
+
+//@needs heap
+fn css_compute_all(d: Int) -> Int {
+  dom_free_styles(d)
+  let ext_css = r4_get32(d, 16)
+  if ext_css > 0 {
+    let mut i = 0
+    while i < vec_len(ext_css) {
+      let cs = vec_get(ext_css, i)
+      if cs > 0 { css_parse_stylesheet(d, cs) }
+      i = i + 1
+    }
+  }
+  css_collect_styles_rec(d, 0)
+  css_compute_rec(d, 0, 0)
+  return 0
+}
+
+//@needs heap
+fn css_style_of(d: Int, nid: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return 0 }
+  return r4_get32(nd, 18)
+}
+
+//@needs heap
+fn css_is_visible(d: Int, nid: Int) -> Int {
+  let mut cur = nid
+  while cur >= 0 {
+    let nd = dom_node(d, cur)
+    if nd <= 0 { return 0 }
+    if r4_get32(nd, 0) == NODE_ELEM {
+      if (r4_get32(nd, 7) & NF_REMOVED) != 0 { return 0 }
+      if dom_has_attr_lit(d, cur, "hidden") != 0 || dom_has_attr_lit(d, cur, "inert") != 0 { return 0 }
+      let ah = dom_get_attr_lit(d, cur, "aria-hidden")
+      if ah > 0 && s_eq_ci_lit(ah, "true") != 0 { return 0 }
+      let st = r4_get32(nd, 18)
+      if st > 0 {
+        if r4_get32(st, 0) == DISP_NONE { return 0 }
+        if r4_get32(st, 1) != 0 { return 0 }
+      }
+    }
+    cur = r4_get32(nd, 2)
+  }
+  return 1
+}

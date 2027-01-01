@@ -1,0 +1,789 @@
+// Folio Runelle 1.1.0: Native Charts (Bar/Line) & Mermaid Diagram Renderer
+module diagrams
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+// Fast anti-aliased rounded rectangle backed by C11 folio_px_fill_round_rect.
+//@needs heap
+fn pnt_fill_round_rect_fast(cv: Int, x: Int, y: Int, rw: Int, rh: Int, rad_in: Int, rgba: Int) -> Int {
+  if rw <= 0 || rh <= 0 { return 0 }
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  let px = c2d_pixels(cv)
+  let wh_pack = (w & 65535) | ((h & 65535) << 16)
+  return folio_px_fill_round_rect(px, wh_pack, x, y, rw, rh, rad_in, rgba)
+}
+
+//@needs heap
+fn diag_draw_text(cv: Int, x: Int, y: Int, txt_h: Int, col: Int, px_size: Int, font_slot: Int) -> Int {
+  let sp = (px_size & 65535) | ((font_slot & 255) << 16)
+  let adv = folio_ttf_draw_text(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), x, y, txt_h, col, sp)
+  if adv >= 0 { return adv }
+  let sc = lay_font_scale(px_size)
+  c2d_draw_text8(cv, x, y, txt_h, col, sc)
+  return r4_len(txt_h) * 8 * sc
+}
+
+//@needs heap
+fn diag_draw_thick_line(cv: Int, x0: Int, y0: Int, x1: Int, y1: Int, col: Int) -> Int {
+  c2d_draw_line_aa(cv, x0, y0, x1, y1, col)
+  c2d_draw_line_aa(cv, x0, y0 + 1, x1, y1 + 1, col)
+  if y0 == y1 { return 0 }
+  c2d_draw_line_aa(cv, x0 + 1, y0, x1 + 1, y1, col)
+  return 0
+}
+
+// Format small positive int cleanly into buffer (for Y-axis ticks)
+//@needs heap
+fn diag_tick_label(v: Int) -> Int {
+  if v >= 1000 && (v % 1000) == 0 {
+    let k = v / 1000
+    let b = buf_new()
+    buf_push_i32(b, k)
+    buf_push_byte(b, 107)
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  return str_from_i32(v)
+}
+
+// Render bar or line chart directly onto a Canvas2D handle.
+//@needs heap
+fn diag_render_chart(cv: Int, labels_vec: Int, ds_names_vec: Int, ds_colors_vec: Int, ds_vals_vecs: Int, chart_type_h: Int) -> Int {
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  let px = c2d_pixels(cv)
+  folio_px_clear_clip()
+  folio_px_fill_rect(px, w, h, 0, 0, w, h, u_pack_rgba(251, 251, 255, 255))
+
+  let n_lbl = vec_len(labels_vec)
+  let n_ds = vec_len(ds_vals_vecs)
+  if n_lbl == 0 || n_ds == 0 { return 0 }
+
+  let mut max_v = 1
+  let mut d_i = 0
+  while d_i < n_ds {
+    let vals = vec_get(ds_vals_vecs, d_i)
+    let mut k = 0
+    while k < vec_len(vals) {
+      let v = vec_get(vals, k)
+      if v > max_v { max_v = v }
+      k = k + 1
+    }
+    d_i = d_i + 1
+  }
+  let mut y_max = max_v
+  if y_max > 1000 { y_max = ((y_max + 999) / 1000) * 1000 }
+  else if y_max > 100 { y_max = ((y_max + 99) / 100) * 100 }
+  else if y_max > 10 { y_max = ((y_max + 9) / 10) * 10 }
+
+  let pad_l = 44
+  let pad_r = 16
+  let pad_t = 34
+  let pad_b = 28
+  let plot_w = u_max(20, w - pad_l - pad_r)
+  let plot_h = u_max(20, h - pad_t - pad_b)
+
+  let grid_col = u_pack_rgba(226, 226, 240, 255)
+  let axis_col = u_pack_rgba(122, 119, 153, 255)
+
+  // Draw top legend
+  let mut lx = pad_l
+  d_i = 0
+  while d_i < n_ds {
+    let col = vec_get(ds_colors_vec, d_i)
+    let nm = vec_get(ds_names_vec, d_i)
+    pnt_fill_round_rect_fast(cv, lx, 10, 12, 12, 2, col)
+    let tw = diag_draw_text(cv, lx + 17, 9, nm, u_pack_rgba(30, 27, 58, 255), 12, 0)
+    lx = lx + 17 + tw + 16
+    d_i = d_i + 1
+  }
+
+  // Horizontal gridlines & Y ticks (0, 25%, 50%, 75%, 100%)
+  let mut ti = 0
+  while ti <= 4 {
+    let ty = pad_t + plot_h - (plot_h * ti) / 4
+    folio_px_fill_rect(px, w, h, pad_l, ty, plot_w, 1, if ti == 0 { axis_col } else { grid_col })
+    let tv = (y_max * ti) / 4
+    let tl = diag_tick_label(tv)
+    let tw = lay_measure_str_w(tl, 11, 0)
+    diag_draw_text(cv, u_max(2, pad_l - tw - 7), ty - 7, tl, axis_col, 11, 0)
+    r4_free(tl)
+    ti = ti + 1
+  }
+
+  let cat_w = plot_w / n_lbl
+  let is_line = s_eq_ci_lit(chart_type_h, "line")
+
+  if is_line != 0 {
+    d_i = 0
+    while d_i < n_ds {
+      let col = vec_get(ds_colors_vec, d_i)
+      let vals = vec_get(ds_vals_vecs, d_i)
+      let mut prev_x = -1
+      let mut prev_y = -1
+      let mut ci = 0
+      while ci < n_lbl && ci < vec_len(vals) {
+        let v = u_clamp(vec_get(vals, ci), 0, y_max)
+        let cx = pad_l + ci * cat_w + cat_w / 2
+        let cy = pad_t + plot_h - (v * plot_h) / y_max
+        if prev_x >= 0 { diag_draw_thick_line(cv, prev_x, prev_y, cx, cy, col) }
+        pnt_fill_round_rect_fast(cv, cx - 3, cy - 3, 7, 7, 3, col)
+        prev_x = cx
+        prev_y = cy
+        ci = ci + 1
+      }
+      d_i = d_i + 1
+    }
+  } else {
+    let group_pad = u_max(8, cat_w / 6)
+    let inner_cw = u_max(n_ds * 4, cat_w - group_pad * 2)
+    let bar_gap = 4
+    let bar_w = u_max(4, (inner_cw - bar_gap * (n_ds - 1)) / n_ds)
+    let mut ci = 0
+    while ci < n_lbl {
+      let gx = pad_l + ci * cat_w + group_pad
+      d_i = 0
+      while d_i < n_ds {
+        let col = vec_get(ds_colors_vec, d_i)
+        let vals = vec_get(ds_vals_vecs, d_i)
+        let v = if ci < vec_len(vals) { u_clamp(vec_get(vals, ci), 0, y_max) } else { 0 }
+        let bh = if v > 0 { u_max(2, (v * plot_h) / y_max) } else { 0 }
+        let bx = gx + d_i * (bar_w + bar_gap)
+        let by = pad_t + plot_h - bh
+        if bh > 0 {
+          if bh >= 6 && bar_w >= 6 {
+            pnt_fill_round_rect_fast(cv, bx, by, bar_w, bh, 3, col)
+            folio_px_fill_rect(px, w, h, bx, by + bh - 3, bar_w, 3, col)
+          } else {
+            folio_px_fill_rect(px, w, h, bx, by, bar_w, bh, col)
+          }
+        }
+        d_i = d_i + 1
+      }
+      ci = ci + 1
+    }
+  }
+
+  // X-axis category labels
+  let mut ci = 0
+  while ci < n_lbl {
+    let lb = vec_get(labels_vec, ci)
+    let lw = lay_measure_str_w(lb, 12, 0)
+    let lx2 = pad_l + ci * cat_w + (cat_w - lw) / 2
+    diag_draw_text(cv, u_max(0, lx2), pad_t + plot_h + 7, lb, u_pack_rgba(30, 27, 58, 255), 12, 0)
+    ci = ci + 1
+  }
+  return 1
+}
+
+// --- Mermaid Flowchart / Pie / Sequence Parser & Renderer ---
+
+// Parse node token "A[Ingest]" or "A" -> writes id_h to out[0], label_h to out[1]
+//@needs heap
+fn diag_parse_node_tok(raw_h: Int, out: Int) -> Int {
+  let tr = s_trim(raw_h)
+  let lb = s_find_byte_from(tr, 0, 91)
+  if lb > 0 {
+    let rb = s_last_byte(tr, 93)
+    let id_r = s_slice(tr, 0, lb)
+    let id_s = s_trim(id_r)
+    r4_free(id_r)
+    let lbl = if rb > lb { s_slice(tr, lb + 1, rb) } else { s_clone(id_s) }
+    r4_set32(out, 0, id_s)
+    r4_set32(out, 1, lbl)
+    r4_free(tr)
+    return 0
+  }
+  let lp = s_find_byte_from(tr, 0, 40)
+  if lp > 0 {
+    let rp = s_last_byte(tr, 41)
+    let id_r = s_slice(tr, 0, lp)
+    let id_s = s_trim(id_r)
+    r4_free(id_r)
+    let lbl = if rp > lp { s_slice(tr, lp + 1, rp) } else { s_clone(id_s) }
+    r4_set32(out, 0, id_s)
+    r4_set32(out, 1, lbl)
+    r4_free(tr)
+    return 0
+  }
+  r4_set32(out, 0, tr)
+  r4_set32(out, 1, s_clone(tr))
+  return 0
+}
+
+//@needs heap
+fn diag_find_or_add_node(ids_vec: Int, lbls_vec: Int, fills_vec: Int, strokes_vec: Int, id_h: Int, lbl_h: Int) -> Int {
+  let mut i = 0
+  while i < vec_len(ids_vec) {
+    if str_eq(vec_get(ids_vec, i), id_h) != 0 {
+      if r4_len(lbl_h) > r4_len(vec_get(lbls_vec, i)) {
+        r4_free(vec_get(lbls_vec, i))
+        vec_set(lbls_vec, i, s_clone(lbl_h))
+      }
+      return i
+    }
+    i = i + 1
+  }
+  vec_push(ids_vec, s_clone(id_h))
+  vec_push(lbls_vec, s_clone(lbl_h))
+  vec_push(fills_vec, u_pack_rgba(236, 236, 255, 255))
+  vec_push(strokes_vec, u_pack_rgba(91, 91, 240, 255))
+  return vec_len(ids_vec) - 1
+}
+
+//@needs heap
+fn diag_apply_classdef(line_h: Int, class_kv_fill: Int, class_kv_stroke: Int) -> Int {
+  // classDef step fill:#ECECFF;stroke:#5B5BF0;stroke-width:2px
+  let sp = s_slice(line_h, 9, r4_len(line_h))
+  let tr = s_trim(sp)
+  r4_free(sp)
+  let ws = s_find_byte_from(tr, 0, 32)
+  if ws <= 0 { r4_free(tr); return 0 }
+  let cname = s_slice(tr, 0, ws)
+  let body = s_slice(tr, ws + 1, r4_len(tr))
+  r4_free(tr)
+  let mut i = 0
+  let n = r4_len(body)
+  while i < n {
+    let semi = s_find_byte_from(body, i, 59)
+    let end = if semi >= 0 { semi } else { n }
+    let colon = s_find_byte_from(body, i, 58)
+    if colon > i && colon < end {
+      let kr = s_slice(body, i, colon)
+      let kt = s_trim(kr)
+      r4_free(kr)
+      let vr = s_slice(body, colon + 1, end)
+      let vt = s_trim(vr)
+      r4_free(vr)
+      if s_eq_ci_lit(kt, "fill") != 0 { kv_set_owned(class_kv_fill, s_clone(cname), s_clone(vt)) }
+      else if s_eq_ci_lit(kt, "stroke") != 0 { kv_set_owned(class_kv_stroke, s_clone(cname), s_clone(vt)) }
+      r4_free(kt)
+      r4_free(vt)
+    }
+    i = end + 1
+  }
+  r4_free(cname)
+  r4_free(body)
+  return 0
+}
+
+//@needs heap
+fn diag_render_mermaid(src_h: Int, width: Int, height: Int) -> Int {
+  let w = u_clamp(width, 200, 1600)
+  let h = u_clamp(height, 80, 1200)
+  let cv = c2d_new(w, h)
+  let px = c2d_pixels(cv)
+  folio_px_clear_clip()
+  folio_px_begin(px, w, h, u_pack_rgba(251, 251, 255, 255))
+
+  let ids = vec_new()
+  let lbls = vec_new()
+  let fills = vec_new()
+  let strokes = vec_new()
+  let e_from = vec_new()
+  let e_to = vec_new()
+  let cfill = kv_new()
+  let cstroke = kv_new()
+  let mut is_td = 0
+
+  let n = r4_len(src_h)
+  let mut pos = 0
+  let mut line_no = 0
+  let pair = r4_alloc(8)
+  while pos < n {
+    let nl = s_find_byte_from(src_h, pos, 10)
+    let end = if nl >= 0 { nl } else { n }
+    let lr = s_slice(src_h, pos, end)
+    let line = s_trim(lr)
+    r4_free(lr)
+    pos = end + 1
+    if r4_len(line) > 0 && s_starts_lit(line, "%%") == 0 {
+      if line_no == 0 {
+        if s_contains_ci_lit(line, "TD") != 0 || s_contains_ci_lit(line, "TB") != 0 { is_td = 1 }
+      } else if s_starts_ci_lit(line, "classDef ") != 0 {
+        diag_apply_classdef(line, cfill, cstroke)
+      } else if s_starts_ci_lit(line, "class ") != 0 {
+        let rest_r = s_slice(line, 6, r4_len(line))
+        let rest = s_trim(rest_r)
+        r4_free(rest_r)
+        let sp = s_last_byte(rest, 32)
+        if sp > 0 {
+          let list_s = s_slice(rest, 0, sp)
+          let cls_r = s_slice(rest, sp + 1, r4_len(rest))
+          let cls_s = s_trim(cls_r)
+          r4_free(cls_r)
+          let fc_s = kv_get(cfill, cls_s)
+          let sc_s = kv_get(cstroke, cls_s)
+          let fc = if fc_s > 0 { css_parse_color(fc_s) } else { 0 }
+          let sc = if sc_s > 0 { css_parse_color(sc_s) } else { 0 }
+          let mut li = 0
+          let ln = r4_len(list_s)
+          while li < ln {
+            let cm = s_find_byte_from(list_s, li, 44)
+            let ce = if cm >= 0 { cm } else { ln }
+            let ir = s_slice(list_s, li, ce)
+            let nid_s = s_trim(ir)
+            r4_free(ir)
+            let mut k = 0
+            while k < vec_len(ids) {
+              if str_eq(vec_get(ids, k), nid_s) != 0 {
+                if fc != 0 { vec_set(fills, k, fc) }
+                if sc != 0 { vec_set(strokes, k, sc) }
+              }
+              k = k + 1
+            }
+            r4_free(nid_s)
+            li = ce + 1
+          }
+          r4_free(list_s)
+          r4_free(cls_s)
+        }
+        r4_free(rest)
+      } else {
+        let arr = s_find_lit(line, "-->")
+        if arr > 0 {
+          let lhs = s_slice(line, 0, arr)
+          let rhs = s_slice(line, arr + 3, r4_len(line))
+          diag_parse_node_tok(lhs, pair)
+          let a_id = r4_get32(pair, 0)
+          let a_lbl = r4_get32(pair, 1)
+          let ai = diag_find_or_add_node(ids, lbls, fills, strokes, a_id, a_lbl)
+          r4_free(a_id); r4_free(a_lbl)
+          diag_parse_node_tok(rhs, pair)
+          let b_id = r4_get32(pair, 0)
+          let b_lbl = r4_get32(pair, 1)
+          let bi = diag_find_or_add_node(ids, lbls, fills, strokes, b_id, b_lbl)
+          r4_free(b_id); r4_free(b_lbl)
+          vec_push(e_from, ai)
+          vec_push(e_to, bi)
+          r4_free(lhs)
+          r4_free(rhs)
+        }
+      }
+      line_no = line_no + 1
+    }
+    r4_free(line)
+  }
+  r4_free(pair)
+
+  let nn = vec_len(ids)
+  if nn > 0 {
+    let bx_v = vec_new()
+    let by_v = vec_new()
+    let bw_v = vec_new()
+    let bh_v = vec_new()
+    let edge_col = u_pack_rgba(91, 91, 240, 255)
+    let txt_col = u_pack_rgba(30, 27, 58, 255)
+
+    if is_td == 0 {
+      let gap = u_max(28, (w - 40) / u_max(1, nn * 4))
+      let slot_w = (w - 40 - gap * (nn - 1)) / nn
+      let box_w = u_clamp(slot_w, 72, 180)
+      let box_h = u_clamp(h / 2, 42, 64)
+      let total_w = nn * box_w + (nn - 1) * gap
+      let start_x = u_max(12, (w - total_w) / 2)
+      let cy = (h - box_h) / 2
+      let mut i = 0
+      while i < nn {
+        vec_push(bx_v, start_x + i * (box_w + gap))
+        vec_push(by_v, cy)
+        vec_push(bw_v, box_w)
+        vec_push(bh_v, box_h)
+        i = i + 1
+      }
+    } else {
+      let gap = 22
+      let box_w = u_clamp(w / 2, 120, 240)
+      let box_h = u_max(28, (h - 24 - gap * (nn - 1)) / nn)
+      let sx = (w - box_w) / 2
+      let mut i = 0
+      while i < nn {
+        vec_push(bx_v, sx)
+        vec_push(by_v, 12 + i * (box_h + gap))
+        vec_push(bw_v, box_w)
+        vec_push(bh_v, box_h)
+        i = i + 1
+      }
+    }
+
+    // Draw edges + arrowheads first via fast C11 SVG rasterizer
+    folio_svg_begin(px, w, h, 0, 0, w, h)
+    let mut ei = 0
+    while ei < vec_len(e_from) {
+      let a = vec_get(e_from, ei)
+      let b = vec_get(e_to, ei)
+      if is_td == 0 {
+        let x0 = vec_get(bx_v, a) + vec_get(bw_v, a)
+        let y0 = vec_get(by_v, a) + vec_get(bh_v, a) / 2
+        let x1 = vec_get(bx_v, b)
+        let y1 = vec_get(by_v, b) + vec_get(bh_v, b) / 2
+        let lb = buf_new()
+        bp_lit(lb, "M "); buf_push_i32(lb, x0); bp_lit(lb, " "); buf_push_i32(lb, y0)
+        bp_lit(lb, " L "); buf_push_i32(lb, x1 - 6); bp_lit(lb, " "); buf_push_i32(lb, y1)
+        let ld = buf_to_str(lb); buf_free(lb)
+        folio_svg_draw_path(ld, 0, edge_col, 512, 0)
+        r4_free(ld)
+        let ab = buf_new()
+        bp_lit(ab, "M "); buf_push_i32(ab, x1); bp_lit(ab, " "); buf_push_i32(ab, y1)
+        bp_lit(ab, " L "); buf_push_i32(ab, x1 - 10); bp_lit(ab, " "); buf_push_i32(ab, y1 - 5)
+        bp_lit(ab, " L "); buf_push_i32(ab, x1 - 10); bp_lit(ab, " "); buf_push_i32(ab, y1 + 5)
+        bp_lit(ab, " Z")
+        let ad = buf_to_str(ab); buf_free(ab)
+        folio_svg_draw_path(ad, edge_col, 0, 0, 0)
+        r4_free(ad)
+      } else {
+        let x0 = vec_get(bx_v, a) + vec_get(bw_v, a) / 2
+        let y0 = vec_get(by_v, a) + vec_get(bh_v, a)
+        let x1 = vec_get(bx_v, b) + vec_get(bw_v, b) / 2
+        let y1 = vec_get(by_v, b)
+        let lb = buf_new()
+        bp_lit(lb, "M "); buf_push_i32(lb, x0); bp_lit(lb, " "); buf_push_i32(lb, y0)
+        bp_lit(lb, " L "); buf_push_i32(lb, x1); bp_lit(lb, " "); buf_push_i32(lb, y1 - 6)
+        let ld = buf_to_str(lb); buf_free(lb)
+        folio_svg_draw_path(ld, 0, edge_col, 512, 0)
+        r4_free(ld)
+        let ab = buf_new()
+        bp_lit(ab, "M "); buf_push_i32(ab, x1); bp_lit(ab, " "); buf_push_i32(ab, y1)
+        bp_lit(ab, " L "); buf_push_i32(ab, x1 - 5); bp_lit(ab, " "); buf_push_i32(ab, y1 - 10)
+        bp_lit(ab, " L "); buf_push_i32(ab, x1 + 5); bp_lit(ab, " "); buf_push_i32(ab, y1 - 10)
+        bp_lit(ab, " Z")
+        let ad = buf_to_str(ab); buf_free(ab)
+        folio_svg_draw_path(ad, edge_col, 0, 0, 0)
+        r4_free(ad)
+      }
+      ei = ei + 1
+    }
+    folio_svg_end()
+
+    // Draw nodes
+    let mut i = 0
+    while i < nn {
+      let x = vec_get(bx_v, i)
+      let y = vec_get(by_v, i)
+      let bw = vec_get(bw_v, i)
+      let bh = vec_get(bh_v, i)
+      let fc = vec_get(fills, i)
+      let sc = vec_get(strokes, i)
+      pnt_fill_round_rect_fast(cv, x, y, bw, bh, 8, sc)
+      pnt_fill_round_rect_fast(cv, x + 2, y + 2, u_max(1, bw - 4), u_max(1, bh - 4), 6, fc)
+      let lb = vec_get(lbls, i)
+      let use_ttf = folio_ttf_ready(1)
+      let tw = lay_measure_str_w(lb, 13, 1)
+      let ty = if use_ttf != 0 { y + (bh - 15) / 2 } else { y + (bh - 8) / 2 }
+      diag_draw_text(cv, x + u_max(4, (bw - tw) / 2), ty, lb, txt_col, 13, 1)
+      i = i + 1
+    }
+    vec_free(bx_v); vec_free(by_v); vec_free(bw_v); vec_free(bh_v)
+  }
+
+  let mut i = 0
+  while i < vec_len(ids) {
+    r4_free(vec_get(ids, i))
+    r4_free(vec_get(lbls, i))
+    i = i + 1
+  }
+  vec_free(ids); vec_free(lbls); vec_free(fills); vec_free(strokes)
+  vec_free(e_from); vec_free(e_to)
+  kv_free(cfill); kv_free(cstroke)
+  return cv
+}
+
+// --- Inline SVG Element Rasterizer ---
+
+// Parse decimal string into milli-units (x1000) for exact cubic Bezier shapes without floats in Runelle.
+//@needs heap
+fn diag_svg_parse_milli(s_h: Int, def_m: Int) -> Int {
+  if s_h <= 0 || r4_len(s_h) == 0 { return def_m }
+  let n = r4_len(s_h)
+  let mut i = 0
+  while i < n && s_is_ws_byte(r4_get8(s_h, i)) != 0 { i = i + 1 }
+  if i >= n { return def_m }
+  let mut neg = 0
+  if r4_get8(s_h, i) == 45 { neg = 1; i = i + 1 }
+  else if r4_get8(s_h, i) == 43 { i = i + 1 }
+  let mut whole = 0
+  let mut digits = 0
+  while i < n {
+    let c = r4_get8(s_h, i)
+    if c < 48 || c > 57 { break }
+    if whole < 1000000 { whole = whole * 10 + (c - 48) }
+    digits = 1
+    i = i + 1
+  }
+  let mut frac = 0
+  let mut mul = 100
+  if i < n && r4_get8(s_h, i) == 46 {
+    i = i + 1
+    while i < n {
+      let c = r4_get8(s_h, i)
+      if c < 48 || c > 57 { break }
+      if mul > 0 { frac = frac + (c - 48) * mul; mul = mul / 10 }
+      digits = 1
+      i = i + 1
+    }
+  }
+  if digits == 0 { return def_m }
+  let v = whole * 1000 + frac
+  if neg != 0 { return -v }
+  return v
+}
+
+//@needs heap
+fn diag_push_milli(b: Int, val_m: Int) -> Int {
+  let mut v = val_m
+  if v < 0 { buf_push_byte(b, 45); v = -v }
+  buf_push_i32(b, v / 1000)
+  let rem = v % 1000
+  if rem != 0 {
+    buf_push_byte(b, 46)
+    buf_push_byte(b, 48 + (rem / 100))
+    buf_push_byte(b, 48 + ((rem / 10) % 10))
+    buf_push_byte(b, 48 + (rem % 10))
+  }
+  return 0
+}
+
+// Parse stroke-width into Q8 (256 = 1.0px).
+//@needs heap
+fn diag_svg_parse_sw_q8(s_h: Int, def_q8: Int) -> Int {
+  if s_h <= 0 || r4_len(s_h) == 0 { return def_q8 }
+  let m = diag_svg_parse_milli(s_h, -1)
+  if m <= 0 { return def_q8 }
+  return u_max(16, (m * 256) / 1000)
+}
+
+//@needs heap
+fn diag_svg_points_to_d(pts_h: Int, close_path: Int) -> Int {
+  let b = buf_new()
+  if pts_h <= 0 { buf_free(b); return s_empty() }
+  let n = r4_len(pts_h)
+  let mut i = 0
+  let mut pair_idx = 0
+  while i < n {
+    while i < n && (s_is_ws_byte(r4_get8(pts_h, i)) != 0 || r4_get8(pts_h, i) == 44) { i = i + 1 }
+    if i >= n { break }
+    let x0 = i
+    while i < n && s_is_ws_byte(r4_get8(pts_h, i)) == 0 && r4_get8(pts_h, i) != 44 { i = i + 1 }
+    while i < n && (s_is_ws_byte(r4_get8(pts_h, i)) != 0 || r4_get8(pts_h, i) == 44) { i = i + 1 }
+    if i >= n { break }
+    let y0 = i
+    while i < n && s_is_ws_byte(r4_get8(pts_h, i)) == 0 && r4_get8(pts_h, i) != 44 { i = i + 1 }
+    if pair_idx == 0 { bp_lit(b, "M ") } else { bp_lit(b, " L ") }
+    let mut xe = x0
+    while xe < n && s_is_ws_byte(r4_get8(pts_h, xe)) == 0 && r4_get8(pts_h, xe) != 44 { xe = xe + 1 }
+    buf_push_slice(b, pts_h, x0, xe)
+    buf_push_byte(b, 32)
+    buf_push_slice(b, pts_h, y0, i)
+    pair_idx = pair_idx + 1
+  }
+  if close_path != 0 && pair_idx > 0 { bp_lit(b, " Z") }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn diag_kv_get_ci_lit(kv: Int, lit: Int) -> Int {
+  let idx = kv_find_ci_idx(kv, lit)
+  r4_free(lit)
+  if idx < 0 { return 0 }
+  return kv_val_at(kv, idx)
+}
+
+//@needs heap
+fn diag_svg_ellipse_to_d(cx_m: Int, cy_m: Int, rx_m: Int, ry_m: Int) -> Int {
+  // 4-segment cubic Bezier approximation (k = 0.55228475 -> 552/1000)
+  let kx = (rx_m * 552) / 1000
+  let ky = (ry_m * 552) / 1000
+  let b = buf_new()
+  bp_lit(b, "M "); diag_push_milli(b, cx_m + rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m)
+  bp_lit(b, " C "); diag_push_milli(b, cx_m + rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m + ky)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m + kx); buf_push_byte(b, 32); diag_push_milli(b, cy_m + ry_m)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m + ry_m)
+  bp_lit(b, " C "); diag_push_milli(b, cx_m - kx); buf_push_byte(b, 32); diag_push_milli(b, cy_m + ry_m)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m - rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m + ky)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m - rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m)
+  bp_lit(b, " C "); diag_push_milli(b, cx_m - rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m - ky)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m - kx); buf_push_byte(b, 32); diag_push_milli(b, cy_m - ry_m)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m - ry_m)
+  bp_lit(b, " C "); diag_push_milli(b, cx_m + kx); buf_push_byte(b, 32); diag_push_milli(b, cy_m - ry_m)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m + rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m - ky)
+  buf_push_byte(b, 32); diag_push_milli(b, cx_m + rx_m); buf_push_byte(b, 32); diag_push_milli(b, cy_m)
+  bp_lit(b, " Z")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn diag_svg_rect_to_d(x_m: Int, y_m: Int, w_m: Int, h_m: Int, rx_in: Int, ry_in: Int) -> Int {
+  let rx = u_min(rx_in, w_m / 2)
+  let ry = u_min(ry_in, h_m / 2)
+  let b = buf_new()
+  if rx <= 0 || ry <= 0 {
+    bp_lit(b, "M "); diag_push_milli(b, x_m); buf_push_byte(b, 32); diag_push_milli(b, y_m)
+    bp_lit(b, " H "); diag_push_milli(b, x_m + w_m)
+    bp_lit(b, " V "); diag_push_milli(b, y_m + h_m)
+    bp_lit(b, " H "); diag_push_milli(b, x_m)
+    bp_lit(b, " Z")
+  } else {
+    bp_lit(b, "M "); diag_push_milli(b, x_m + rx); buf_push_byte(b, 32); diag_push_milli(b, y_m)
+    bp_lit(b, " H "); diag_push_milli(b, x_m + w_m - rx)
+    bp_lit(b, " Q "); diag_push_milli(b, x_m + w_m); buf_push_byte(b, 32); diag_push_milli(b, y_m)
+    buf_push_byte(b, 32); diag_push_milli(b, x_m + w_m); buf_push_byte(b, 32); diag_push_milli(b, y_m + ry)
+    bp_lit(b, " V "); diag_push_milli(b, y_m + h_m - ry)
+    bp_lit(b, " Q "); diag_push_milli(b, x_m + w_m); buf_push_byte(b, 32); diag_push_milli(b, y_m + h_m)
+    buf_push_byte(b, 32); diag_push_milli(b, x_m + w_m - rx); buf_push_byte(b, 32); diag_push_milli(b, y_m + h_m)
+    bp_lit(b, " H "); diag_push_milli(b, x_m + rx)
+    bp_lit(b, " Q "); diag_push_milli(b, x_m); buf_push_byte(b, 32); diag_push_milli(b, y_m + h_m)
+    buf_push_byte(b, 32); diag_push_milli(b, x_m); buf_push_byte(b, 32); diag_push_milli(b, y_m + h_m - ry)
+    bp_lit(b, " V "); diag_push_milli(b, y_m + ry)
+    bp_lit(b, " Q "); diag_push_milli(b, x_m); buf_push_byte(b, 32); diag_push_milli(b, y_m)
+    buf_push_byte(b, 32); diag_push_milli(b, x_m + rx); buf_push_byte(b, 32); diag_push_milli(b, y_m)
+    bp_lit(b, " Z")
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+// Walk SVG DOM subtree inheriting [fill, stroke, stroke_w_q8, fill_rule] in style_box (16 bytes).
+//@needs heap
+fn diag_paint_svg_rec(d: Int, nid: Int, p_fill: Int, p_stroke: Int, p_sw_q8: Int, p_frule: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 || r4_get32(nd, 0) != NODE_ELEM || (r4_get32(nd, 7) & NF_REMOVED) != 0 { return 0 }
+  let tag = r4_get32(nd, 1)
+  let mut fill = p_fill
+  let mut stroke = p_stroke
+  let mut sw_q8 = p_sw_q8
+  let mut frule = p_frule
+
+  let fa = dom_get_attr_lit(d, nid, "fill")
+  if fa > 0 { fill = css_parse_color(fa) }
+  let sa = dom_get_attr_lit(d, nid, "stroke")
+  if sa > 0 { stroke = css_parse_color(sa) }
+  let swa = dom_get_attr_lit(d, nid, "stroke-width")
+  if swa > 0 { sw_q8 = diag_svg_parse_sw_q8(swa, sw_q8) }
+  let fra = dom_get_attr_lit(d, nid, "fill-rule")
+  if fra > 0 { frule = if s_eq_ci_lit(fra, "evenodd") != 0 { 1 } else { 0 } }
+
+  // Allow inline style overrides for SVG presentation attributes
+  let st_attr = dom_get_attr_lit(d, nid, "style")
+  if st_attr > 0 {
+    let skv = kv_new()
+    css_parse_decls_into(skv, st_attr)
+    let sf = diag_kv_get_ci_lit(skv, "fill")
+    if sf > 0 { fill = css_parse_color(sf) }
+    let ss = diag_kv_get_ci_lit(skv, "stroke")
+    if ss > 0 { stroke = css_parse_color(ss) }
+    let ssw = diag_kv_get_ci_lit(skv, "stroke-width")
+    if ssw > 0 { sw_q8 = diag_svg_parse_sw_q8(ssw, sw_q8) }
+    let sfr = diag_kv_get_ci_lit(skv, "fill-rule")
+    if sfr > 0 { frule = if s_eq_ci_lit(sfr, "evenodd") != 0 { 1 } else { 0 } }
+    kv_free(skv)
+  }
+
+  let mut drawn = 0
+  if s_eq_ci_lit(tag, "path") != 0 {
+    let da = dom_get_attr_lit(d, nid, "d")
+    if da > 0 && r4_len(da) > 0 {
+      if folio_svg_draw_path(da, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+    }
+  } else if s_eq_ci_lit(tag, "rect") != 0 {
+    let xm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "x"), 0)
+    let ym = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "y"), 0)
+    let wm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "width"), 0)
+    let hm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "height"), 0)
+    let rx_a = dom_get_attr_lit(d, nid, "rx")
+    let ry_a = dom_get_attr_lit(d, nid, "ry")
+    let mut rx = if rx_a > 0 { diag_svg_parse_milli(rx_a, 0) } else { 0 }
+    let mut ry = if ry_a > 0 { diag_svg_parse_milli(ry_a, 0) } else { 0 }
+    if rx > 0 && ry == 0 { ry = rx }
+    if ry > 0 && rx == 0 { rx = ry }
+    if wm > 0 && hm > 0 {
+      let ds = diag_svg_rect_to_d(xm, ym, wm, hm, rx, ry)
+      if folio_svg_draw_path(ds, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+      r4_free(ds)
+    }
+  } else if s_eq_ci_lit(tag, "circle") != 0 {
+    let cxm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "cx"), 0)
+    let cym = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "cy"), 0)
+    let rm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "r"), 0)
+    if rm > 0 {
+      let ds = diag_svg_ellipse_to_d(cxm, cym, rm, rm)
+      if folio_svg_draw_path(ds, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+      r4_free(ds)
+    }
+  } else if s_eq_ci_lit(tag, "ellipse") != 0 {
+    let cxm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "cx"), 0)
+    let cym = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "cy"), 0)
+    let rxm = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "rx"), 0)
+    let rym = diag_svg_parse_milli(dom_get_attr_lit(d, nid, "ry"), 0)
+    if rxm > 0 && rym > 0 {
+      let ds = diag_svg_ellipse_to_d(cxm, cym, rxm, rym)
+      if folio_svg_draw_path(ds, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+      r4_free(ds)
+    }
+  } else if s_eq_ci_lit(tag, "line") != 0 {
+    let x1 = dom_get_attr_lit(d, nid, "x1")
+    let y1 = dom_get_attr_lit(d, nid, "y1")
+    let x2 = dom_get_attr_lit(d, nid, "x2")
+    let y2 = dom_get_attr_lit(d, nid, "y2")
+    let b = buf_new()
+    bp_lit(b, "M ")
+    if x1 > 0 { buf_push_str(b, x1) } else { buf_push_byte(b, 48) }
+    buf_push_byte(b, 32)
+    if y1 > 0 { buf_push_str(b, y1) } else { buf_push_byte(b, 48) }
+    bp_lit(b, " L ")
+    if x2 > 0 { buf_push_str(b, x2) } else { buf_push_byte(b, 48) }
+    buf_push_byte(b, 32)
+    if y2 > 0 { buf_push_str(b, y2) } else { buf_push_byte(b, 48) }
+    let ds = buf_to_str(b); buf_free(b)
+    if folio_svg_draw_path(ds, 0, stroke, sw_q8, 0) > 0 { drawn = drawn + 1 }
+    r4_free(ds)
+  } else if s_eq_ci_lit(tag, "polyline") != 0 {
+    let pts = dom_get_attr_lit(d, nid, "points")
+    if pts > 0 {
+      let ds = diag_svg_points_to_d(pts, 0)
+      if folio_svg_draw_path(ds, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+      r4_free(ds)
+    }
+  } else if s_eq_ci_lit(tag, "polygon") != 0 {
+    let pts = dom_get_attr_lit(d, nid, "points")
+    if pts > 0 {
+      let ds = diag_svg_points_to_d(pts, 1)
+      if folio_svg_draw_path(ds, fill, stroke, sw_q8, frule) > 0 { drawn = drawn + 1 }
+      r4_free(ds)
+    }
+  } else {
+    let ch = r4_get32(nd, 3)
+    if ch > 0 {
+      let mut i = 0
+      while i < vec_len(ch) {
+        drawn = drawn + diag_paint_svg_rec(d, vec_get(ch, i), fill, stroke, sw_q8, frule)
+        i = i + 1
+      }
+    }
+  }
+  return drawn
+}
+
+//@needs heap
+fn diag_paint_svg(d: Int, nid: Int, cv: Int, bx: Int, by: Int, bw: Int, bh: Int) -> Int {
+  if bw <= 0 || bh <= 0 { return 0 }
+  folio_svg_begin(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), bx, by, bw, bh)
+  let vb = dom_get_attr_lit(d, nid, "viewbox")
+  if vb > 0 { folio_svg_set_viewbox(vb) }
+  let def_fill = u_pack_rgba(0, 0, 0, 255)
+  let count = diag_paint_svg_rec(d, nid, def_fill, 0, 256, 0)
+  folio_svg_end()
+  return count
+}

@@ -1,0 +1,1068 @@
+// Folio Runelle 1.1.0: Origin Firewall, Cookie Jar, Request Interception, Persistent Storage & HTTP/HTTPS Loader
+module net_policy
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_net_connect(host_h: Int, port: Int, timeout_ms: Int) -> Int
+extern fn r4_net_send(fd: Int, data_h: Int) -> Int
+extern fn r4_net_recv(fd: Int, max_bytes: Int, timeout_ms: Int) -> Int
+extern fn r4_net_close(fd: Int) -> Int
+extern fn r4_tls_connect(fd: Int, sni_h: Int, ca_file_or_neg1: Int, verify_mode: Int) -> Int
+extern fn r4_tls_send(tls_h: Int, data_h: Int) -> Int
+extern fn r4_tls_recv(tls_h: Int, max_bytes: Int, timeout_ms: Int) -> Int
+extern fn r4_tls_close(tls_h: Int) -> Int
+
+export const NET_MAX_REDIRECTS: Int = 10
+export const NET_MAX_BODY_BYTES: Int = 26214400
+
+// Network Policy & State struct (net, 48 bytes = 12 words):
+//   [0]=allow_private (0|1)
+//   [1]=allowed_origins_vec (vec of normalized origin/prefix strings)
+//   [2]=rules_vec (vec of interception rule handles)
+//   [3]=cookies_vec (vec of cookie handles)
+//   [4]=local_path_h (0 or owned FOLIO_STORAGE_PATH)
+//   [5]=cookies_path_h (0 or owned <stem>-cookies.json)
+//   [6]=local_kv (origin + "\n" + key -> value)
+//   [7]=session_kv (origin + "\n" + key -> value)
+//   [8]=in_flight (Int)
+//   [9]=stream_events (0|1)
+//   [10]=downloads_dir_h (0 or owned)
+//   [11]=event_buf_vec (vec of unsolicited JSON event lines queued during ops)
+
+//@needs heap
+fn net_new(allow_private: Int, stream_events: Int) -> Int {
+  let np = r4_alloc(48)
+  r4_set32(np, 0, allow_private)
+  r4_set32(np, 1, vec_new())
+  r4_set32(np, 2, vec_new())
+  r4_set32(np, 3, vec_new())
+  r4_set32(np, 4, 0)
+  r4_set32(np, 5, 0)
+  r4_set32(np, 6, kv_new())
+  r4_set32(np, 7, kv_new())
+  r4_set32(np, 8, 0)
+  r4_set32(np, 9, stream_events)
+  r4_set32(np, 10, 0)
+  r4_set32(np, 11, vec_new())
+  // Load FOLIO_STORAGE_PATH if set
+  let sp_name = "FOLIO_STORAGE_PATH"
+  let sp = folio_env_get(sp_name)
+  r4_free(sp_name)
+  if sp > 0 {
+    r4_set32(np, 4, sp)
+    let dir = s_dirname(sp)
+    let base = s_basename(sp)
+    let dot = s_last_byte(base, 46)
+    let stem = if dot > 0 { s_slice(base, 0, dot) } else { s_clone(base) }
+    let cb = buf_new()
+    if r4_len(dir) > 0 { buf_push_str(cb, dir); buf_push_byte(cb, 47) }
+    bp_owned(cb, stem)
+    bp_lit(cb, "-cookies.json")
+    r4_set32(np, 5, buf_to_str(cb))
+    buf_free(cb); r4_free(dir); r4_free(base)
+    net_load_local_store(np)
+    net_load_cookies_store(np)
+  }
+  let dl_name = "FOLIO_DOWNLOADS_DIR"
+  let dl = folio_env_get(dl_name)
+  r4_free(dl_name)
+  if dl > 0 { r4_set32(np, 10, dl) }
+  return np
+}
+
+//@needs heap
+fn net_rule_free(r: Int) -> Int {
+  if r <= 0 { return 0 }
+  let p = r4_get32(r, 0)
+  let a = r4_get32(r, 1)
+  let rt = r4_get32(r, 2)
+  let ct = r4_get32(r, 4)
+  let b = r4_get32(r, 5)
+  if p > 0 { r4_free(p) }
+  if a > 0 { r4_free(a) }
+  if rt > 0 { r4_free(rt) }
+  if ct > 0 { r4_free(ct) }
+  if b > 0 { r4_free(b) }
+  return r4_free(r)
+}
+
+//@needs heap
+fn net_cookie_free(c: Int) -> Int {
+  if c <= 0 { return 0 }
+  let mut i = 0
+  while i < 8 {
+    if i == 0 || i == 1 || i == 2 || i == 3 || i == 7 {
+      let p = r4_get32(c, i)
+      if p > 0 { r4_free(p) }
+    }
+    i = i + 1
+  }
+  return r4_free(c)
+}
+
+//@needs heap
+fn net_free(np: Int) -> Int {
+  if np <= 0 { return 0 }
+  let ao = r4_get32(np, 1)
+  let mut i = 0
+  while i < vec_len(ao) { r4_free(vec_get(ao, i)); i = i + 1 }
+  vec_free(ao)
+  let rs = r4_get32(np, 2)
+  i = 0
+  while i < vec_len(rs) { net_rule_free(vec_get(rs, i)); i = i + 1 }
+  vec_free(rs)
+  let cs = r4_get32(np, 3)
+  i = 0
+  while i < vec_len(cs) { net_cookie_free(vec_get(cs, i)); i = i + 1 }
+  vec_free(cs)
+  let lp = r4_get32(np, 4); if lp > 0 { r4_free(lp) }
+  let cp = r4_get32(np, 5); if cp > 0 { r4_free(cp) }
+  kv_free(r4_get32(np, 6))
+  kv_free(r4_get32(np, 7))
+  let dl = r4_get32(np, 10); if dl > 0 { r4_free(dl) }
+  let evs = r4_get32(np, 11)
+  i = 0
+  while i < vec_len(evs) { r4_free(vec_get(evs, i)); i = i + 1 }
+  vec_free(evs)
+  return r4_free(np)
+}
+
+// --- Event Queue Helpers ---
+
+//@needs heap
+fn net_queue_event(np: Int, json_line_owned: Int) -> Int {
+  if r4_get32(np, 9) == 0 {
+    r4_free(json_line_owned)
+    return 0
+  }
+  vec_push(r4_get32(np, 11), json_line_owned)
+  return 0
+}
+
+//@needs heap
+fn net_emit_network(np: Int, stage_lit: Int, url_h: Int, method_h: Int, status: Int, err_h: Int) -> Int {
+  let ev_name = if s_eq_lit(stage_lit, "request") != 0 { "Network.requestWillBeSent" }
+    else if s_eq_lit(stage_lit, "response") != 0 { "Network.responseReceived" }
+    else { "Network.loadingFailed" }
+  r4_free(stage_lit)
+  if r4_get32(np, 9) == 0 { r4_free(ev_name); return 0 }
+  let b = buf_new()
+  bp_lit(b, "{\"event\":\"")
+  bp_owned(b, ev_name)
+  bp_lit(b, "\",\"url\":")
+  jr_write_escaped_str(b, url_h)
+  bp_lit(b, ",\"method\":")
+  jr_write_escaped_str(b, method_h)
+  if status > 0 {
+    bp_lit(b, ",\"status\":")
+    buf_push_i32(b, status)
+  }
+  if err_h > 0 && r4_len(err_h) > 0 {
+    bp_lit(b, ",\"errorText\":")
+    jr_write_escaped_str(b, err_h)
+  }
+  buf_push_byte(b, 125)
+  let line = buf_to_str(b)
+  buf_free(b)
+  return net_queue_event(np, line)
+}
+
+//@needs heap
+fn net_emit_console(np: Int, level_h: Int, text_h: Int) -> Int {
+  if r4_get32(np, 9) == 0 { return 0 }
+  let b = buf_new()
+  bp_lit(b, "{\"event\":\"Runtime.consoleAPICalled\",\"type\":")
+  jr_write_escaped_str(b, level_h)
+  bp_lit(b, ",\"text\":")
+  jr_write_escaped_str(b, text_h)
+  buf_push_byte(b, 125)
+  let line = buf_to_str(b)
+  buf_free(b)
+  return net_queue_event(np, line)
+}
+
+//@needs heap
+fn net_emit_download(np: Int, url_h: Int, fname_h: Int, path_h: Int) -> Int {
+  if r4_get32(np, 9) == 0 { return 0 }
+  let b = buf_new()
+  bp_lit(b, "{\"event\":\"Page.downloadWillBegin\",\"url\":")
+  jr_write_escaped_str(b, url_h)
+  bp_lit(b, ",\"suggestedFilename\":")
+  jr_write_escaped_str(b, fname_h)
+  bp_lit(b, ",\"path\":")
+  jr_write_escaped_str(b, path_h)
+  bp_lit(b, ",\"state\":\"completed\"}")
+  let line = buf_to_str(b)
+  buf_free(b)
+  return net_queue_event(np, line)
+}
+
+// --- Origin Allowlist Policy ---
+
+//@needs heap
+fn net_has_policy(np: Int) -> Int {
+  if r4_get32(np, 0) != 0 { return 1 }
+  if vec_len(r4_get32(np, 1)) > 0 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn net_add_origin(np: Int, raw_h: Int) -> Int {
+  if raw_h <= 0 || r4_len(raw_h) == 0 { return 0 }
+  if s_eq_ci_lit(raw_h, "https://*") != 0 {
+    vec_push(r4_get32(np, 1), "https://*")
+    return 1
+  }
+  if url_has_userinfo(raw_h) != 0 || s_find_byte_from(raw_h, 0, 63) >= 0 || s_find_byte_from(raw_h, 0, 35) >= 0 {
+    return 0
+  }
+  let sch = url_scheme_of(raw_h)
+  let host = url_host_of(raw_h)
+  let allow_priv = r4_get32(np, 0)
+  let is_https = s_eq_lit(sch, "https")
+  let is_loop_http = if allow_priv != 0 && s_eq_lit(sch, "http") != 0 && url_is_loopback_host(host) != 0 { 1 } else { 0 }
+  r4_free(sch)
+  r4_free(host)
+  if is_https == 0 && is_loop_http == 0 { return 0 }
+  // Normalize trailing slash
+  let mut n = r4_len(raw_h)
+  while n > 0 && r4_get8(raw_h, n - 1) == 47 { n = n - 1 }
+  let norm = s_slice(raw_h, 0, n)
+  vec_push(r4_get32(np, 1), norm)
+  return 1
+}
+
+//@needs heap
+fn net_under_prefix(path_h: Int, pfx_h: Int) -> Int {
+  if r4_len(pfx_h) == 0 || s_eq_lit(pfx_h, "/") != 0 { return 1 }
+  if s_starts_with(path_h, pfx_h) == 0 { return 0 }
+  let pl = r4_len(pfx_h)
+  if r4_len(path_h) == pl { return 1 }
+  if r4_get8(pfx_h, pl - 1) == 47 || r4_get8(path_h, pl) == 47 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn net_is_allowed(np: Int, url_h: Int) -> Int {
+  if url_h <= 0 || url_has_userinfo(url_h) != 0 { return 0 }
+  let sch = url_scheme_of(url_h)
+  let host = url_host_of(url_h)
+  let allow_priv = r4_get32(np, 0)
+  let origins = r4_get32(np, 1)
+  if allow_priv != 0 && s_eq_lit(sch, "http") != 0 && url_is_loopback_host(host) != 0 {
+    let mut has_http_rule = 0
+    let mut hi = 0
+    while hi < vec_len(origins) {
+      let al0 = vec_get(origins, hi)
+      if s_starts_ci_lit(al0, "http://") != 0 { has_http_rule = 1; break }
+      hi = hi + 1
+    }
+    if has_http_rule == 0 {
+      r4_free(sch); r4_free(host)
+      return 1
+    }
+    let port = url_port_of(url_h)
+    let path = url_path_of(url_h)
+    let mut matched = 0
+    hi = 0
+    while hi < vec_len(origins) {
+      let al = vec_get(origins, hi)
+      if s_starts_ci_lit(al, "http://") != 0 {
+        let ah = url_host_of(al)
+        let ap = url_port_of(al)
+        let apath = url_path_of(al)
+        if s_eq_ci(ah, host) != 0 && ap == port && net_under_prefix(path, apath) != 0 {
+          r4_free(ah); r4_free(apath)
+          matched = 1; break
+        }
+        r4_free(ah); r4_free(apath)
+      }
+      hi = hi + 1
+    }
+    r4_free(sch); r4_free(host); r4_free(path)
+    return matched
+  }
+  if s_eq_lit(sch, "https") == 0 {
+    r4_free(sch); r4_free(host)
+    return 0
+  }
+  let port = url_port_of(url_h)
+  let path = url_path_of(url_h)
+  let mut ok = 0
+  let mut i = 0
+  while i < vec_len(origins) {
+    let al = vec_get(origins, i)
+    if s_eq_ci_lit(al, "https://*") != 0 {
+      ok = 1; break
+    }
+    let ah = url_host_of(al)
+    let ap = url_port_of(al)
+    let apath = url_path_of(al)
+    if s_eq_ci(ah, host) != 0 && ap == port && net_under_prefix(path, apath) != 0 {
+      r4_free(ah); r4_free(apath)
+      ok = 1; break
+    }
+    r4_free(ah); r4_free(apath)
+    i = i + 1
+  }
+  r4_free(sch); r4_free(host); r4_free(path)
+  return ok
+}
+
+// --- Persistent Origin-Scoped localStorage & sessionStorage ---
+
+//@needs heap
+fn net_storage_key(origin_h: Int, key_h: Int) -> Int {
+  let b = buf_new()
+  buf_push_str(b, origin_h)
+  bp_lit(b, "/local/")
+  buf_push_str(b, key_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn net_load_local_store(np: Int) -> Int {
+  let path = r4_get32(np, 4)
+  if path <= 0 { return 0 }
+  let raw = folio_file_read_max(path, 4194304)
+  if raw <= 0 { return 0 }
+  let doc = jr_parse(raw)
+  r4_free(raw)
+  if jr_is_err(doc) == 0 && jr_kind(doc) == JR_OBJ {
+    let lkv = r4_get32(np, 6)
+    kv_clear(lkv)
+    let mut i = 0
+    while i < jr_obj_len(doc) {
+      let k = jr_obj_key_at(doc, i)
+      let v = jr_obj_val_at(doc, i)
+      if jr_kind(v) == JR_STR {
+        kv_set_owned(lkv, s_clone(k), s_clone(r4_get32(v, 1)))
+      }
+      i = i + 1
+    }
+  }
+  jr_free(doc)
+  return 0
+}
+
+//@needs heap
+fn net_save_local_store(np: Int) -> Int {
+  let path = r4_get32(np, 4)
+  if path <= 0 { return 0 }
+  let dir = s_dirname(path)
+  if r4_len(dir) > 0 { folio_mkdir_p(dir) }
+  r4_free(dir)
+  let lkv = r4_get32(np, 6)
+  let b = buf_new()
+  buf_push_byte(b, 123)
+  let mut i = 0
+  while i < kv_len(lkv) {
+    if i > 0 { buf_push_byte(b, 44) }
+    jr_write_escaped_str(b, kv_key_at(lkv, i))
+    buf_push_byte(b, 58)
+    jr_write_escaped_str(b, kv_val_at(lkv, i))
+    i = i + 1
+  }
+  buf_push_byte(b, 125)
+  let data = buf_to_str(b)
+  buf_free(b)
+  let tb = buf_new()
+  buf_push_str(tb, path)
+  bp_lit(tb, ".tmp.")
+  let rnd = folio_rand_hex12()
+  bp_owned(tb, rnd)
+  let tmp = buf_to_str(tb)
+  buf_free(tb)
+  if folio_file_write(tmp, data) == 0 {
+    folio_rename_atomic(tmp, path)
+  }
+  r4_free(tmp)
+  r4_free(data)
+  return 0
+}
+
+//@needs heap
+fn net_storage_get(np: Int, is_local: Int, origin_h: Int, key_h: Int) -> Int {
+  if is_local != 0 { net_load_local_store(np) }
+  let fk = net_storage_key(origin_h, key_h)
+  let kv = if is_local != 0 { r4_get32(np, 6) } else { r4_get32(np, 7) }
+  let v = kv_get(kv, fk)
+  r4_free(fk)
+  return v
+}
+
+//@needs heap
+fn net_storage_set(np: Int, is_local: Int, origin_h: Int, key_h: Int, val_h: Int) -> Int {
+  if is_local != 0 { net_load_local_store(np) }
+  let fk = net_storage_key(origin_h, key_h)
+  let kv = if is_local != 0 { r4_get32(np, 6) } else { r4_get32(np, 7) }
+  kv_set_owned(kv, fk, s_clone(val_h))
+  if is_local != 0 { net_save_local_store(np) }
+  return 0
+}
+
+//@needs heap
+fn net_storage_del(np: Int, is_local: Int, origin_h: Int, key_h: Int) -> Int {
+  if is_local != 0 { net_load_local_store(np) }
+  let fk = net_storage_key(origin_h, key_h)
+  let kv = if is_local != 0 { r4_get32(np, 6) } else { r4_get32(np, 7) }
+  kv_del(kv, fk)
+  r4_free(fk)
+  if is_local != 0 { net_save_local_store(np) }
+  return 0
+}
+
+//@needs heap
+fn net_storage_clear(np: Int, is_local: Int, origin_h: Int) -> Int {
+  if is_local != 0 { net_load_local_store(np) }
+  let pfx = buf_new()
+  buf_push_str(pfx, origin_h)
+  bp_lit(pfx, "/local/")
+  let ps = buf_to_str(pfx)
+  buf_free(pfx)
+  let kv = if is_local != 0 { r4_get32(np, 6) } else { r4_get32(np, 7) }
+  let dels = vec_new()
+  let mut i = 0
+  while i < kv_len(kv) {
+    let k = kv_key_at(kv, i)
+    if s_starts_with(k, ps) != 0 { vec_push(dels, s_clone(k)) }
+    i = i + 1
+  }
+  r4_free(ps)
+  i = 0
+  while i < vec_len(dels) {
+    let k = vec_get(dels, i)
+    kv_del(kv, k)
+    r4_free(k)
+    i = i + 1
+  }
+  vec_free(dels)
+  if is_local != 0 { net_save_local_store(np) }
+  return 0
+}
+
+// --- Cookie Jar ---
+// Cookie struct (32 bytes = 8 words):
+//   [0]=name_h, [1]=val_h, [2]=domain_h, [3]=path_h, [4]=has_expires, [5]=http_only, [6]=secure, [7]=same_site_h
+
+//@needs heap
+fn net_cookie_upsert(np: Int, name_h: Int, val_h: Int, domain_h: Int, path_h: Int, http_only: Int, secure: Int, ss_h: Int) -> Int {
+  let cs = r4_get32(np, 3)
+  let dom_l = s_lower(domain_h)
+  let pth = if path_h > 0 && r4_len(path_h) > 0 { s_clone(path_h) } else { "/" }
+  let mut i = 0
+  while i < vec_len(cs) {
+    let c = vec_get(cs, i)
+    if str_eq(r4_get32(c, 0), name_h) != 0 && s_eq_ci(r4_get32(c, 2), dom_l) != 0 && str_eq(r4_get32(c, 3), pth) != 0 {
+      r4_free(r4_get32(c, 1))
+      r4_set32(c, 1, s_clone(val_h))
+      r4_set32(c, 5, http_only)
+      r4_set32(c, 6, secure)
+      r4_free(r4_get32(c, 7))
+      r4_set32(c, 7, if ss_h > 0 { s_clone(ss_h) } else { s_empty() })
+      r4_free(dom_l); r4_free(pth)
+      net_save_cookies_store(np)
+      return 0
+    }
+    i = i + 1
+  }
+  let c = r4_alloc(32)
+  r4_set32(c, 0, s_clone(name_h))
+  r4_set32(c, 1, s_clone(val_h))
+  r4_set32(c, 2, dom_l)
+  r4_set32(c, 3, pth)
+  r4_set32(c, 4, 0)
+  r4_set32(c, 5, http_only)
+  r4_set32(c, 6, secure)
+  r4_set32(c, 7, if ss_h > 0 { s_clone(ss_h) } else { s_empty() })
+  vec_push(cs, c)
+  net_save_cookies_store(np)
+  return 0
+}
+
+//@needs heap
+fn net_cookie_set_header(np: Int, url_h: Int, hdr_h: Int) -> Int {
+  let semi = s_find_byte_from(hdr_h, 0, 59)
+  let nv = if semi >= 0 { s_slice(hdr_h, 0, semi) } else { s_clone(hdr_h) }
+  let eq = s_find_byte_from(nv, 0, 61)
+  if eq <= 0 { r4_free(nv); return 0 }
+  let nr = s_slice(nv, 0, eq); let name = s_trim(nr); r4_free(nr)
+  let vr = s_slice(nv, eq + 1, r4_len(nv)); let val = s_trim(vr); r4_free(vr)
+  r4_free(nv)
+  let mut dom = url_host_of(url_h)
+  let mut pth = "/"
+  let mut ho = 0
+  let mut sec = 0
+  let mut ss = s_empty()
+  if semi >= 0 {
+    let mut i = semi + 1
+    let n = r4_len(hdr_h)
+    while i < n {
+      let ns = s_find_byte_from(hdr_h, i, 59)
+      let end = if ns >= 0 { ns } else { n }
+      let pr = s_slice(hdr_h, i, end); let pt = s_trim(pr); r4_free(pr)
+      if s_eq_ci_lit(pt, "httponly") != 0 { ho = 1 }
+      else if s_eq_ci_lit(pt, "secure") != 0 { sec = 1 }
+      else if s_starts_ci_lit(pt, "domain=") != 0 {
+        r4_free(dom)
+        let d_raw = s_slice(pt, 7, r4_len(pt))
+        let d_tr = s_trim(d_raw); r4_free(d_raw)
+        if r4_len(d_tr) > 0 && r4_get8(d_tr, 0) == 46 {
+          dom = s_slice(d_tr, 1, r4_len(d_tr)); r4_free(d_tr)
+        } else { dom = d_tr }
+      } else if s_starts_ci_lit(pt, "path=") != 0 {
+        r4_free(pth)
+        pth = s_slice(pt, 5, r4_len(pt))
+      } else if s_starts_ci_lit(pt, "samesite=") != 0 {
+        r4_free(ss)
+        ss = s_slice(pt, 9, r4_len(pt))
+      }
+      r4_free(pt)
+      i = end + 1
+    }
+  }
+  net_cookie_upsert(np, name, val, dom, pth, ho, sec, ss)
+  r4_free(name); r4_free(val); r4_free(dom); r4_free(pth); r4_free(ss)
+  return 0
+}
+
+//@needs heap
+fn net_cookie_matches(c: Int, url_h: Int) -> Int {
+  let host = url_host_of(url_h)
+  let pth = url_path_of(url_h)
+  let sch = url_scheme_of(url_h)
+  let is_sec = s_eq_lit(sch, "https")
+  r4_free(sch)
+  let cdom = r4_get32(c, 2)
+  let cpth = r4_get32(c, 3)
+  let mut ok = 1
+  if r4_get32(c, 6) != 0 && is_sec == 0 { ok = 0 }
+  if ok != 0 && r4_len(cdom) > 0 {
+    if s_eq_ci(host, cdom) == 0 && s_ends_ci(host, cdom) == 0 { ok = 0 }
+  }
+  if ok != 0 && net_under_prefix(pth, cpth) == 0 { ok = 0 }
+  r4_free(host); r4_free(pth)
+  return ok
+}
+
+//@needs heap
+fn net_build_cookie_header(np: Int, url_h: Int) -> Int {
+  let cs = r4_get32(np, 3)
+  let b = buf_new()
+  let mut i = 0
+  while i < vec_len(cs) {
+    let c = vec_get(cs, i)
+    if net_cookie_matches(c, url_h) != 0 {
+      if buf_len(b) > 0 { bp_lit(b, "; ") }
+      buf_push_str(b, r4_get32(c, 0))
+      buf_push_byte(b, 61)
+      buf_push_str(b, r4_get32(c, 1))
+    }
+    i = i + 1
+  }
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn net_load_cookies_store(np: Int) -> Int {
+  let path = r4_get32(np, 5)
+  if path <= 0 { return 0 }
+  let raw = folio_file_read_max(path, 4194304)
+  if raw <= 0 { return 0 }
+  let doc = jr_parse(raw)
+  r4_free(raw)
+  if jr_is_err(doc) == 0 && jr_kind(doc) == JR_OBJ {
+    let mut i = 0
+    while i < jr_obj_len(doc) {
+      let v = jr_obj_val_at(doc, i)
+      if jr_kind(v) == JR_STR {
+        let cdoc = jr_parse(r4_get32(v, 1))
+        if jr_is_err(cdoc) == 0 && jr_kind(cdoc) == JR_ARR {
+          let mut j = 0
+          while j < jr_arr_len(cdoc) {
+            let item = jr_arr_get(cdoc, j)
+            if jr_kind(item) == JR_OBJ {
+              let nm = jr_obj_get_str_ci(item, "name")
+              let vl = jr_obj_get_str_ci(item, "value")
+              let dm = jr_obj_get_str_ci(item, "domain")
+              let pt = jr_obj_get_str_ci(item, "path")
+              if nm > 0 && vl > 0 {
+                let dm_s = if dm > 0 { dm } else { s_empty() }
+                let pt_s = if pt > 0 { pt } else { s_empty() }
+                net_cookie_upsert(np, nm, vl, dm_s, pt_s, 0, 0, 0)
+                if dm <= 0 { r4_free(dm_s) }
+                if pt <= 0 { r4_free(pt_s) }
+              }
+            }
+            j = j + 1
+          }
+        }
+        jr_free(cdoc)
+      }
+      i = i + 1
+    }
+  }
+  jr_free(doc)
+  return 0
+}
+
+//@needs heap
+fn net_save_cookies_store(np: Int) -> Int {
+  let path = r4_get32(np, 5)
+  if path <= 0 { return 0 }
+  let dir = s_dirname(path)
+  if r4_len(dir) > 0 { folio_mkdir_p(dir) }
+  r4_free(dir)
+  let cs = r4_get32(np, 3)
+  let arr_b = buf_new()
+  buf_push_byte(arr_b, 91)
+  let mut i = 0
+  while i < vec_len(cs) {
+    let c = vec_get(cs, i)
+    if i > 0 { buf_push_byte(arr_b, 44) }
+    bp_lit(arr_b, "{\"name\":")
+    jr_write_escaped_str(arr_b, r4_get32(c, 0))
+    bp_lit(arr_b, ",\"value\":")
+    jr_write_escaped_str(arr_b, r4_get32(c, 1))
+    bp_lit(arr_b, ",\"domain\":")
+    jr_write_escaped_str(arr_b, r4_get32(c, 2))
+    bp_lit(arr_b, ",\"path\":")
+    jr_write_escaped_str(arr_b, r4_get32(c, 3))
+    buf_push_byte(arr_b, 125)
+    i = i + 1
+  }
+  buf_push_byte(arr_b, 93)
+  let arr_s = buf_to_str(arr_b)
+  buf_free(arr_b)
+  let b = buf_new()
+  bp_lit(b, "{\"folio/cookies/all\":")
+  jr_write_escaped_str(b, arr_s)
+  buf_push_byte(b, 125)
+  r4_free(arr_s)
+  let data = buf_to_str(b)
+  buf_free(b)
+  folio_file_write(path, data)
+  r4_free(data)
+  return 0
+}
+
+// --- Request Interception Rules ---
+// Rule struct (24 bytes = 6 words):
+//   [0]=pattern_h, [1]=action_h, [2]=resource_type_h (0 or owned), [3]=status, [4]=content_type_h, [5]=body_h
+
+//@needs heap
+fn net_set_interception(np: Int, rules_arr: Int) -> Int {
+  let rs = r4_get32(np, 2)
+  let mut i = 0
+  while i < vec_len(rs) { net_rule_free(vec_get(rs, i)); i = i + 1 }
+  vec_clear(rs)
+  if rules_arr <= 0 || jr_kind(rules_arr) != JR_ARR { return 0 }
+  i = 0
+  while i < jr_arr_len(rules_arr) {
+    let it = jr_arr_get(rules_arr, i)
+    if jr_kind(it) == JR_OBJ {
+      let pat_r = jr_obj_get_str_ci(it, "urlPattern")
+      let act_r = jr_obj_get_str_ci(it, "action")
+      let rt_r = jr_obj_get_str_ci(it, "resourceType")
+      let ct_r = jr_obj_get_str_ci(it, "contentType")
+      let bb_r = jr_obj_get_str_ci(it, "bodyBase64")
+      let bs_r = jr_obj_get_str_ci(it, "body")
+      let st = jr_obj_get_i32_ci(it, "status", 200)
+      let rule = r4_alloc(24)
+      r4_set32(rule, 0, if pat_r > 0 { s_clone(pat_r) } else { "*" })
+      let act_s = if act_r > 0 { s_lower(act_r) } else { "block" }
+      r4_set32(rule, 1, act_s)
+      r4_set32(rule, 2, if rt_r > 0 && r4_len(rt_r) > 0 { s_clone(rt_r) } else { 0 })
+      r4_set32(rule, 3, st)
+      r4_set32(rule, 4, if ct_r > 0 && r4_len(ct_r) > 0 { s_clone(ct_r) } else { "text/plain" })
+      let body_s = if bb_r > 0 && r4_len(bb_r) > 0 { b64_decode(bb_r) }
+        else if bs_r > 0 { s_clone(bs_r) }
+        else { s_empty() }
+      r4_set32(rule, 5, body_s)
+      vec_push(rs, rule)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Last matching rule wins. Returns rule handle or 0.
+//@needs heap
+fn net_match_interception(np: Int, url_h: Int, res_type_lit: Int) -> Int {
+  let rs = r4_get32(np, 2)
+  let mut i = vec_len(rs) - 1
+  let mut hit = 0
+  while i >= 0 {
+    let r = vec_get(rs, i)
+    let rt = r4_get32(r, 2)
+    let rt_ok = if rt <= 0 { 1 } else { s_eq_ci(rt, res_type_lit) }
+    if rt_ok != 0 && wildcard_match_ci(url_h, r4_get32(r, 0)) != 0 {
+      hit = r
+      break
+    }
+    i = i - 1
+  }
+  r4_free(res_type_lit)
+  return hit
+}
+
+// --- HTTP/1.1 + TLS Client with Redirects, Cookies, Interception & Policy ---
+// Result handle (24 bytes = 6 words):
+//   [0]=ok (1|0), [1]=status, [2]=err_code_h (owned), [3]=err_msg_h (owned),
+//   [4]=final_url_h (owned), [5]=body_h (owned), [6]=content_type_h (owned) -> 28 bytes!
+
+//@needs heap
+fn net_res_free(res: Int) -> Int {
+  if res <= 0 { return 0 }
+  let ec = r4_get32(res, 2); if ec > 0 { r4_free(ec) }
+  let em = r4_get32(res, 3); if em > 0 { r4_free(em) }
+  let fu = r4_get32(res, 4); if fu > 0 { r4_free(fu) }
+  let bd = r4_get32(res, 5); if bd > 0 { r4_free(bd) }
+  let ct = r4_get32(res, 6); if ct > 0 { r4_free(ct) }
+  return r4_free(res)
+}
+
+//@needs heap
+fn net_res_err(code_lit: Int, msg_lit: Int) -> Int {
+  let r = r4_alloc(28)
+  r4_set32(r, 0, 0); r4_set32(r, 1, 0)
+  r4_set32(r, 2, code_lit); r4_set32(r, 3, msg_lit)
+  r4_set32(r, 4, 0); r4_set32(r, 5, 0); r4_set32(r, 6, 0)
+  return r
+}
+
+//@needs heap
+fn net_res_ok(status: Int, final_url_h: Int, body_h: Int, ct_h: Int) -> Int {
+  let r = r4_alloc(28)
+  r4_set32(r, 0, 1); r4_set32(r, 1, status)
+  r4_set32(r, 2, 0); r4_set32(r, 3, 0)
+  r4_set32(r, 4, final_url_h); r4_set32(r, 5, body_h); r4_set32(r, 6, ct_h)
+  return r
+}
+
+//@needs heap
+fn net_http_exchange(url_h: Int, method_h: Int, req_ct_h: Int, req_body_h: Int, cookie_h: Int) -> Int {
+  let sch = url_scheme_of(url_h)
+  let is_tls = s_eq_lit(sch, "https")
+  r4_free(sch)
+  let host = url_host_of(url_h)
+  let port = url_port_of(url_h)
+  let pq = url_path_query_of(url_h)
+  // Strip IPv6 brackets for connect
+  let conn_host = if r4_len(host) > 2 && r4_get8(host, 0) == 91 && r4_get8(host, r4_len(host) - 1) == 93 {
+    s_slice(host, 1, r4_len(host) - 1)
+  } else { s_clone(host) }
+
+  let fd = r4_net_connect(conn_host, port, 15000)
+  if fd < 0 {
+    r4_free(host); r4_free(conn_host); r4_free(pq)
+    return 0
+  }
+  let mut tls = -1
+  if is_tls != 0 {
+    tls = r4_tls_connect(fd, conn_host, -1, 1)
+    if tls < 0 {
+      r4_net_close(fd)
+      r4_free(host); r4_free(conn_host); r4_free(pq)
+      return 0
+    }
+  }
+  r4_free(conn_host)
+
+  // Build HTTP/1.1 request
+  let rb = buf_new()
+  buf_push_str(rb, method_h)
+  buf_push_byte(rb, 32)
+  buf_push_str(rb, pq)
+  bp_lit(rb, " HTTP/1.1\r\nHost: ")
+  buf_push_str(rb, host)
+  let def_port = if is_tls != 0 { 443 } else { 80 }
+  if port != def_port { buf_push_byte(rb, 58); buf_push_i32(rb, port) }
+  bp_lit(rb, "\r\nUser-Agent: Folio/1.0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nConnection: close\r\n")
+  if cookie_h > 0 && r4_len(cookie_h) > 0 {
+    bp_lit(rb, "Cookie: ")
+    buf_push_str(rb, cookie_h)
+    bp_lit(rb, "\r\n")
+  }
+  if req_body_h > 0 && r4_len(req_body_h) > 0 {
+    if req_ct_h > 0 && r4_len(req_ct_h) > 0 {
+      bp_lit(rb, "Content-Type: ")
+      buf_push_str(rb, req_ct_h)
+      bp_lit(rb, "\r\n")
+    }
+    bp_lit(rb, "Content-Length: ")
+    buf_push_i32(rb, r4_len(req_body_h))
+    bp_lit(rb, "\r\n\r\n")
+    buf_push_str(rb, req_body_h)
+  } else {
+    bp_lit(rb, "\r\n")
+  }
+  let req = buf_to_str(rb)
+  buf_free(rb)
+  r4_free(host); r4_free(pq)
+
+  let sent = if tls >= 0 { r4_tls_send(tls, req) } else { r4_net_send(fd, req) }
+  r4_free(req)
+  if sent < 0 {
+    if tls >= 0 { r4_tls_close(tls) } else { r4_net_close(fd) }
+    return 0
+  }
+
+  let raw = if tls >= 0 { http_read_all_tls(tls, 15000) } else { http_read_all_tcp(fd, 15000) }
+  if tls >= 0 { r4_tls_close(tls) } else { r4_net_close(fd) }
+  return raw
+}
+
+//@needs heap
+fn net_fetch(np: Int, url_h: Int, method_h: Int, req_ct_h: Int, req_body_h: Int, res_type_lit: Int) -> Int {
+  let rt_copy = s_clone(res_type_lit)
+  r4_free(res_type_lit)
+  if net_is_allowed(np, url_h) == 0 {
+    let m_tmp = if method_h > 0 && r4_len(method_h) > 0 { s_upper(method_h) } else { "GET" }
+    let em_tmp = "Blocked by origin allowlist policy."
+    net_emit_network(np, "failed", url_h, m_tmp, 0, em_tmp)
+    r4_free(m_tmp); r4_free(em_tmp)
+    r4_free(rt_copy)
+    return net_res_err("policy_refused", "Navigation requires an HTTPS URL covered by a configured allow-origin policy.")
+  }
+  if net_has_policy(np) == 0 {
+    r4_free(rt_copy)
+    return net_res_err("policy_refused", "Navigation is disabled because no HTTPS origins were configured for this broker.")
+  }
+
+  let mut cur_url = s_clone(url_h)
+  let mut cur_meth = if method_h > 0 && r4_len(method_h) > 0 { s_upper(method_h) } else { "GET" }
+  let mut cur_ct = if req_ct_h > 0 { s_clone(req_ct_h) } else { s_empty() }
+  let mut cur_body = if req_body_h > 0 { s_clone(req_body_h) } else { s_empty() }
+  r4_set32(np, 8, r4_get32(np, 8) + 1)
+
+  let mut redir = 0
+  let mut result = 0
+  while redir <= NET_MAX_REDIRECTS {
+    let rule = net_match_interception(np, cur_url, s_clone(rt_copy))
+    if rule > 0 {
+      let act = r4_get32(rule, 1)
+      if s_eq_lit(act, "block") != 0 || s_eq_lit(act, "abort") != 0 {
+        let em = "Blocked by request interception."
+        net_emit_network(np, "failed", cur_url, cur_meth, 0, em)
+        r4_free(em)
+        result = net_res_err("navigation_failed", "Blocked by request interception.")
+        break
+      }
+      if s_eq_lit(act, "fulfill") != 0 {
+        let st = r4_get32(rule, 3)
+        net_emit_network(np, "response", cur_url, cur_meth, st, 0)
+        result = net_res_ok(st, s_clone(cur_url), s_clone(r4_get32(rule, 5)), s_clone(r4_get32(rule, 4)))
+        break
+      }
+    }
+
+    net_emit_network(np, "request", cur_url, cur_meth, 0, 0)
+    let ck = net_build_cookie_header(np, cur_url)
+    let raw = net_http_exchange(cur_url, cur_meth, cur_ct, cur_body, ck)
+    r4_free(ck)
+    if raw <= 0 || r4_len(raw) == 0 {
+      if raw > 0 { r4_free(raw) }
+      let em = "Network request failed."
+      net_emit_network(np, "failed", cur_url, cur_meth, 0, em)
+      r4_free(em)
+      result = net_res_err("navigation_failed", "Network request failed.")
+      break
+    }
+
+    let hdr_end = s_find_lit(raw, "\r\n\r\n")
+    // Extract all Set-Cookie headers directly from raw header block
+    if hdr_end > 0 {
+      let sc_pfx = "set-cookie:"
+      let mut hp = 0
+      while hp < hdr_end {
+        let nl = s_find_byte_from(raw, hp, 10)
+        let le = if nl >= 0 && nl < hdr_end { nl } else { hdr_end }
+        let mut le2 = le
+        if le2 > hp && r4_get8(raw, le2 - 1) == 13 { le2 = le2 - 1 }
+        if s_starts_ci_at(raw, hp, sc_pfx) != 0 {
+          let sc_r = s_slice(raw, hp + 11, le2)
+          let sc_t = s_trim(sc_r)
+          r4_free(sc_r)
+          net_cookie_set_header(np, cur_url, sc_t)
+          r4_free(sc_t)
+        }
+        hp = if nl >= 0 { nl + 1 } else { hdr_end }
+      }
+      r4_free(sc_pfx)
+    }
+
+    let resp = http_parse_response(raw)
+    r4_free(raw)
+    if resp <= 0 {
+      result = net_res_err("navigation_failed", "Malformed HTTP response.")
+      break
+    }
+    let status = http_resp_status(resp)
+    net_emit_network(np, "response", cur_url, cur_meth, status, 0)
+
+    if status >= 300 && status < 400 {
+      let lk = "location"
+      let loc = http_resp_header(resp, lk)
+      r4_free(lk)
+      if loc > 0 && r4_len(loc) > 0 {
+        if redir == NET_MAX_REDIRECTS {
+          http_resp_free(resp)
+          result = net_res_err("navigation_failed", "Too many redirects.")
+          break
+        }
+        let next_u = url_resolve_rel(cur_url, loc)
+        http_resp_free(resp)
+        if net_is_allowed(np, next_u) == 0 {
+          r4_free(next_u)
+          result = net_res_err("policy_refused", "Redirect target is outside the configured origin policy.")
+          break
+        }
+        if status == 303 || ((status == 301 || status == 302) && s_eq_lit(cur_meth, "POST") != 0) {
+          r4_free(cur_meth); cur_meth = "GET"
+          r4_free(cur_body); cur_body = s_empty()
+          r4_free(cur_ct); cur_ct = s_empty()
+        }
+        r4_free(cur_url)
+        cur_url = next_u
+        redir = redir + 1
+        continue
+      }
+    }
+
+    let ctk = "content-type"
+    let ct_raw = http_resp_header(resp, ctk)
+    r4_free(ctk)
+    let ct = if ct_raw > 0 {
+      let semi = s_find_byte_from(ct_raw, 0, 59)
+      let part = if semi >= 0 { s_slice(ct_raw, 0, semi) } else { s_clone(ct_raw) }
+      let tr = s_trim(part); r4_free(part)
+      let lw = s_lower(tr); r4_free(tr)
+      lw
+    } else { "text/html" }
+
+    let body = s_clone(http_resp_body(resp))
+    http_resp_free(resp)
+    if r4_len(body) > NET_MAX_BODY_BYTES {
+      r4_free(body); r4_free(ct)
+      result = net_res_err("navigation_failed", "Response exceeds maximum document size.")
+      break
+    }
+    if net_is_allowed(np, cur_url) == 0 {
+      r4_free(body); r4_free(ct)
+      result = net_res_err("policy_refused", "The final document URL is outside the configured origin policy.")
+      break
+    }
+    result = net_res_ok(status, s_clone(cur_url), body, ct)
+    break
+  }
+
+  r4_set32(np, 8, u_max(0, r4_get32(np, 8) - 1))
+  r4_free(cur_url); r4_free(cur_meth); r4_free(cur_ct); r4_free(cur_body); r4_free(rt_copy)
+  if result == 0 { return net_res_err("navigation_failed", "The navigation produced no response.") }
+  return result
+}
+
+// --- Origin-Governed Subresource Loader (<link rel=stylesheet>, <img> + data: URIs) ---
+
+//@needs heap
+fn net_decode_data_image(src_h: Int) -> Int {
+  if src_h <= 0 || s_starts_ci_lit(src_h, "data:image/") == 0 { return 0 }
+  let comma = s_find_byte_from(src_h, 0, 44)
+  if comma <= 11 { return 0 }
+  let meta = s_slice(src_h, 0, comma)
+  let is_b64 = s_contains_ci_lit(meta, ";base64")
+  r4_free(meta)
+  if is_b64 == 0 { return 0 }
+  let payload = s_slice(src_h, comma + 1, r4_len(src_h))
+  let bytes = b64_decode(payload)
+  r4_free(payload)
+  if bytes <= 0 || r4_len(bytes) < 8 {
+    if bytes > 0 { r4_free(bytes) }
+    return 0
+  }
+  let img_id = folio_img_decode(bytes)
+  r4_free(bytes)
+  return img_id
+}
+
+//@needs heap
+fn net_load_img_node(doc: Int, nid: Int, np: Int) -> Int {
+  let nd = dom_node(doc, nid)
+  if nd <= 0 { return 0 }
+  let src = dom_get_attr_lit(doc, nid, "src")
+  if src <= 0 || r4_len(src) == 0 { return 0 }
+  let old_id = r4_get32(nd, 25)
+  if old_id > 0 { return old_id }
+  let mut img_id = 0
+  if s_starts_ci_lit(src, "data:") != 0 {
+    img_id = net_decode_data_image(src)
+  } else if np > 0 {
+    let abs_u = url_resolve_rel(r4_get32(doc, 6), src)
+    if s_starts_ci_lit(abs_u, "http://") != 0 || s_starts_ci_lit(abs_u, "https://") != 0 {
+      let meth = "GET"
+      let res = net_fetch(np, abs_u, meth, 0, 0, "image")
+      r4_free(meth)
+      if r4_get32(res, 0) != 0 && r4_get32(res, 1) >= 200 && r4_get32(res, 1) < 300 {
+        img_id = folio_img_decode(r4_get32(res, 5))
+      }
+      net_res_free(res)
+    }
+    r4_free(abs_u)
+  }
+  if img_id > 0 {
+    r4_set32(nd, 25, img_id)
+    dom_mark_dirty(doc)
+  }
+  return img_id
+}
+
+//@needs heap
+fn net_load_subresources(doc: Int, np: Int) -> Int {
+  if doc <= 0 { return 0 }
+  let cnt = dom_node_count(doc)
+  let base_u = r4_get32(doc, 6)
+  let ext_css = r4_get32(doc, 16)
+  let mut loaded = 0
+  let mut i = 0
+  while i < cnt {
+    let nd = dom_node(doc, i)
+    if nd > 0 && r4_get32(nd, 0) == NODE_ELEM && (r4_get32(nd, 7) & NF_REMOVED) == 0 {
+      let tag = r4_get32(nd, 1)
+      if s_eq_ci_lit(tag, "link") != 0 {
+        let rel = dom_get_attr_lit(doc, i, "rel")
+        let href = dom_get_attr_lit(doc, i, "href")
+        if rel > 0 && href > 0 && r4_len(href) > 0 && s_contains_ci_lit(rel, "stylesheet") != 0 {
+          if np > 0 {
+            let abs_u = url_resolve_rel(base_u, href)
+            if s_starts_ci_lit(abs_u, "http://") != 0 || s_starts_ci_lit(abs_u, "https://") != 0 {
+              let meth = "GET"
+              let res = net_fetch(np, abs_u, meth, 0, 0, "stylesheet")
+              r4_free(meth)
+              if r4_get32(res, 0) != 0 && r4_get32(res, 1) >= 200 && r4_get32(res, 1) < 300 {
+                vec_push(ext_css, s_clone(r4_get32(res, 5)))
+                dom_mark_dirty(doc)
+                loaded = loaded + 1
+              }
+              net_res_free(res)
+            }
+            r4_free(abs_u)
+          }
+        }
+      } else if s_eq_ci_lit(tag, "img") != 0 {
+        if net_load_img_node(doc, i, np) > 0 { loaded = loaded + 1 }
+      }
+    }
+    i = i + 1
+  }
+  return loaded
+}

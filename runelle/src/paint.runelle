@@ -1,0 +1,624 @@
+// Folio Runelle 1.1.0: Software Rasterizer (Box Model, Borders, Text Wrap, Pre, Controls, Canvas Blit)
+module paint
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+// Clip stack helpers (stored inside a 4-int clip box [x0, y0, x1, y1])
+//@needs heap
+fn pnt_draw_text_clipped(cv: Int, x: Int, y: Int, txt_h: Int, col: Int, sc: Int, clip: Int) -> Int {
+  let n = r4_len(txt_h)
+  if n == 0 { return 0 }
+  let cx0 = r4_get32(clip, 0)
+  let cy0 = r4_get32(clip, 1)
+  let cx1 = r4_get32(clip, 2)
+  let cy1 = r4_get32(clip, 3)
+  let gh = 8 * sc
+  let gw = 8 * sc
+  if y + gh <= cy0 || y >= cy1 { return 0 }
+  if x >= cx1 { return 0 }
+  let mut start = 0
+  let mut dx = x
+  if dx < cx0 {
+    let skip = (cx0 - dx + gw - 1) / gw
+    start = skip
+    dx = dx + skip * gw
+  }
+  if start >= n { return 0 }
+  let max_chars = (cx1 - dx) / gw
+  if max_chars <= 0 { return 0 }
+  let end = u_min(n, start + max_chars)
+  if start == 0 && end == n {
+    c2d_draw_text8(cv, dx, y, txt_h, col, sc)
+  } else {
+    let sub = s_slice(txt_h, start, end)
+    c2d_draw_text8(cv, dx, y, sub, col, sc)
+    r4_free(sub)
+  }
+  return 1
+}
+
+//@needs heap
+fn pnt_draw_text_ttf(cv: Int, x: Int, y: Int, txt_h: Int, col: Int, fs: Int, slot: Int, clip: Int) -> Int {
+  let n = r4_len(txt_h)
+  if n == 0 { return 0 }
+  let cx0 = r4_get32(clip, 0)
+  let cy0 = r4_get32(clip, 1)
+  let cx1 = r4_get32(clip, 2)
+  let cy1 = r4_get32(clip, 3)
+  if x >= cx1 || y >= cy1 || y + fs + 8 <= cy0 { return 0 }
+  let sp = (fs & 65535) | ((slot & 255) << 16)
+  let adv = folio_ttf_draw_text(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), x, y, txt_h, col, sp)
+  if adv >= 0 { return adv }
+  let sc = lay_font_scale(fs)
+  pnt_draw_text_clipped(cv, x, y, txt_h, col, sc, clip)
+  return n * 8 * sc
+}
+
+//@needs heap
+fn pnt_transform_text(txt_h: Int, tt: Int) -> Int {
+  if tt == 1 { return s_upper(txt_h) }
+  if tt == 2 { return s_lower(txt_h) }
+  return s_clone(txt_h)
+}
+
+//@needs heap
+fn pnt_draw_wrapped_text(cv: Int, x: Int, y: Int, max_w: Int, txt_h: Int, st: Int, clip: Int) -> Int {
+  let fs = r4_get32(st, 26)
+  let lh = r4_get32(st, 28)
+  let col = r4_get32(st, 25)
+  let align = r4_get32(st, 29)
+  let tt = r4_get32(st, 30)
+  let slot = lay_font_slot(st)
+  let use_ttf = folio_ttf_ready(slot)
+  let sc = lay_font_scale(fs)
+  let line_h = if use_ttf != 0 { u_max(fs + 2, lh) } else { u_max(8 * sc + 2, lh) }
+  let y_off = if use_ttf != 0 { u_max(0, (line_h - fs) / 2 - 2) } else { 0 }
+  let src = pnt_transform_text(txt_h, tt)
+  let n = r4_len(src)
+  let mut items = 0
+  let line_buf = buf_new()
+  let mut cur_y = y
+  let mut i = 0
+  if use_ttf == 0 {
+    let gw = 8 * sc
+    let max_cols = u_max(1, max_w / gw)
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(src, i)) != 0 { i = i + 1 }
+      if i >= n { break }
+      let s = i
+      while i < n && s_is_ws_byte(r4_get8(src, i)) == 0 { i = i + 1 }
+      let wlen = i - s
+      let cur_len = buf_len(line_buf)
+      if cur_len > 0 && cur_len + 1 + wlen > max_cols {
+        let ls = buf_to_str(line_buf)
+        let lw = r4_len(ls) * gw
+        let lx = if align == 2 { x + u_max(0, max_w - lw) }
+          else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+          else { x }
+        items = items + pnt_draw_text_clipped(cv, lx, cur_y, ls, col, sc, clip)
+        r4_free(ls)
+        buf_clear(line_buf)
+        cur_y = cur_y + line_h
+      }
+      if buf_len(line_buf) > 0 { buf_push_byte(line_buf, 32) }
+      buf_push_slice(line_buf, src, s, i)
+    }
+    if buf_len(line_buf) > 0 {
+      let ls = buf_to_str(line_buf)
+      let lw = r4_len(ls) * gw
+      let lx = if align == 2 { x + u_max(0, max_w - lw) }
+        else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+        else { x }
+      items = items + pnt_draw_text_clipped(cv, lx, cur_y, ls, col, sc, clip)
+      r4_free(ls)
+    }
+  } else {
+    let sp_s = " "
+    let sp_w = u_max(2, folio_ttf_measure_w(sp_s, fs, slot))
+    r4_free(sp_s)
+    let lim_w = u_max(1, max_w)
+    let mut cur_w = 0
+    while i < n {
+      while i < n && s_is_ws_byte(r4_get8(src, i)) != 0 { i = i + 1 }
+      if i >= n { break }
+      let s = i
+      while i < n && s_is_ws_byte(r4_get8(src, i)) == 0 { i = i + 1 }
+      let word = s_slice(src, s, i)
+      let ww = folio_ttf_measure_w(word, fs, slot)
+      r4_free(word)
+      if cur_w > 0 && cur_w + sp_w + ww > lim_w {
+        let ls = buf_to_str(line_buf)
+        let lw = folio_ttf_measure_w(ls, fs, slot)
+        let lx = if align == 2 { x + u_max(0, max_w - lw) }
+          else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+          else { x }
+        pnt_draw_text_ttf(cv, lx, cur_y + y_off, ls, col, fs, slot, clip)
+        items = items + 1
+        r4_free(ls)
+        buf_clear(line_buf)
+        cur_y = cur_y + line_h
+        cur_w = 0
+      }
+      if buf_len(line_buf) > 0 { buf_push_byte(line_buf, 32); cur_w = cur_w + sp_w }
+      buf_push_slice(line_buf, src, s, i)
+      cur_w = cur_w + ww
+    }
+    if buf_len(line_buf) > 0 {
+      let ls = buf_to_str(line_buf)
+      let lw = folio_ttf_measure_w(ls, fs, slot)
+      let lx = if align == 2 { x + u_max(0, max_w - lw) }
+        else if align == 1 { x + u_max(0, (max_w - lw) / 2) }
+        else { x }
+      pnt_draw_text_ttf(cv, lx, cur_y + y_off, ls, col, fs, slot, clip)
+      items = items + 1
+      r4_free(ls)
+    }
+  }
+  buf_free(line_buf)
+  r4_free(src)
+  return items
+}
+
+// Render <pre> preserving newlines and per-span syntax highlighting colors.
+//@needs heap
+fn pnt_pre_rec(d: Int, nid: Int, cv: Int, x0: Int, st: Int, cur_xy: Int, clip: Int) -> Int {
+  let nd = dom_node(d, nid)
+  let kind = r4_get32(nd, 0)
+  let fs = r4_get32(st, 26)
+  let lh = r4_get32(st, 28)
+  let slot = lay_font_slot(st)
+  let use_ttf = folio_ttf_ready(slot)
+  let sc = lay_font_scale(fs)
+  let line_h = if use_ttf != 0 { u_max(fs + 2, lh) } else { u_max(8 * sc + 2, lh) }
+  let y_off = if use_ttf != 0 { u_max(0, (line_h - fs) / 2 - 2) } else { 0 }
+  let mut items = 0
+  if kind == NODE_TEXT {
+    let tx = r4_get32(nd, 5)
+    let col = r4_get32(st, 25)
+    let n = if tx > 0 { r4_len(tx) } else { 0 }
+    let mut cx = r4_get32(cur_xy, 0)
+    let mut cy = r4_get32(cur_xy, 1)
+    let mut i = 0
+    while i < n {
+      let nl = s_find_byte_from(tx, i, 10)
+      let end = if nl >= 0 { nl } else { n }
+      if end > i {
+        let seg = s_slice(tx, i, end)
+        let adv = if use_ttf != 0 {
+          let sp = (fs & 65535) | ((slot & 255) << 16)
+          let w_ret = folio_ttf_draw_text(c2d_pixels(cv), c2d_width(cv), c2d_height(cv), cx, cy + y_off, seg, col, sp)
+          items = items + 1
+          if w_ret >= 0 { w_ret } else { r4_len(seg) * 8 * sc }
+        } else {
+          items = items + pnt_draw_text_clipped(cv, cx, cy, seg, col, sc, clip)
+          r4_len(seg) * 8 * sc
+        }
+        cx = cx + adv
+        r4_free(seg)
+      }
+      if nl >= 0 {
+        cx = x0
+        cy = cy + line_h
+        i = nl + 1
+      } else {
+        i = n
+      }
+    }
+    r4_set32(cur_xy, 0, cx)
+    r4_set32(cur_xy, 1, cy)
+    return items
+  }
+  if kind == NODE_ELEM {
+    let cst = if r4_get32(nd, 18) > 0 { r4_get32(nd, 18) } else { st }
+    let ch = r4_get32(nd, 3)
+    if ch > 0 {
+      let mut i = 0
+      while i < vec_len(ch) {
+        items = items + pnt_pre_rec(d, vec_get(ch, i), cv, x0, cst, cur_xy, clip)
+        i = i + 1
+      }
+    }
+  }
+  return items
+}
+
+//@needs heap
+fn pnt_node_rec(d: Int, nid: Int, cv: Int, ox: Int, oy: Int, clip: Int) -> Int {
+  let nd = dom_node(d, nid)
+  if nd <= 0 { return 0 }
+  let kind = r4_get32(nd, 0)
+  let cv_w = c2d_width(cv)
+  let cv_h = c2d_height(cv)
+  let px = c2d_pixels(cv)
+  let mut items = 0
+
+  if kind == NODE_DOC {
+    let ch = r4_get32(nd, 3)
+    let mut i = 0
+    while i < vec_len(ch) {
+      items = items + pnt_node_rec(d, vec_get(ch, i), cv, ox, oy, clip)
+      i = i + 1
+    }
+    return items
+  }
+  if kind == NODE_TEXT {
+    let pid = r4_get32(nd, 2)
+    let pst = if pid >= 0 { css_style_of(d, pid) } else { 0 }
+    if pst <= 0 || r4_get32(pst, 1) != 0 { return 0 }
+    let tx = r4_get32(nd, 5)
+    if tx > 0 && s_is_blank(tx) == 0 {
+      items = items + pnt_draw_wrapped_text(cv, r4_get32(nd, 12) + ox, r4_get32(nd, 13) + oy, r4_get32(nd, 14), tx, pst, clip)
+    }
+    return items
+  }
+  if kind != NODE_ELEM || (r4_get32(nd, 7) & NF_REMOVED) != 0 { return 0 }
+  let st = r4_get32(nd, 18)
+  if st <= 0 || r4_get32(st, 0) == DISP_NONE { return 0 }
+
+  let pos = r4_get32(st, 2)
+  let tf_tx = r4_get32(st, 54)
+  let tf_ty = r4_get32(st, 55)
+  let tf_sc = r4_get32(st, 56)
+  let raw_bx = if pos == POS_FIXED { r4_get32(nd, 12) } else { r4_get32(nd, 12) + ox }
+  let raw_by = if pos == POS_FIXED { r4_get32(nd, 13) } else { r4_get32(nd, 13) + oy }
+  let bx = raw_bx + tf_tx
+  let by = raw_by + tf_ty
+  let raw_bw = r4_get32(nd, 14)
+  let raw_bh = r4_get32(nd, 15)
+  let bw = if tf_sc != 256 { (raw_bw * tf_sc + 128) / 256 } else { raw_bw }
+  let bh = if tf_sc != 256 { (raw_bh * tf_sc + 128) / 256 } else { raw_bh }
+  let bt = r4_get32(st, 18)
+  let br = r4_get32(st, 19)
+  let bb = r4_get32(st, 20)
+  let bl = r4_get32(st, 21)
+  let bcol = r4_get32(st, 22)
+  let bcol_b = if r4_get32(st, 39) != 0 { r4_get32(st, 38) } else { bcol }
+  let brad = r4_get32(st, 23)
+  let bg = r4_get32(st, 24)
+  let grad_c0 = r4_get32(st, 46)
+  let grad_c1 = r4_get32(st, 47)
+  let grad_ang = r4_get32(st, 48)
+  let sh_col = r4_get32(st, 49)
+  let vis = r4_get32(st, 1)
+  let st_op = r4_get32(st, 45)
+  let mut saved_op = 255
+  let mut pushed_op = 0
+  if st_op < 255 {
+    if st_op <= 0 { return 0 }
+    saved_op = folio_px_set_opacity(255)
+    let eff = (saved_op * st_op + 127) / 255
+    if eff <= 0 {
+      folio_px_set_opacity(saved_op)
+      return 0
+    }
+    folio_px_set_opacity(eff)
+    pushed_op = 1
+  }
+
+  let wh_pack = (cv_w & 65535) | ((cv_h & 65535) << 16)
+  if vis == 0 && bw > 0 && bh > 0 {
+    let cx0 = r4_get32(clip, 0)
+    let cy0 = r4_get32(clip, 1)
+    let cx1 = r4_get32(clip, 2)
+    let cy1 = r4_get32(clip, 3)
+    if sh_col != 0 {
+      folio_px_set_shadow_params(r4_get32(st, 50), r4_get32(st, 51), r4_get32(st, 52), r4_get32(st, 53))
+      folio_px_draw_shadow(px, wh_pack, bx, by, bw, bh, brad, sh_col)
+      items = items + 1
+    }
+    if bx + bw > cx0 && bx < cx1 && by + bh > cy0 && by < cy1 {
+      let unclipped = if bx >= cx0 && by >= cy0 && bx + bw <= cx1 && by + bh <= cy1 { 1 } else { 0 }
+      if grad_c0 != 0 {
+        if brad > 0 && unclipped != 0 && bt > 0 && br > 0 && bb > 0 && bl > 0 && bcol != 0 {
+          pnt_fill_round_rect_fast(cv, bx, by, bw, bh, brad, bcol)
+          folio_px_set_grad_dir(grad_ang, u_max(0, brad - bt))
+          folio_px_fill_grad(px, wh_pack, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb), grad_c0, grad_c1)
+        } else {
+          folio_px_set_grad_dir(grad_ang, if unclipped != 0 { brad } else { 0 })
+          folio_px_fill_grad(px, wh_pack, bx, by, bw, bh, grad_c0, grad_c1)
+          if bt > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bw, bt, bcol) }
+          if br > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx + bw - br, by, br, bh, bcol) }
+          if bl > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bl, bh, bcol) }
+          if bb > 0 && bcol_b != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by + bh - bb, bw, bb, bcol_b) }
+        }
+        items = items + 1
+      } else if brad > 0 && unclipped != 0 && bt > 0 && br > 0 && bb > 0 && bl > 0 && bcol != 0 {
+        pnt_fill_round_rect_fast(cv, bx, by, bw, bh, brad, bcol)
+        if bg != 0 {
+          pnt_fill_round_rect_fast(cv, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb), u_max(0, brad - bt), bg)
+        }
+        items = items + 1
+      } else {
+        if bg != 0 {
+          if brad > 0 && unclipped != 0 {
+            pnt_fill_round_rect_fast(cv, bx, by, bw, bh, brad, bg)
+          } else {
+            folio_px_fill_rect(px, cv_w, cv_h, bx, by, bw, bh, bg)
+          }
+          items = items + 1
+        }
+        if bt > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bw, bt, bcol); items = items + 1 }
+        if br > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx + bw - br, by, br, bh, bcol); items = items + 1 }
+        if bl > 0 && bcol != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by, bl, bh, bcol); items = items + 1 }
+        if bb > 0 && bcol_b != 0 { folio_px_fill_rect(px, cv_w, cv_h, bx, by + bh - bb, bw, bb, bcol_b); items = items + 1 }
+      }
+    }
+  }
+
+  let tag = r4_get32(nd, 1)
+  if vis == 0 {
+    // Paint <img> decoded bitmap (PNG/GIF/BMP)
+    if s_eq_ci_lit(tag, "img") != 0 {
+      let img_id = r4_get32(nd, 25)
+      if img_id > 0 && bw > 0 && bh > 0 {
+        let iw = u_max(0, bw - bl - br)
+        let ih = u_max(0, bh - bt - bb)
+        items = items + folio_img_blit(px, wh_pack, img_id, bx + bl, by + bt, iw, ih)
+      }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+    // Paint <svg> vector paths & shapes
+    if s_eq_ci_lit(tag, "svg") != 0 {
+      let scnt = diag_paint_svg(d, nid, cv, bx + bl, by + bt, u_max(0, bw - bl - br), u_max(0, bh - bt - bb))
+      if scnt > 0 { items = items + scnt }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+    // Paint <canvas> surface
+    if s_eq_ci_lit(tag, "canvas") != 0 {
+      let ecv = r4_get32(nd, 10)
+      if ecv > 0 {
+        folio_px_blit(px, cv_w, cv_h, c2d_pixels(ecv), c2d_width(ecv), c2d_height(ecv), bx + bl, by + bt)
+        items = items + 1
+      }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+    // Paint rendered Mermaid diagram
+    if s_eq_ci_lit(tag, "pre") != 0 && dom_has_class(d, nid, "mermaid") != 0 {
+      let mcv = r4_get32(nd, 10)
+      if mcv > 0 {
+        folio_px_blit(px, cv_w, cv_h, c2d_pixels(mcv), c2d_width(mcv), c2d_height(mcv), bx + bl, by + bt)
+        items = items + 1
+        if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+        return items
+      }
+    }
+    // Paint <pre> code block with colored spans
+    if s_eq_ci_lit(tag, "pre") != 0 {
+      let xy = r4_alloc(8)
+      let x0 = r4_get32(nd, 26) + (if pos == POS_FIXED { 0 } else { ox }) + tf_tx
+      let y0 = r4_get32(nd, 27) + (if pos == POS_FIXED { 0 } else { oy }) + tf_ty
+      r4_set32(xy, 0, x0)
+      r4_set32(xy, 1, y0)
+      items = items + pnt_pre_rec(d, nid, cv, x0, st, xy, clip)
+      r4_free(xy)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+    // Paint interactive form controls
+    if s_eq_ci_lit(tag, "input") != 0 {
+      let ty = dom_get_attr_lit(d, nid, "type")
+      if ty > 0 && (s_eq_ci_lit(ty, "checkbox") != 0 || s_eq_ci_lit(ty, "radio") != 0) {
+        if dom_flag_get(d, nid, NF_CHECKED) != 0 {
+          folio_px_fill_rect(px, cv_w, cv_h, bx + 4, by + 4, u_max(2, bw - 8), u_max(2, bh - 8), u_pack_rgba(91, 91, 240, 255))
+        }
+        if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+        return items + 1
+      }
+      let val = dom_get_value(d, nid)
+      if r4_len(val) > 0 {
+        let is_pw = if ty > 0 && s_eq_ci_lit(ty, "password") != 0 { 1 } else { 0 }
+        let disp_s = if is_pw != 0 {
+          let mb = buf_new()
+          bp_repeat(mb, 42, u_min(r4_len(val), 24))
+          let ms = buf_to_str(mb)
+          buf_free(mb)
+          ms
+        } else { s_clone(val) }
+        let fs = u_min(r4_get32(st, 26), 14)
+        let ty_off = if folio_ttf_ready(0) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
+        pnt_draw_text_ttf(cv, bx + 6, by + ty_off, disp_s, u_pack_rgba(30, 27, 58, 255), fs, 0, clip)
+        r4_free(disp_s)
+      }
+      r4_free(val)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items + 1
+    }
+    if s_eq_ci_lit(tag, "select") != 0 {
+      let val = dom_get_value(d, nid)
+      let fs = u_min(r4_get32(st, 26), 14)
+      let ty_off = if folio_ttf_ready(0) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
+      if r4_len(val) > 0 {
+        pnt_draw_text_ttf(cv, bx + 6, by + ty_off, val, u_pack_rgba(30, 27, 58, 255), fs, 0, clip)
+      }
+      r4_free(val)
+      let caret = "v"
+      pnt_draw_text_ttf(cv, bx + bw - 14, by + ty_off, caret, u_pack_rgba(90, 90, 120, 255), fs, 0, clip)
+      r4_free(caret)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items + 1
+    }
+    if s_eq_ci_lit(tag, "button") != 0 {
+      let txt = dom_text_content(d, nid)
+      let tr = s_trim(txt)
+      r4_free(txt)
+      let fs = u_min(r4_get32(st, 26), 15)
+      let slot = lay_font_slot(st)
+      let tw = lay_measure_str_w(tr, fs, slot)
+      let ty_off = if folio_ttf_ready(slot) != 0 { (bh - fs - 2) / 2 } else { (bh - 8) / 2 }
+      pnt_draw_text_ttf(cv, bx + u_max(4, (bw - tw) / 2), by + ty_off, tr, r4_get32(st, 25), fs, slot, clip)
+      r4_free(tr)
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items + 1
+    }
+    if s_eq_ci_lit(tag, "iframe") != 0 {
+      let cdoc = r4_get32(nd, 11)
+      if cdoc > 0 && bw > 0 && bh > 0 {
+        let old_x0 = r4_get32(clip, 0)
+        let old_y0 = r4_get32(clip, 1)
+        let old_x1 = r4_get32(clip, 2)
+        let old_y1 = r4_get32(clip, 3)
+        let nx0 = u_max(old_x0, bx)
+        let ny0 = u_max(old_y0, by)
+        let nx1 = u_min(old_x1, bx + bw)
+        let ny1 = u_min(old_y1, by + bh)
+        r4_set32(clip, 0, nx0); r4_set32(clip, 1, ny0); r4_set32(clip, 2, nx1); r4_set32(clip, 3, ny1)
+        folio_px_set_clip(nx0, ny0, nx1, ny1)
+        items = items + pnt_node_rec(cdoc, 0, cv, bx, by, clip)
+        r4_set32(clip, 0, old_x0); r4_set32(clip, 1, old_y0); r4_set32(clip, 2, old_x1); r4_set32(clip, 3, old_y1)
+        folio_px_set_clip(old_x0, old_y0, old_x1, old_y1)
+      }
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+  }
+
+  // Recurse into children with optional overflow clipping + scroll offset + transform + z-index order
+  let ov = r4_get32(st, 35)
+  let do_clip = if ov == OV_HIDDEN || ov == OV_AUTO || ov == OV_SCROLL { 1 } else { 0 }
+  let cox = (if pos == POS_FIXED { 0 } else { ox }) - r4_get32(nd, 9) + tf_tx
+  let coy = (if pos == POS_FIXED { 0 } else { oy }) - r4_get32(nd, 8) + tf_ty
+  let old_x0 = r4_get32(clip, 0)
+  let old_y0 = r4_get32(clip, 1)
+  let old_x1 = r4_get32(clip, 2)
+  let old_y1 = r4_get32(clip, 3)
+  if do_clip != 0 {
+    let nx0 = u_max(old_x0, bx)
+    let ny0 = u_max(old_y0, by)
+    let nx1 = u_min(old_x1, bx + bw)
+    let ny1 = u_min(old_y1, by + bh)
+    if nx0 >= nx1 || ny0 >= ny1 {
+      if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+      return items
+    }
+    r4_set32(clip, 0, nx0); r4_set32(clip, 1, ny0); r4_set32(clip, 2, nx1); r4_set32(clip, 3, ny1)
+    folio_px_set_clip(nx0, ny0, nx1, ny1)
+  }
+  let ch = r4_get32(nd, 3)
+  if ch > 0 {
+    let nc = vec_len(ch)
+    let mut need_z = 0
+    let mut i = 0
+    while i < nc {
+      let cnd = dom_node(d, vec_get(ch, i))
+      if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM {
+        let cst = r4_get32(cnd, 18)
+        if cst > 0 && r4_get32(cst, 44) != 0 { need_z = 1; break }
+      }
+      i = i + 1
+    }
+    if need_z == 0 {
+      i = 0
+      while i < nc {
+        items = items + pnt_node_rec(d, vec_get(ch, i), cv, cox, coy, clip)
+        i = i + 1
+      }
+    } else {
+      let ord = vec_new()
+      let zs = vec_new()
+      i = 0
+      while i < nc {
+        let cid = vec_get(ch, i)
+        let cnd = dom_node(d, cid)
+        let mut zv = 0
+        if cnd > 0 && r4_get32(cnd, 0) == NODE_ELEM {
+          let cst = r4_get32(cnd, 18)
+          if cst > 0 { zv = r4_get32(cst, 44) }
+        }
+        vec_push(ord, cid)
+        vec_push(zs, zv)
+        i = i + 1
+      }
+      // Stable insertion sort ascending by z-index
+      i = 1
+      while i < nc {
+        let kc = vec_get(ord, i)
+        let kz = vec_get(zs, i)
+        let mut j = i - 1
+        while j >= 0 && vec_get(zs, j) > kz {
+          vec_set(ord, j + 1, vec_get(ord, j))
+          vec_set(zs, j + 1, vec_get(zs, j))
+          j = j - 1
+        }
+        vec_set(ord, j + 1, kc)
+        vec_set(zs, j + 1, kz)
+        i = i + 1
+      }
+      i = 0
+      while i < nc {
+        items = items + pnt_node_rec(d, vec_get(ord, i), cv, cox, coy, clip)
+        i = i + 1
+      }
+      vec_free(ord)
+      vec_free(zs)
+    }
+  }
+  if do_clip != 0 {
+    r4_set32(clip, 0, old_x0); r4_set32(clip, 1, old_y0); r4_set32(clip, 2, old_x1); r4_set32(clip, 3, old_y1)
+    folio_px_set_clip(old_x0, old_y0, old_x1, old_y1)
+  }
+  if pushed_op != 0 { folio_px_set_opacity(saved_op) }
+  return items
+}
+
+//@needs heap
+fn pnt_render_doc(d: Int, cv: Int) -> Int {
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  if r4_get32(d, 10) != 0 { lay_compute(d, w, h) }
+  let body_id = r4_get32(d, 4)
+  let mut root_bg = u_pack_rgba(255, 255, 255, 255)
+  if body_id >= 0 {
+    let bst = css_style_of(d, body_id)
+    if bst > 0 && r4_get32(bst, 24) != 0 { root_bg = r4_get32(bst, 24) }
+  }
+  folio_px_set_opacity(255)
+  folio_px_clear_clip()
+  folio_px_begin(c2d_pixels(cv), w, h, root_bg)
+  let clip = r4_alloc(16)
+  r4_set32(clip, 0, 0); r4_set32(clip, 1, 0); r4_set32(clip, 2, w); r4_set32(clip, 3, h)
+  folio_px_set_clip(0, 0, w, h)
+  let items = pnt_node_rec(d, 0, cv, 0, 0, clip)
+  folio_px_clear_clip()
+  folio_px_set_opacity(255)
+  r4_free(clip)
+  r4_set32(d, 11, 0)
+  return items
+}
+
+// Compute pixel probe JSON fields: inside(16,16), outside(100,100), changedPixels vs (w-1,h-1).
+//@needs heap
+fn pnt_append_pixel_probe(b: Int, cv: Int) -> Int {
+  let w = c2d_width(cv)
+  let h = c2d_height(cv)
+  let px = c2d_pixels(cv)
+  let ix = u_clamp(16, 0, w - 1)
+  let iy = u_clamp(16, 0, h - 1)
+  let ox = u_clamp(100, 0, w - 1)
+  let oy = u_clamp(100, 0, h - 1)
+  let ip = folio_px_get_rgba(px, w, h, ix, iy)
+  let op = folio_px_get_rgba(px, w, h, ox, oy)
+  let changed = folio_px_probe_diff(px, w, h)
+  bp_lit(b, "{\"inside\":[")
+  buf_push_i32(b, shr(ip, 24) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(ip, 16) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(ip, 8) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, ip & 255)
+  bp_lit(b, "],\"outside\":[")
+  buf_push_i32(b, shr(op, 24) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(op, 16) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, shr(op, 8) & 255); buf_push_byte(b, 44)
+  buf_push_i32(b, op & 255)
+  bp_lit(b, "],\"changedPixels\":")
+  buf_push_i32(b, changed)
+  buf_push_byte(b, 125)
+  return changed
+}

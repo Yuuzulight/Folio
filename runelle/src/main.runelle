@@ -1,0 +1,360 @@
+// Folio Runelle 1.1.0: Standalone Native Entry Point (Broker Mode + Headless PNG Render CLI)
+program
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+
+//@needs heap, io
+fn folio_print_help() -> Int {
+  println_lit("Folio (Runelle 1.2 native)")
+  println_lit("  --broker --arcana-parent-pid=PID [--stream-events] [--allow-private-network] [--allow-origin=URL]...")
+  println_lit("  render INPUT.html OUTPUT.png [--width=1200] [--height=0] [--no-scripts] [--allow-private-network] [--allow-origin=URL]...")
+  println_lit("  view INPUT.html [--width=1200] [--height=800] [--headless-ppm OUT.ppm] [--no-scripts] [--allow-private-network] [--allow-origin=URL]...")
+  println_lit("  version")
+  println_lit("  help")
+  return 0
+}
+
+//@needs heap
+fn folio_free_str_vec(v: Int) -> Int {
+  let mut i = 0
+  while i < vec_len(v) {
+    r4_free(vec_get(v, i))
+    i = i + 1
+  }
+  vec_free(v)
+  return 0
+}
+
+//@needs heap
+fn folio_apply_origins(np: Int, origins: Int) -> Int {
+  let mut i = 0
+  while i < vec_len(origins) {
+    if net_add_origin(np, vec_get(origins, i)) == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap, fs, io
+fn folio_cmd_render(args_vec: Int) -> Int {
+  if vec_len(args_vec) < 4 {
+    eprintln_lit("Usage: folio render INPUT.html OUTPUT.png [--width=1200] [--height=0] [--no-scripts] [--allow-private-network] [--allow-origin=URL]...")
+    return 2
+  }
+  let in_path = vec_get(args_vec, 2)
+  let out_path = vec_get(args_vec, 3)
+  let mut width = 1200
+  let mut height = 0
+  let mut run_scripts = 1
+  let mut profile = 0
+  let mut allow_priv = 0
+  let origins = vec_new()
+  let mut i = 4
+  while i < vec_len(args_vec) {
+    let a = vec_get(args_vec, i)
+    if s_starts_ci_lit(a, "--width=") != 0 {
+      let s = s_slice(a, 8, r4_len(a))
+      width = u_clamp(s_parse_i32_prefix(s, 1200), 1, 8192)
+      r4_free(s)
+    } else if s_starts_ci_lit(a, "--height=") != 0 {
+      let s = s_slice(a, 9, r4_len(a))
+      height = u_clamp(s_parse_i32_prefix(s, 0), 0, 8192)
+      r4_free(s)
+    } else if s_eq_ci_lit(a, "--no-scripts") != 0 {
+      run_scripts = 0
+    } else if s_eq_ci_lit(a, "--profile") != 0 {
+      profile = 1
+    } else if s_starts_lit(a, "--allow-origin=") != 0 {
+      vec_push(origins, s_slice(a, 15, r4_len(a)))
+    } else if s_eq_lit(a, "--allow-private-network") != 0 {
+      allow_priv = 1
+    }
+    i = i + 1
+  }
+  let np = net_new(allow_priv, 0)
+  if folio_apply_origins(np, origins) == 0 {
+    folio_free_str_vec(origins)
+    net_free(np)
+    eprintln_lit("allow-origin values must be HTTPS origins or path prefixes without credentials, query, or fragment.")
+    return 2
+  }
+  folio_free_str_vec(origins)
+
+  let t0 = folio_clock_ms()
+  let html = folio_file_read_max(in_path, 26214400)
+  if html < 0 {
+    net_free(np)
+    eprintln_lit("Folio: unable to read input HTML file.")
+    return 1
+  }
+  let t1 = folio_clock_ms()
+  let url = "about:blank"
+  let doc = dom_parse(html, url)
+  r4_free(url)
+  r4_free(html)
+  let t2 = folio_clock_ms()
+
+  let vm = js_new(doc, np)
+  r4_set32(doc, 12, width)
+  r4_set32(doc, 13, if height > 0 { height } else { 720 })
+  net_load_subresources(doc, np)
+  if run_scripts != 0 {
+    js_run_inline_scripts(vm)
+  }
+  let t3 = folio_clock_ms()
+  let final_h = if height > 0 { height } else { u_clamp(lay_compute(doc, width, 0), 64, 8192) }
+  let t4 = folio_clock_ms()
+  let cv = c2d_new(width, final_h)
+  pnt_render_doc(doc, cv)
+  let t5 = folio_clock_ms()
+  let png = folio_png_encode_rgba(c2d_pixels(cv), width, final_h)
+  let t6 = folio_clock_ms()
+  let mut rc = 0
+  if png <= 0 || folio_file_write(out_path, png) != 0 {
+    eprintln_lit("Folio: failed to encode or write output PNG.")
+    rc = 1
+  }
+  let t7 = folio_clock_ms()
+  if profile != 0 {
+    let pb = buf_new()
+    bp_lit(pb, "profile w="); buf_push_i32(pb, width)
+    bp_lit(pb, " h="); buf_push_i32(pb, final_h)
+    bp_lit(pb, " read="); buf_push_i32(pb, u_elapsed_ms(t0, t1))
+    bp_lit(pb, "ms dom="); buf_push_i32(pb, u_elapsed_ms(t1, t2))
+    bp_lit(pb, "ms js="); buf_push_i32(pb, u_elapsed_ms(t2, t3))
+    bp_lit(pb, "ms lay="); buf_push_i32(pb, u_elapsed_ms(t3, t4))
+    bp_lit(pb, "ms paint="); buf_push_i32(pb, u_elapsed_ms(t4, t5))
+    bp_lit(pb, "ms png="); buf_push_i32(pb, u_elapsed_ms(t5, t6))
+    bp_lit(pb, "ms write="); buf_push_i32(pb, u_elapsed_ms(t6, t7))
+    bp_lit(pb, "ms total="); buf_push_i32(pb, u_elapsed_ms(t0, t7))
+    bp_lit(pb, "ms bytes="); buf_push_i32(pb, if png > 0 { r4_len(png) } else { 0 })
+    let ps = buf_to_str(pb)
+    buf_free(pb)
+    eprintln_s(ps)
+    r4_free(ps)
+  }
+  if png > 0 { r4_free(png) }
+  folio_px_release(c2d_pixels(cv))
+  c2d_free(cv)
+  js_free(vm)
+  dom_free(doc)
+  net_free(np)
+  return rc
+}
+
+//@needs heap, env, fs, io
+fn folio_env_is_headless() -> Int {
+  let rh_k = "RUNELLE_HEADLESS"
+  let rh = folio_env_get(rh_k)
+  r4_free(rh_k)
+  if rh > 0 {
+    let is_one = s_eq_lit(rh, "1")
+    r4_free(rh)
+    if is_one != 0 { return 1 }
+  }
+  let dk = "DISPLAY"
+  let disp = folio_env_get(dk)
+  r4_free(dk)
+  if disp <= 0 { return 1 }
+  let empty = r4_len(disp) == 0
+  r4_free(disp)
+  if empty { return 1 }
+  return 0
+}
+
+//@needs heap, env, fs, io
+fn folio_cmd_view(args_vec: Int) -> Int {
+  if vec_len(args_vec) < 3 {
+    eprintln_lit("Usage: folio view INPUT.html [--width=1200] [--height=800] [--headless-ppm OUT.ppm] [--no-scripts] [--allow-private-network] [--allow-origin=URL]...")
+    return 2
+  }
+  let in_path = vec_get(args_vec, 2)
+  let mut width = 1200
+  let mut height = 800
+  let mut run_scripts = 1
+  let mut allow_priv = 0
+  let mut ppm_path = 0
+  let origins = vec_new()
+  let mut i = 3
+  while i < vec_len(args_vec) {
+    let a = vec_get(args_vec, i)
+    if s_starts_ci_lit(a, "--width=") != 0 {
+      let s = s_slice(a, 8, r4_len(a))
+      width = u_clamp(s_parse_i32_prefix(s, 1200), 1, 8192)
+      r4_free(s)
+    } else if s_starts_ci_lit(a, "--height=") != 0 {
+      let s = s_slice(a, 9, r4_len(a))
+      height = u_clamp(s_parse_i32_prefix(s, 800), 1, 8192)
+      r4_free(s)
+    } else if s_eq_ci_lit(a, "--headless-ppm") != 0 && i + 1 < vec_len(args_vec) {
+      i = i + 1
+      ppm_path = s_clone(vec_get(args_vec, i))
+    } else if s_starts_ci_lit(a, "--headless-ppm=") != 0 {
+      ppm_path = s_slice(a, 15, r4_len(a))
+    } else if s_eq_ci_lit(a, "--no-scripts") != 0 {
+      run_scripts = 0
+    } else if s_starts_lit(a, "--allow-origin=") != 0 {
+      vec_push(origins, s_slice(a, 15, r4_len(a)))
+    } else if s_eq_lit(a, "--allow-private-network") != 0 {
+      allow_priv = 1
+    }
+    i = i + 1
+  }
+  let np = net_new(allow_priv, 0)
+  if folio_apply_origins(np, origins) == 0 {
+    if ppm_path > 0 { r4_free(ppm_path) }
+    folio_free_str_vec(origins)
+    net_free(np)
+    eprintln_lit("allow-origin values must be HTTPS origins or path prefixes without credentials, query, or fragment.")
+    return 2
+  }
+  folio_free_str_vec(origins)
+
+  let html = folio_file_read_max(in_path, 26214400)
+  if html < 0 {
+    if ppm_path > 0 { r4_free(ppm_path) }
+    net_free(np)
+    eprintln_lit("Folio: unable to read input HTML file.")
+    return 1
+  }
+  let url = "about:blank"
+  let doc = dom_parse(html, url)
+  r4_free(url)
+  r4_free(html)
+
+  let vm = js_new(doc, np)
+  r4_set32(doc, 12, width)
+  r4_set32(doc, 13, height)
+  net_load_subresources(doc, np)
+  if run_scripts != 0 {
+    js_run_inline_scripts(vm)
+  }
+  lay_compute(doc, width, height)
+  let cv = c2d_new(width, height)
+  pnt_render_doc(doc, cv)
+
+  let flags = if ppm_path > 0 { GUI_FLAG_HEADLESS } else { GUI_FLAG_WINDOWED }
+  let title = "Folio"
+  let win = gui_open(width, height, title, flags)
+  r4_free(title)
+  let mut rc = 0
+  if win <= 0 {
+    eprintln_lit("Folio: failed to open GUI window.")
+    rc = 1
+  } else {
+    folio_gui_blit_fb(win, c2d_pixels(cv), width, height)
+    gui_present(win)
+    if ppm_path > 0 {
+      if gui_save_ppm(win, ppm_path) != 0 {
+        eprintln_lit("Folio: failed to write headless PPM output.")
+        rc = 1
+      }
+    } else if folio_env_is_headless() == 0 {
+      let mut running = 1
+      while running != 0 {
+        let ev = gui_poll_event(win)
+        if ev != 0 {
+          let et = gui_event_type(win)
+          let ek = gui_event_key(win)
+          if et == GUI_EVENT_CLOSE || (et == GUI_EVENT_KEY_DOWN && (ek == 27 || ek == 65307)) {
+            running = 0
+          }
+        }
+      }
+    }
+    gui_close(win)
+  }
+  if ppm_path > 0 { r4_free(ppm_path) }
+  folio_px_release(c2d_pixels(cv))
+  c2d_free(cv)
+  js_free(vm)
+  dom_free(doc)
+  net_free(np)
+  return rc
+}
+
+//@needs heap, env, fs, io
+fn folio_cmd_broker(args_vec: Int) -> Int {
+  let mut parent_pid = -1
+  let mut allow_priv = 0
+  let mut stream_ev = 0
+  let origins = vec_new()
+  let mut i = 2
+  while i < vec_len(args_vec) {
+    let a = vec_get(args_vec, i)
+    if s_starts_lit(a, "--arcana-parent-pid=") != 0 {
+      let s = s_slice(a, 20, r4_len(a))
+      parent_pid = s_parse_uint_strict(s)
+      r4_free(s)
+    } else if s_starts_lit(a, "--allow-origin=") != 0 {
+      vec_push(origins, s_slice(a, 15, r4_len(a)))
+    } else if s_eq_lit(a, "--allow-private-network") != 0 {
+      allow_priv = 1
+    } else if s_eq_lit(a, "--stream-events") != 0 {
+      stream_ev = 1
+    } else {
+      folio_free_str_vec(origins)
+      eprintln_lit("Broker mode requires --arcana-parent-pid=<pid>.")
+      return 2
+    }
+    i = i + 1
+  }
+  if parent_pid <= 0 {
+    folio_free_str_vec(origins)
+    eprintln_lit("Broker mode requires --arcana-parent-pid=<pid>.")
+    return 2
+  }
+  let br = brk_new(parent_pid, allow_priv, stream_ev)
+  let np = r4_get32(br, 1)
+  if folio_apply_origins(np, origins) == 0 {
+    folio_free_str_vec(origins)
+    brk_free(br)
+    eprintln_lit("allow-origin values must be HTTPS origins or path prefixes without credentials, query, or fragment.")
+    return 2
+  }
+  folio_free_str_vec(origins)
+  brk_run(br)
+  brk_free(br)
+  return 0
+}
+
+//@needs heap, env, fs, io
+fn main() -> Int {
+  let argc = io_argc()
+  let args = vec_new()
+  let mut i = 0
+  while i < argc {
+    vec_push(args, io_argv(i))
+    i = i + 1
+  }
+  let mut rc = 0
+  if argc < 2 {
+    folio_print_help()
+  } else {
+    let cmd = vec_get(args, 1)
+    if s_eq_ci_lit(cmd, "--broker") != 0 {
+      rc = folio_cmd_broker(args)
+    } else if s_eq_ci_lit(cmd, "render") != 0 {
+      rc = folio_cmd_render(args)
+    } else if s_eq_ci_lit(cmd, "view") != 0 {
+      rc = folio_cmd_view(args)
+    } else if s_eq_ci_lit(cmd, "version") != 0 || s_eq_ci_lit(cmd, "--version") != 0 {
+      println_lit("folio 1.1.0 (Runelle 1.2 native)")
+    } else if s_eq_ci_lit(cmd, "help") != 0 || s_eq_ci_lit(cmd, "--help") != 0 || s_eq_ci_lit(cmd, "-h") != 0 {
+      folio_print_help()
+    } else {
+      eprintln_lit("Folio: unknown command. Run 'folio --help'.")
+      rc = 2
+    }
+  }
+  folio_free_str_vec(args)
+  return rc
+}
