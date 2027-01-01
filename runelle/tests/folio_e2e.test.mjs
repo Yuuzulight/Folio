@@ -822,3 +822,83 @@ test('Folio view --headless-ppm writes valid P6 PPM with exact RGB channel order
     fs.rmSync(tmpPpm, { force: true });
   }
 });
+
+test('Folio broker JS engine: exact IEEE-754 f64 arithmetic, Math, toFixed, JSON, specials, comparisons', async () => {
+  const br = createBrokerClient();
+  try {
+    await br.req('hello');
+    await br.req('load', { urlLabel: 'about:blank', html: '<!doctype html><body><div id="out"></div></body>' });
+    const ev = await br.req('evaluate', {
+      expression:
+        'JSON.stringify({' +
+        'pi2: Math.PI * 2,' +
+        'sum: 0.1 + 0.2,' +
+        'exact: 1.5 + 2.25,' +
+        'sqrt2: Math.sqrt(2),' +
+        'fixedPi: Math.PI.toFixed(2),' +
+        'fixedSum: (0.1 + 0.2).toFixed(2),' +
+        'fixedNegZero: (-0).toFixed(2),' +
+        'fixedNaN: NaN.toFixed(2),' +
+        'sin1: Math.sin(1).toFixed(12),' +
+        'cos1: Math.cos(1).toFixed(12),' +
+        'pow2h: Math.pow(2, 0.5) === Math.SQRT2,' +
+        'floorN: Math.floor(-3.1),' +
+        'ceilN: Math.ceil(-3.1),' +
+        'roundN: Math.round(-1.5),' +
+        'absN: Math.abs(-2.75),' +
+        'ovAdd: 2147483647 + 1,' +
+        'ovMul: 100000 * 100000,' +
+        'specials: [NaN, Infinity, -Infinity, -0],' +
+        'nanEq: NaN === NaN,' +
+        'nanNeq: NaN !== NaN,' +
+        'nanLt: NaN < 0,' +
+        'nanLe: NaN <= 0,' +
+        'nanGt: NaN > 0,' +
+        'nanGe: NaN >= 0,' +
+        'negZeroEq: -0 === 0,' +
+        'negZeroDiv: 1 / -0 === -Infinity,' +
+        'negZeroObjIs: Object.is(-0, 0),' +
+        'nanObjIs: Object.is(NaN, NaN),' +
+        'cmpGt: 0.1 + 0.2 > 0.3,' +
+        'cmpEq: 0.1 + 0.2 === 0.3,' +
+        'strSpecials: String(-0) + "," + String(NaN) + "," + String(Infinity) + "," + String(-Infinity)' +
+        '})',
+    });
+    assert.equal(ev.ok, true);
+    const got = JSON.parse(ev.value);
+    assert.equal(got.pi2, Math.PI * 2);
+    assert.equal(got.sum, 0.1 + 0.2);
+    assert.equal(got.exact, 3.75);
+    assert.equal(got.sqrt2, Math.SQRT2);
+    assert.equal(got.fixedPi, '3.14');
+    assert.equal(got.fixedSum, '0.30');
+    assert.equal(got.fixedNegZero, '0.00');
+    assert.equal(got.fixedNaN, 'NaN');
+    assert.equal(got.sin1, Math.sin(1).toFixed(12));
+    assert.equal(got.cos1, Math.cos(1).toFixed(12));
+    assert.equal(got.pow2h, true);
+    assert.equal(got.floorN, -4);
+    assert.equal(got.ceilN, -3);
+    assert.equal(got.roundN, -1);
+    assert.equal(got.absN, 2.75);
+    assert.equal(got.ovAdd, 2147483648);
+    assert.equal(got.ovMul, 10000000000);
+    assert.deepEqual(got.specials, [null, null, null, 0]);
+    assert.equal(got.nanEq, false);
+    assert.equal(got.nanNeq, true);
+    assert.equal(got.nanLt, false);
+    assert.equal(got.nanLe, false);
+    assert.equal(got.nanGt, false);
+    assert.equal(got.nanGe, false);
+    assert.equal(got.negZeroEq, true);
+    assert.equal(got.negZeroDiv, true);
+    assert.equal(got.negZeroObjIs, false);
+    assert.equal(got.nanObjIs, true);
+    assert.equal(got.cmpGt, true);
+    assert.equal(got.cmpEq, false);
+    assert.equal(got.strSpecials, '0,NaN,Infinity,-Infinity');
+  } finally {
+    await br.close();
+  }
+});
+

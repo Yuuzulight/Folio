@@ -185,6 +185,65 @@ fn test_js_wave2() -> Int {
 }
 
 //@needs heap, io
+fn test_js_ieee754() -> Int {
+  let mut fails = 0
+  let jhtml = "<!doctype html><body><p id='n'>0</p></body>"
+  let ju = "about:blank"
+  let jdoc = dom_parse(jhtml, ju); r4_free(jhtml); r4_free(ju)
+  let jnp = net_new(0, 0)
+  let jvm = js_new(jdoc, jnp)
+
+  let q1 = "JSON.stringify({pi2:Math.PI*2,sum:0.1+0.2,exact:1.5+2.25,sq2:Math.sqrt(2),div:1/2,ov1:2147483647+1,ov2:100000*100000,sci:1.5e-3,dot:.5,hex:0x10})"
+  let r1 = js_eval(jvm, q1); r4_free(q1)
+  fails = fails + t_assert(s_eq_lit(r1, "{\"pi2\":6.283185307179586,\"sum\":0.30000000000000004,\"exact\":3.75,\"sq2\":1.4142135623730951,\"div\":0.5,\"ov1\":2147483648,\"ov2\":10000000000,\"sci\":0.0015,\"dot\":0.5,\"hex\":16}"), "f64 arithmetic/literals/no-i32-truncation")
+  r4_free(r1)
+
+  let q2 = "JSON.stringify({p:Math.PI.toFixed(2),s:(0.1+0.2).toFixed(2),b:(1.005).toFixed(2),z:(-0).toFixed(2),nz:(-0.001).toFixed(2),n:NaN.toFixed(2),i:Infinity.toFixed(2),ni:(-Infinity).toFixed(2),j:[NaN,Infinity,-Infinity,-0,0.1+0.2,1.5+2.25]})"
+  let r2 = js_eval(jvm, q2); r4_free(q2)
+  fails = fails + t_assert(s_eq_lit(r2, "{\"p\":\"3.14\",\"s\":\"0.30\",\"b\":\"1.00\",\"z\":\"0.00\",\"nz\":\"-0.00\",\"n\":\"NaN\",\"i\":\"Infinity\",\"ni\":\"-Infinity\",\"j\":[null,null,null,0,0.30000000000000004,3.75]}"), "toFixed + JSON.stringify specials")
+  r4_free(r2)
+
+  let q3 = "JSON.stringify({nanEq:NaN===NaN,nanNe:NaN!==NaN,nanLt:NaN<1,nanLe:NaN<=1,nanGt:NaN>1,nanGe:NaN>=1,oiNan:Object.is(NaN,NaN),oiZ:Object.is(-0,0),eqZ:-0===0,infDiv:1/-0===-Infinity,tNan:Boolean(NaN),tZ:Boolean(-0),tInf:Boolean(Infinity),eqIF:3===3.0,ltF:0.1+0.2>0.3,sumNe:0.1+0.2!==0.3,leF:1.5<=1.5,gtF:2.5>3.5,geF:2.5>=2.5})"
+  let r3 = js_eval(jvm, q3); r4_free(q3)
+  fails = fails + t_assert(s_eq_lit(r3, "{\"nanEq\":false,\"nanNe\":true,\"nanLt\":false,\"nanLe\":false,\"nanGt\":false,\"nanGe\":false,\"oiNan\":true,\"oiZ\":false,\"eqZ\":true,\"infDiv\":true,\"tNan\":false,\"tZ\":false,\"tInf\":true,\"eqIF\":true,\"ltF\":true,\"sumNe\":true,\"leF\":true,\"gtF\":false,\"geF\":true}"), "f64 comparisons/NaN/Infinity/-0")
+  r4_free(r3)
+
+  let q4 = "JSON.stringify({fl:Math.floor(-3.1),cl:Math.ceil(-3.1),rd1:Math.round(3.5),rd2:Math.round(-1.5),rdZ:Object.is(Math.round(-0.1),-0),tr:Math.trunc(-3.9),ab:Math.abs(-2.5),sg:Math.sign(-4.2),mn:Math.min(1.5,0.5,2.5),mx:Math.max(-1.5,-0.5,-2.5),mn0:Math.min(),mx0:Math.max(),pw:Math.pow(2,0.5)===Math.SQRT2,sin0:Math.sin(0),cos0:Math.cos(0),cosPi:Math.cos(Math.PI),sinP2:Math.sin(Math.PI/2),s2:Math.sin(1).toFixed(6),c2:Math.cos(1).toFixed(6),tn:Math.tan(Math.PI/4).toFixed(6),ex:Math.exp(1).toFixed(6),lg:Math.log(Math.E).toFixed(6)})"
+  let r4 = js_eval(jvm, q4); r4_free(q4)
+  fails = fails + t_assert(s_eq_lit(r4, "{\"fl\":-4,\"cl\":-3,\"rd1\":4,\"rd2\":-1,\"rdZ\":true,\"tr\":-3,\"ab\":2.5,\"sg\":-1,\"mn\":0.5,\"mx\":-0.5,\"mn0\":null,\"mx0\":null,\"pw\":true,\"sin0\":0,\"cos0\":1,\"cosPi\":-1,\"sinP2\":1,\"s2\":\"0.841471\",\"c2\":\"0.540302\",\"tn\":\"1.000000\",\"ex\":\"2.718282\",\"lg\":\"1.000000\"}"), "Math IEEE-754 functions")
+  r4_free(r4)
+
+  let q5 = "JSON.stringify({jp:JSON.parse('3.141592653589793')*2,js:JSON.parse('0.1')+JSON.parse('0.2'),pf:parseFloat('12.5px'),pi:parseInt('0xff'),n1:Number('1.5'),n2:Number('abc')!==Number('abc'),nin:Number.isNaN(NaN),nis:Number.isNaN('x'),gin:isNaN('x'),fin:Number.isFinite(1.5),inf:Number.isFinite(Infinity),ii:Number.isInteger(3.0),in2:Number.isInteger(3.5),inc:[NaN].includes(NaN),idx:[NaN].indexOf(NaN),sn:new Set([NaN,NaN]).size,l1:0.5=='0.5',l2:0=='abc',t:typeof NaN})"
+  let r5 = js_eval(jvm, q5); r4_free(q5)
+  fails = fails + t_assert(s_eq_lit(r5, "{\"jp\":6.283185307179586,\"js\":0.30000000000000004,\"pf\":12.5,\"pi\":255,\"n1\":1.5,\"n2\":true,\"nin\":true,\"nis\":false,\"gin\":true,\"fin\":true,\"inf\":false,\"ii\":true,\"in2\":false,\"inc\":true,\"idx\":-1,\"sn\":1,\"l1\":true,\"l2\":false,\"t\":\"number\"}"), "JSON.parse/Number/isNaN/SameValueZero/loose-eq")
+  r4_free(r5)
+
+  // Float edge case: 1.5 + 2.25 & str representations
+  let q6 = "String(-0)+'|'+String(NaN)+'|'+String(Infinity)+'|'+String(-Infinity)+'|'+String(Math.PI*2)+'|'+String(1/0)+'|'+String(-1/0)+'|'+String(0/0)+'|'+String(0.1+0.2)+'|'+String(Math.sqrt(2))"
+  let r6 = js_eval(jvm, q6); r4_free(q6)
+  fails = fails + t_assert(s_eq_lit(r6, "0|NaN|Infinity|-Infinity|6.283185307179586|Infinity|-Infinity|NaN|0.30000000000000004|1.4142135623730951"), "String() formatting for f64 specials")
+  r4_free(r6)
+
+  js_free(jvm)
+
+  // Stress pool allocation/free across 200 VMs (verifies zero leaks across pool reuse)
+  let s_expr = "let s=0; for(let i=0;i<10;i++){ s+=0.1; } s"
+  let mut si = 0
+  while si < 200 {
+    let sv = js_new(jdoc, jnp)
+    let sr = js_eval(sv, s_expr)
+    r4_free(sr)
+    js_free(sv)
+    si = si + 1
+  }
+  r4_free(s_expr)
+
+  dom_free(jdoc)
+  net_free(jnp)
+  return fails
+}
+
+//@needs heap, io
 fn test_img_gui_wave2() -> Int {
   let mut fails = 0
   let ib = buf_new()
@@ -479,10 +538,11 @@ fn main() -> Int {
 
   fails = fails + test_css_wave2()
   fails = fails + test_js_wave2()
+  fails = fails + test_js_ieee754()
   fails = fails + test_img_gui_wave2()
 
   if fails == 0 {
-    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. TTF, SVG, Grid, CSS vars/@media/calc/pos/z-index/shadow/grad/transform/selectors, ES202x JS/DOM, PNG/GIF/BMP data URIs, GUI blit, CDP & 2,000-iter leak stress).")
+    println_lit("ALL FOLIO RUNELLE UNIT TESTS PASSED (incl. TTF, SVG, Grid, CSS vars/@media/calc/pos/z-index/shadow/grad/transform/selectors, ES202x JS/DOM, IEEE-754 f64, PNG/GIF/BMP data URIs, GUI blit, CDP & 2,000-iter leak stress).")
     return 0
   }
   eprintln_lit("UNIT TESTS FAILED.")

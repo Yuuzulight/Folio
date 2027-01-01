@@ -3879,4 +3879,1590 @@ int32_t folio_img_blit(int32_t dst_h, int32_t wh_pack, int32_t img_id,
     return 1;
 }
 
+/* ============================================================================
+ * Pure-C11 Libm-Free Per-VM Pooled IEEE-754 f64 Engine for Folio JS VM
+ *
+ * - Zero libm calls (strict IEEE-754 bit operations + software algorithms).
+ * - Zero POSIX-only calls (Linux/macOS/Windows MSVC /std:c11 clean).
+ * - Zero leaks: pools are dynamically resized, recycled via freelist, and
+ *   metadata is freed automatically when active pool count drops to 0.
+ * - Exact decimal parsing, shortest round-trip ECMAScript formatting (Dragon4),
+ *   and exact ECMAScript Number.prototype.toFixed rounding.
+ * ============================================================================
+ */
+
+enum {
+    FH_F64_C_NAN      = -1,
+    FH_F64_C_INF      = -2,
+    FH_F64_C_NINF     = -3,
+    FH_F64_C_NEG0     = -4,
+    FH_F64_C_PI       = -5,
+    FH_F64_C_E        = -6,
+    FH_F64_C_LN2      = -7,
+    FH_F64_C_LN10     = -8,
+    FH_F64_C_LOG2E    = -9,
+    FH_F64_C_LOG10E   = -10,
+    FH_F64_C_SQRT2    = -11,
+    FH_F64_C_SQRT1_2  = -12,
+    FH_F64_C_MAX_VAL  = -13,
+    FH_F64_C_MIN_VAL  = -14,
+    FH_F64_C_EPSILON  = -15,
+    FH_F64_C_MAX_SAFE = -16,
+    FH_F64_C_MIN_SAFE = -17,
+    FH_F64_C_ZERO     = -18,
+    FH_F64_C_ONE      = -19
+};
+
+static uint64_t fh_f64_to_bits(double d) {
+    uint64_t u = 0ULL;
+    memcpy(&u, &d, 8U);
+    return u;
+}
+
+static double fh_f64_from_bits(uint64_t u) {
+    double d = 0.0;
+    memcpy(&d, &u, 8U);
+    return d;
+}
+
+static int fh_f64_is_nan(double d) {
+    uint64_t u = fh_f64_to_bits(d);
+    return ((u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) &&
+           ((u & 0x000FFFFFFFFFFFFFULL) != 0ULL);
+}
+
+static int fh_f64_is_inf(double d) {
+    return (fh_f64_to_bits(d) & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL;
+}
+
+static int fh_f64_is_finite(double d) {
+    return (fh_f64_to_bits(d) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+static int fh_f64_signbit(double d) {
+    return (fh_f64_to_bits(d) >> 63) != 0ULL;
+}
+
+static double fh_f64_nan(void) { return fh_f64_from_bits(0x7FF8000000000000ULL); }
+static double fh_f64_inf(void) { return fh_f64_from_bits(0x7FF0000000000000ULL); }
+static double fh_f64_ninf(void) { return fh_f64_from_bits(0xFFF0000000000000ULL); }
+static double fh_f64_neg0(void) { return fh_f64_from_bits(0x8000000000000000ULL); }
+
+static double fh_f64_abs(double d) {
+    return fh_f64_from_bits(fh_f64_to_bits(d) & 0x7FFFFFFFFFFFFFFFULL);
+}
+
+static double fh_f64_neg(double d) {
+    return fh_f64_from_bits(fh_f64_to_bits(d) ^ 0x8000000000000000ULL);
+}
+
+static double fh_f64_const_val(int32_t cid) {
+    switch (cid) {
+        case FH_F64_C_NAN:      return fh_f64_nan();
+        case FH_F64_C_INF:      return fh_f64_inf();
+        case FH_F64_C_NINF:     return fh_f64_ninf();
+        case FH_F64_C_NEG0:     return fh_f64_neg0();
+        case FH_F64_C_PI:       return fh_f64_from_bits(0x400921FB54442D18ULL);
+        case FH_F64_C_E:        return fh_f64_from_bits(0x4005BF0A8B145769ULL);
+        case FH_F64_C_LN2:      return fh_f64_from_bits(0x3FE62E42FEFA39EFULL);
+        case FH_F64_C_LN10:     return fh_f64_from_bits(0x40026BB1BBB55516ULL);
+        case FH_F64_C_LOG2E:    return fh_f64_from_bits(0x3FF71547652B82FEULL);
+        case FH_F64_C_LOG10E:   return fh_f64_from_bits(0x3FDBCB7B1526E50EULL);
+        case FH_F64_C_SQRT2:    return fh_f64_from_bits(0x3FF6A09E667F3BCDULL);
+        case FH_F64_C_SQRT1_2:  return fh_f64_from_bits(0x3FE6A09E667F3BCDULL);
+        case FH_F64_C_MAX_VAL:  return fh_f64_from_bits(0x7FEFFFFFFFFFFFFFULL);
+        case FH_F64_C_MIN_VAL:  return fh_f64_from_bits(0x0000000000000001ULL);
+        case FH_F64_C_EPSILON:  return fh_f64_from_bits(0x3CB0000000000000ULL);
+        case FH_F64_C_MAX_SAFE: return fh_f64_from_bits(0x433FFFFFFFFFFFFFULL);
+        case FH_F64_C_MIN_SAFE: return fh_f64_from_bits(0xC33FFFFFFFFFFFFFULL);
+        case FH_F64_C_ZERO:     return 0.0;
+        case FH_F64_C_ONE:      return 1.0;
+        default:                return fh_f64_nan();
+    }
+}
+
+/* --- Per-VM Dynamic Pool Management --- */
+
+typedef struct {
+    double *vals;
+    size_t len;
+    size_t cap;
+    int active;
+    int32_t next_free;
+} FhF64Pool;
+
+static FhF64Pool *g_f64_pools = NULL;
+static size_t g_f64_pools_len = 0U;
+static size_t g_f64_pools_cap = 0U;
+static size_t g_f64_active_pools = 0U;
+static int32_t g_f64_free_head = 0;
+
+int32_t folio_f64_pool_new(void) {
+    if (g_f64_free_head > 0) {
+        int32_t id = g_f64_free_head;
+        FhF64Pool *p = &g_f64_pools[(size_t)(id - 1)];
+        g_f64_free_head = p->next_free;
+        p->vals = NULL;
+        p->len = 0U;
+        p->cap = 0U;
+        p->active = 1;
+        p->next_free = 0;
+        g_f64_active_pools++;
+        return id;
+    }
+    if (g_f64_pools_len >= (size_t)(INT32_MAX - 1)) return 0;
+    if (g_f64_pools_len == g_f64_pools_cap) {
+        size_t ncap = g_f64_pools_cap ? g_f64_pools_cap * 2U : 16U;
+        if (ncap > (size_t)(INT32_MAX - 1)) ncap = (size_t)(INT32_MAX - 1);
+        FhF64Pool *np = (FhF64Pool *)realloc(g_f64_pools, ncap * sizeof(FhF64Pool));
+        if (!np) return 0;
+        g_f64_pools = np;
+        g_f64_pools_cap = ncap;
+    }
+    size_t idx = g_f64_pools_len++;
+    g_f64_pools[idx].vals = NULL;
+    g_f64_pools[idx].len = 0U;
+    g_f64_pools[idx].cap = 0U;
+    g_f64_pools[idx].active = 1;
+    g_f64_pools[idx].next_free = 0;
+    g_f64_active_pools++;
+    return (int32_t)(idx + 1U);
+}
+
+int32_t folio_f64_pool_free(int32_t pool_id) {
+    if (pool_id <= 0 || (size_t)pool_id > g_f64_pools_len) return 0;
+    FhF64Pool *p = &g_f64_pools[(size_t)(pool_id - 1)];
+    if (!p->active) return 0;
+    free(p->vals);
+    p->vals = NULL;
+    p->len = 0U;
+    p->cap = 0U;
+    p->active = 0;
+    p->next_free = g_f64_free_head;
+    g_f64_free_head = pool_id;
+    if (g_f64_active_pools > 0U) g_f64_active_pools--;
+    if (g_f64_active_pools == 0U) {
+        free(g_f64_pools);
+        g_f64_pools = NULL;
+        g_f64_pools_len = 0U;
+        g_f64_pools_cap = 0U;
+        g_f64_free_head = 0;
+    }
+    return 1;
+}
+
+static double fh_f64_load(int32_t pool_id, int32_t tag, int32_t val) {
+    if (tag == 0) return (double)val;
+    if (val < 0) return fh_f64_const_val(val);
+    if (val == 0 || pool_id <= 0 || (size_t)pool_id > g_f64_pools_len) return fh_f64_nan();
+    const FhF64Pool *p = &g_f64_pools[(size_t)(pool_id - 1)];
+    if (!p->active || (size_t)val > p->len) return fh_f64_nan();
+    return p->vals[(size_t)(val - 1)];
+}
+
+static int32_t fh_f64_store(int32_t pool_id, double d) {
+    if (fh_f64_is_nan(d)) return FH_F64_C_NAN;
+    uint64_t u = fh_f64_to_bits(d);
+    if (u == 0x7FF0000000000000ULL) return FH_F64_C_INF;
+    if (u == 0xFFF0000000000000ULL) return FH_F64_C_NINF;
+    if (u == 0x8000000000000000ULL) return FH_F64_C_NEG0;
+    if (u == 0x0000000000000000ULL) return FH_F64_C_ZERO;
+    if (u == 0x3FF0000000000000ULL) return FH_F64_C_ONE;
+    if (pool_id <= 0 || (size_t)pool_id > g_f64_pools_len) return FH_F64_C_NAN;
+    FhF64Pool *p = &g_f64_pools[(size_t)(pool_id - 1)];
+    if (!p->active || p->len >= (size_t)(INT32_MAX - 1)) return FH_F64_C_NAN;
+    if (p->len == p->cap) {
+        size_t ncap = p->cap ? p->cap * 2U : 32U;
+        if (ncap > (size_t)(INT32_MAX - 1)) ncap = (size_t)(INT32_MAX - 1);
+        double *nv = (double *)realloc(p->vals, ncap * sizeof(double));
+        if (!nv) return FH_F64_C_NAN;
+        p->vals = nv;
+        p->cap = ncap;
+    }
+    p->vals[p->len] = d;
+    p->len++;
+    return (int32_t)p->len;
+}
+
+/* --- Pure-C11 Libm-Free Elementary Functions --- */
+
+static double fh_f64_ldexp(double x, int exp_add) {
+    if (!fh_f64_is_finite(x) || x == 0.0 || exp_add == 0) return x;
+    uint64_t u = fh_f64_to_bits(x);
+    uint64_t sign = u & 0x8000000000000000ULL;
+    int bexp = (int)((u >> 52) & 0x7FFU);
+    uint64_t frac = u & 0x000FFFFFFFFFFFFFULL;
+    if (bexp == 0) {
+        /* Normalize subnormal */
+        bexp = 1;
+        while ((frac & (1ULL << 52)) == 0ULL) {
+            frac <<= 1;
+            bexp--;
+        }
+        frac &= 0x000FFFFFFFFFFFFFULL;
+    }
+    if (exp_add > 2200) return fh_f64_from_bits(sign | 0x7FF0000000000000ULL);
+    if (exp_add < -2200) return fh_f64_from_bits(sign);
+    int nexp = bexp + exp_add;
+    if (nexp >= 2047) return fh_f64_from_bits(sign | 0x7FF0000000000000ULL);
+    if (nexp > 0) {
+        return fh_f64_from_bits(sign | ((uint64_t)nexp << 52) | frac);
+    }
+    /* Subnormal or underflow with round-to-nearest-even */
+    uint64_t m = (1ULL << 52) | frac;
+    int shift = 1 - nexp;
+    if (shift > 54) return fh_f64_from_bits(sign);
+    uint64_t q = m >> shift;
+    uint64_t rem_mask = (1ULL << shift) - 1ULL;
+    uint64_t rem = m & rem_mask;
+    uint64_t half = 1ULL << (shift - 1);
+    if (rem > half || (rem == half && (q & 1ULL) != 0ULL)) q++;
+    return fh_f64_from_bits(sign | q);
+}
+
+static double fh_f64_trunc(double x) {
+    if (!fh_f64_is_finite(x)) return x;
+    uint64_t u = fh_f64_to_bits(x);
+    uint64_t sign = u & 0x8000000000000000ULL;
+    int exp = (int)((u >> 52) & 0x7FFU) - 1023;
+    if (exp < 0) return fh_f64_from_bits(sign);
+    if (exp >= 52) return x;
+    uint64_t mask = (1ULL << (52 - exp)) - 1ULL;
+    return fh_f64_from_bits(u & ~mask);
+}
+
+static double fh_f64_floor(double x) {
+    if (!fh_f64_is_finite(x) || x == 0.0) return x;
+    double t = fh_f64_trunc(x);
+    if (x < 0.0 && t != x) return t - 1.0;
+    return t;
+}
+
+static double fh_f64_ceil(double x) {
+    if (!fh_f64_is_finite(x) || x == 0.0) return x;
+    double t = fh_f64_trunc(x);
+    if (x > 0.0 && t != x) return t + 1.0;
+    return t;
+}
+
+static double fh_f64_round_js(double x) {
+    if (!fh_f64_is_finite(x) || x == 0.0) return x;
+    if (x >= -0.5 && x < 0.0) return fh_f64_neg0();
+    double t = fh_f64_floor(x);
+    if (x - t >= 0.5) return t + 1.0;
+    return t;
+}
+
+static double fh_f64_sign_js(double x) {
+    if (fh_f64_is_nan(x) || x == 0.0) return x;
+    return x < 0.0 ? -1.0 : 1.0;
+}
+
+static int fh_f64_is_int(double x) {
+    return fh_f64_is_finite(x) && fh_f64_trunc(x) == x;
+}
+
+static int fh_f64_is_odd_int(double x) {
+    if (!fh_f64_is_int(x)) return 0;
+    double ax = fh_f64_abs(x);
+    if (ax >= fh_f64_from_bits(0x4340000000000000ULL)) return 0; /* >= 2^53 always even */
+    double h = ax * 0.5;
+    return fh_f64_trunc(h) != h;
+}
+
+static int fh_f64_unpack_norm(double x, uint64_t *out_m, int *out_e) {
+    uint64_t u = fh_f64_to_bits(x);
+    int bexp = (int)((u >> 52) & 0x7FFU);
+    uint64_t frac = u & 0x000FFFFFFFFFFFFFULL;
+    if (bexp == 0) {
+        if (frac == 0ULL) { *out_m = 0ULL; *out_e = 0; return 0; }
+        int e = -1074;
+        while ((frac & (1ULL << 52)) == 0ULL) {
+            frac <<= 1;
+            e--;
+        }
+        *out_m = frac;
+        *out_e = e;
+        return 1;
+    }
+    *out_m = (1ULL << 52) | frac;
+    *out_e = bexp - 1075;
+    return 1;
+}
+
+static double fh_f64_fmod(double x, double y) {
+    if (fh_f64_is_nan(x) || fh_f64_is_nan(y) || fh_f64_is_inf(x) || y == 0.0) {
+        return fh_f64_nan();
+    }
+    if (fh_f64_is_inf(y) || x == 0.0) return x;
+    int neg = fh_f64_signbit(x);
+    double ax = fh_f64_abs(x);
+    double ay = fh_f64_abs(y);
+    if (ax < ay) return x;
+    if (ax == ay) return neg ? fh_f64_neg0() : 0.0;
+    uint64_t mx = 0ULL, my = 0ULL;
+    int ex = 0, ey = 0;
+    (void)fh_f64_unpack_norm(ax, &mx, &ex);
+    (void)fh_f64_unpack_norm(ay, &my, &ey);
+    int diff = ex - ey;
+    while (diff > 0) {
+        if (mx >= my) mx -= my;
+        mx <<= 1;
+        diff--;
+    }
+    if (mx >= my) mx -= my;
+    if (mx == 0ULL) return neg ? fh_f64_neg0() : 0.0;
+    while ((mx & (1ULL << 52)) == 0ULL) {
+        mx <<= 1;
+        ey--;
+    }
+    double r = fh_f64_ldexp((double)mx, ey);
+    return neg ? fh_f64_neg(r) : r;
+}
+
+/* Exact 0-ULP IEEE-754 square root using pure-C11 integer digit-by-digit method. */
+static double fh_f64_sqrt(double x) {
+    if (fh_f64_is_nan(x) || x < 0.0) return fh_f64_nan();
+    if (x == 0.0 || fh_f64_is_inf(x)) return x;
+    uint64_t m = 0ULL;
+    int e = 0;
+    (void)fh_f64_unpack_norm(x, &m, &e);
+    /* Represent x = m * 2^e with even exponent e_out = (e + 52) adjusted */
+    if ((e & 1) != 0) {
+        m <<= 1;
+        e--;
+    }
+    /* Integer sqrt: m is normalized in [2^52, 2^54), compute 55-bit root q */
+    uint64_t q = 0ULL;
+    uint64_t s = 0ULL;
+    uint64_t r = 1ULL << 54;
+    uint64_t rem = m;
+    while (r != 0ULL) {
+        uint64_t t = s + r;
+        if (t <= rem) {
+            s = t + r;
+            rem -= t;
+            q += r;
+        }
+        rem <<= 1;
+        r >>= 1;
+    }
+    int bexp = e / 2 - 27;
+    /* Round 55-bit q down to 53-bit significand using guard + sticky bits */
+    uint64_t sig = q;
+    int sticky = (rem != 0ULL) ? 1 : 0;
+    while (sig >= (1ULL << 53)) {
+        int lsb = (int)(sig & 1ULL);
+        sig >>= 1;
+        bexp++;
+        if (sig < (1ULL << 53)) {
+            if (lsb != 0 && (sticky != 0 || (sig & 1ULL) != 0ULL)) {
+                sig++;
+            }
+            break;
+        }
+        if (lsb != 0) sticky = 1;
+    }
+    return fh_f64_ldexp((double)sig, bexp);
+}
+
+/* --- High-Precision Trig (Cody-Waite + Payne-Hanek, zero libm) --- */
+
+static const uint64_t FH_PIO2_1_BITS = 0x3FF921FB54400000ULL;
+static const uint64_t FH_PIO2_2_BITS = 0x3DD0B4611A600000ULL;
+static const uint64_t FH_PIO2_3_BITS = 0x3BA3198A2E037073ULL;
+static const uint64_t FH_LN2_HI_BITS = 0x3FE62E42FEF00000ULL;
+static const uint64_t FH_LN2_LO_BITS = 0x3DD473DE6AF278EDULL;
+
+static const uint32_t FH_TWO_OVER_PI[42] = {
+    0xA2F9836EU, 0x4E441529U, 0xFC2757D1U, 0xF534DDC0U, 0xDB629599U, 0x3C439041U,
+    0xFE5163ABU, 0xDEBBC561U, 0xB7246E3AU, 0x424DD2E0U, 0x06492EEAU, 0x09D1921CU,
+    0xFE1DEB1CU, 0xB129A73EU, 0xE88235F5U, 0x2EBB4484U, 0xE99C7026U, 0xB45F7E41U,
+    0x3991D639U, 0x835339F4U, 0x9C845F8BU, 0xBDF9283BU, 0x1FF897FFU, 0xDE05980FU,
+    0xEF2F118BU, 0x5A0A6D1FU, 0x6D367ECFU, 0x27CB09B7U, 0x4F463F66U, 0x9E5FEA2DU,
+    0x7527BAC7U, 0xEBE5F17BU, 0x3D0739F7U, 0x8A5292EAU, 0x6BFB5FB1U, 0x1F8D5D08U,
+    0x56033046U, 0xFC7B6BABU, 0xF0CFBC20U, 0x9AF4361DU, 0xA9E39161U, 0x5EE61B08U
+};
+
+static int fh_f64_rem_pio2(double x, double *out_r) {
+    double pio2_1 = fh_f64_from_bits(FH_PIO2_1_BITS);
+    double pio2_2 = fh_f64_from_bits(FH_PIO2_2_BITS);
+    double pio2_3 = fh_f64_from_bits(FH_PIO2_3_BITS);
+    double inv_pio2 = fh_f64_from_bits(0x3FE45F306DC9C883ULL); /* 2/pi */
+    double ax = fh_f64_abs(x);
+    int neg = fh_f64_signbit(x);
+
+    if (ax <= 0.7853981633974483) {
+        *out_r = x;
+        return 0;
+    }
+    if (ax < 1048576.0) {
+        double fn = fh_f64_floor(ax * inv_pio2 + 0.5);
+        int64_t n = (int64_t)fn;
+        double r = ((ax - fn * pio2_1) - fn * pio2_2) - fn * pio2_3;
+        int q = (int)(n & 3);
+        if (neg) {
+            r = -r;
+            q = (4 - q) & 3;
+        }
+        *out_r = r;
+        return q;
+    }
+    /* Payne-Hanek exact range reduction for |x| >= 2^20 */
+    uint64_t m = 0ULL;
+    int e = 0;
+    (void)fh_f64_unpack_norm(ax, &m, &e);
+    int j_start = (e >= 2) ? (e - 2) / 32 : 0;
+    int j_end = j_start + 7;
+    if (j_end > 41) j_end = 41;
+    uint32_t acc[12];
+    memset(acc, 0, sizeof(acc));
+    uint32_t m_lo = (uint32_t)(m & 0xFFFFFFFFULL);
+    uint32_t m_hi = (uint32_t)(m >> 32);
+    for (int j = j_end; j >= j_start; j--) {
+        int off = j_end - j;
+        if (off >= 12) continue;
+        uint64_t w = (uint64_t)FH_TWO_OVER_PI[j];
+        uint64_t p0 = (uint64_t)m_lo * w;
+        uint64_t p1 = (uint64_t)m_hi * w;
+        uint64_t c = p0 + (uint64_t)acc[off];
+        acc[off] = (uint32_t)c;
+        c >>= 32;
+        if (off + 1 < 12) {
+            c += p1 + (uint64_t)acc[off + 1];
+            acc[off + 1] = (uint32_t)c;
+            c >>= 32;
+            int k = off + 2;
+            while (c != 0ULL && k < 12) {
+                c += (uint64_t)acc[k];
+                acc[k] = (uint32_t)c;
+                c >>= 32;
+                k++;
+            }
+        }
+    }
+    int base_bit = e - 32 * (j_end + 1); /* bit position of acc[0] LSB */
+    int z_bit = -base_bit;               /* bit offset of 2^0 inside acc[] */
+    int q = 0;
+    if (z_bit >= 0 && z_bit < 383) {
+        int w0 = z_bit / 32;
+        int b0 = z_bit % 32;
+        uint32_t lo_q = acc[w0] >> b0;
+        if (b0 > 30 && w0 + 1 < 12) lo_q |= acc[w0 + 1] << (32 - b0);
+        q = (int)(lo_q & 3U);
+    }
+    /* Extract fractional bits strictly below z_bit into signed f in [-0.5, 0.5] */
+    int fneg = 0;
+    if (z_bit > 0 && z_bit <= 384) {
+        int top_fb = z_bit - 1;
+        uint32_t msb = (acc[top_fb / 32] >> (top_fb % 32)) & 1U;
+        if (msb != 0U) {
+            fneg = 1;
+            q = (q + 1) & 3;
+            /* Two's complement fractional bits [0 .. z_bit - 1] */
+            uint32_t carry = 1U;
+            for (int i = 0; i < 12; i++) {
+                uint64_t v = (uint64_t)(~acc[i]) + (uint64_t)carry;
+                acc[i] = (uint32_t)v;
+                carry = (uint32_t)(v >> 32);
+            }
+        }
+    }
+    /* Convert top 96 significant fractional bits to double */
+    double f = 0.0;
+    int started = 0;
+    int bits_taken = 0;
+    for (int bi = z_bit - 1; bi >= 0 && bits_taken < 110; bi--) {
+        if (bi >= 384) continue;
+        uint32_t bit = (acc[bi / 32] >> (bi % 32)) & 1U;
+        if (!started && bit == 0U) continue;
+        started = 1;
+        if (bit != 0U) f += fh_f64_ldexp(1.0, bi - z_bit);
+        bits_taken++;
+    }
+    if (fneg) f = -f;
+    double r = f * pio2_1 + f * pio2_2;
+    if (neg) {
+        r = -r;
+        q = (4 - q) & 3;
+    }
+    *out_r = r;
+    return q;
+}
+
+static double fh_f64_kernel_sin(double r) {
+    double r2 = r * r;
+    /* Odd powers: r * (1 - r2/3! + r2^2/5! - r2^3/7! + ... + r2^8/17!) */
+    double s = 1.0 / 355687428096000.0;    /* 17! */
+    s = s * r2 - (1.0 / 1307674368000.0);  /* 15! */
+    s = s * r2 + (1.0 / 6227020800.0);     /* 13! */
+    s = s * r2 - (1.0 / 39916800.0);       /* 11! */
+    s = s * r2 + (1.0 / 362880.0);         /* 9!  */
+    s = s * r2 - (1.0 / 5040.0);           /* 7!  */
+    s = s * r2 + (1.0 / 120.0);            /* 5!  */
+    s = s * r2 - (1.0 / 6.0);              /* 3!  */
+    return r + r * r2 * s;
+}
+
+static double fh_f64_kernel_cos(double r) {
+    double r2 = r * r;
+    /* Even powers: 1 - r2/2! + r2^2/4! - ... + r2^8/16! */
+    double c = 1.0 / 20922789888000.0;     /* 16! */
+    c = c * r2 - (1.0 / 87178291200.0);    /* 14! */
+    c = c * r2 + (1.0 / 479001600.0);      /* 12! */
+    c = c * r2 - (1.0 / 3628800.0);        /* 10! */
+    c = c * r2 + (1.0 / 40320.0);          /* 8!  */
+    c = c * r2 - (1.0 / 720.0);            /* 6!  */
+    c = c * r2 + (1.0 / 24.0);             /* 4!  */
+    c = c * r2 - 0.5;                      /* 2!  */
+    return 1.0 + r2 * c;
+}
+
+static double fh_f64_sin(double x) {
+    if (!fh_f64_is_finite(x)) return fh_f64_nan();
+    if (x == 0.0) return x;
+    double r = 0.0;
+    int q = fh_f64_rem_pio2(x, &r);
+    switch (q & 3) {
+        case 0: return fh_f64_kernel_sin(r);
+        case 1: return fh_f64_kernel_cos(r);
+        case 2: return -fh_f64_kernel_sin(r);
+        default: return -fh_f64_kernel_cos(r);
+    }
+}
+
+static double fh_f64_cos(double x) {
+    if (!fh_f64_is_finite(x)) return fh_f64_nan();
+    if (x == 0.0) return 1.0;
+    double r = 0.0;
+    int q = fh_f64_rem_pio2(x, &r);
+    switch (q & 3) {
+        case 0: return fh_f64_kernel_cos(r);
+        case 1: return -fh_f64_kernel_sin(r);
+        case 2: return -fh_f64_kernel_cos(r);
+        default: return fh_f64_kernel_sin(r);
+    }
+}
+
+static double fh_f64_tan(double x) {
+    if (!fh_f64_is_finite(x)) return fh_f64_nan();
+    if (x == 0.0) return x;
+    double r = 0.0;
+    int q = fh_f64_rem_pio2(x, &r);
+    double s = fh_f64_kernel_sin(r);
+    double c = fh_f64_kernel_cos(r);
+    if ((q & 1) == 0) return s / c;
+    return -c / s;
+}
+
+static double fh_f64_exp(double x) {
+    if (fh_f64_is_nan(x)) return x;
+    if (x == 0.0) return 1.0;
+    if (x > 709.782712893384) return fh_f64_inf();
+    if (x < -745.1332191019412) return 0.0;
+    double log2e = fh_f64_from_bits(0x3FF71547652B82FEULL);
+    double ln2_hi = fh_f64_from_bits(FH_LN2_HI_BITS);
+    double ln2_lo = fh_f64_from_bits(FH_LN2_LO_BITS);
+    double fk = fh_f64_floor(x * log2e + 0.5);
+    int k = (int)fk;
+    double r = (x - fk * ln2_hi) - fk * ln2_lo;
+    double p = 1.0 / 6227020800.0;         /* 13! */
+    p = p * r + (1.0 / 479001600.0);       /* 12! */
+    p = p * r + (1.0 / 39916800.0);        /* 11! */
+    p = p * r + (1.0 / 3628800.0);         /* 10! */
+    p = p * r + (1.0 / 362880.0);          /* 9!  */
+    p = p * r + (1.0 / 40320.0);           /* 8!  */
+    p = p * r + (1.0 / 5040.0);            /* 7!  */
+    p = p * r + (1.0 / 720.0);             /* 6!  */
+    p = p * r + (1.0 / 120.0);             /* 5!  */
+    p = p * r + (1.0 / 24.0);              /* 4!  */
+    p = p * r + (1.0 / 6.0);               /* 3!  */
+    p = p * r + 0.5;                       /* 2!  */
+    double er = 1.0 + r + r * r * p;
+    return fh_f64_ldexp(er, k);
+}
+
+static double fh_f64_log(double x) {
+    if (fh_f64_is_nan(x) || x < 0.0) return fh_f64_nan();
+    if (x == 0.0) return fh_f64_ninf();
+    if (fh_f64_is_inf(x)) return x;
+    if (x == 1.0) return 0.0;
+    uint64_t m = 0ULL;
+    int e = 0;
+    (void)fh_f64_unpack_norm(x, &m, &e);
+    /* Scale f in [sqrt(1/2), sqrt(2)] */
+    double f = fh_f64_ldexp((double)m, -52);
+    int k = e + 52;
+    if (f > fh_f64_from_bits(0x3FF6A09E667F3BCDULL)) {
+        f *= 0.5;
+        k++;
+    }
+    double u = (f - 1.0) / (f + 1.0);
+    double u2 = u * u;
+    double p = 1.0 / 25.0;
+    p = p * u2 + (1.0 / 23.0);
+    p = p * u2 + (1.0 / 21.0);
+    p = p * u2 + (1.0 / 19.0);
+    p = p * u2 + (1.0 / 17.0);
+    p = p * u2 + (1.0 / 15.0);
+    p = p * u2 + (1.0 / 13.0);
+    p = p * u2 + (1.0 / 11.0);
+    p = p * u2 + (1.0 / 9.0);
+    p = p * u2 + (1.0 / 7.0);
+    p = p * u2 + (1.0 / 5.0);
+    p = p * u2 + (1.0 / 3.0);
+    double ln_f = 2.0 * u * (1.0 + u2 * p);
+    double ln2_hi = fh_f64_from_bits(FH_LN2_HI_BITS);
+    double ln2_lo = fh_f64_from_bits(FH_LN2_LO_BITS);
+    double fk = (double)k;
+    return (ln_f + fk * ln2_lo) + fk * ln2_hi;
+}
+
+static double fh_f64_pow(double x, double y) {
+    if (fh_f64_is_nan(y)) return fh_f64_nan();
+    if (y == 0.0) return 1.0;
+    if (fh_f64_is_nan(x)) return fh_f64_nan();
+    double ax = fh_f64_abs(x);
+    if (fh_f64_is_inf(y)) {
+        if (ax == 1.0) return fh_f64_nan();
+        if (ax > 1.0) return y > 0.0 ? fh_f64_inf() : 0.0;
+        return y > 0.0 ? 0.0 : fh_f64_inf();
+    }
+    if (fh_f64_is_inf(x)) {
+        if (x > 0.0) return y > 0.0 ? fh_f64_inf() : 0.0;
+        int odd = fh_f64_is_odd_int(y);
+        if (y > 0.0) return odd ? fh_f64_ninf() : fh_f64_inf();
+        return odd ? fh_f64_neg0() : 0.0;
+    }
+    if (x == 0.0) {
+        int odd = fh_f64_is_odd_int(y);
+        int negx = fh_f64_signbit(x);
+        if (y > 0.0) return (negx && odd) ? fh_f64_neg0() : 0.0;
+        return (negx && odd) ? fh_f64_ninf() : fh_f64_inf();
+    }
+    int neg_res = 0;
+    if (x < 0.0) {
+        if (!fh_f64_is_int(y)) return fh_f64_nan();
+        neg_res = fh_f64_is_odd_int(y);
+    }
+    if (y == 0.5 && x >= 0.0) return fh_f64_sqrt(x);
+    if (y == -0.5 && x >= 0.0) return 1.0 / fh_f64_sqrt(x);
+    if (ax == 2.0 && fh_f64_is_int(y) && y >= -2000.0 && y <= 2000.0) {
+        double r = fh_f64_ldexp(1.0, (int)y);
+        return neg_res ? fh_f64_neg(r) : r;
+    }
+    if (fh_f64_is_int(y) && fh_f64_abs(y) <= 1024.0) {
+        int neg_y = y < 0.0;
+        uint32_t e = (uint32_t)(neg_y ? -y : y);
+        double base = ax;
+        double acc = 1.0;
+        while (e > 0U) {
+            if (e & 1U) acc *= base;
+            e >>= 1;
+            if (e > 0U) base *= base;
+        }
+        double r = neg_y ? (1.0 / acc) : acc;
+        return neg_res ? fh_f64_neg(r) : r;
+    }
+    double r = fh_f64_exp(y * fh_f64_log(ax));
+    return neg_res ? fh_f64_neg(r) : r;
+}
+
+/* --- Fixed-Size Stack BigInt for Exact strtod, Dragon4, and toFixed --- */
+
+#define FH_BIG_MAX 124 /* 3968 bits on stack (496 bytes), zero heap alloc */
+
+typedef struct {
+    uint32_t d[FH_BIG_MAX];
+    int len;
+} FhBig;
+
+static void fh_big_zero(FhBig *b) {
+    b->len = 0;
+}
+
+static void fh_big_trim(FhBig *b) {
+    while (b->len > 0 && b->d[b->len - 1] == 0U) b->len--;
+}
+
+static void fh_big_set_u64(FhBig *b, uint64_t v) {
+    b->len = 0;
+    if (v == 0ULL) return;
+    b->d[0] = (uint32_t)(v & 0xFFFFFFFFULL);
+    b->d[1] = (uint32_t)(v >> 32);
+    b->len = b->d[1] != 0U ? 2 : 1;
+}
+
+static int fh_big_cmp(const FhBig *a, const FhBig *b) {
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    for (int i = a->len - 1; i >= 0; i--) {
+        if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+static void fh_big_add_u32(FhBig *a, uint32_t v) {
+    uint64_t c = (uint64_t)v;
+    int i = 0;
+    while (c != 0ULL && i < FH_BIG_MAX) {
+        if (i >= a->len) { a->d[i] = 0U; a->len = i + 1; }
+        uint64_t s = (uint64_t)a->d[i] + c;
+        a->d[i] = (uint32_t)s;
+        c = s >> 32;
+        i++;
+    }
+}
+
+static void fh_big_add(FhBig *a, const FhBig *b) {
+    int mx = a->len > b->len ? a->len : b->len;
+    if (mx > FH_BIG_MAX) mx = FH_BIG_MAX;
+    uint64_t c = 0ULL;
+    for (int i = 0; i < mx; i++) {
+        uint64_t av = i < a->len ? (uint64_t)a->d[i] : 0ULL;
+        uint64_t bv = i < b->len ? (uint64_t)b->d[i] : 0ULL;
+        uint64_t s = av + bv + c;
+        a->d[i] = (uint32_t)s;
+        c = s >> 32;
+    }
+    a->len = mx;
+    if (c != 0ULL && a->len < FH_BIG_MAX) {
+        a->d[a->len++] = (uint32_t)c;
+    }
+    fh_big_trim(a);
+}
+
+static void fh_big_sub(FhBig *a, const FhBig *b) {
+    uint64_t borrow = 0ULL;
+    for (int i = 0; i < a->len; i++) {
+        uint64_t av = (uint64_t)a->d[i];
+        uint64_t bv = i < b->len ? (uint64_t)b->d[i] : 0ULL;
+        uint64_t sub = bv + borrow;
+        if (av >= sub) {
+            a->d[i] = (uint32_t)(av - sub);
+            borrow = 0ULL;
+        } else {
+            a->d[i] = (uint32_t)((1ULL << 32) + av - sub);
+            borrow = 1ULL;
+        }
+    }
+    fh_big_trim(a);
+}
+
+static void fh_big_mul_u32(FhBig *a, uint32_t m) {
+    if (a->len == 0 || m == 1U) return;
+    if (m == 0U) { a->len = 0; return; }
+    uint64_t c = 0ULL;
+    for (int i = 0; i < a->len; i++) {
+        uint64_t p = (uint64_t)a->d[i] * (uint64_t)m + c;
+        a->d[i] = (uint32_t)p;
+        c = p >> 32;
+    }
+    if (c != 0ULL && a->len < FH_BIG_MAX) {
+        a->d[a->len++] = (uint32_t)c;
+    }
+}
+
+static void fh_big_mul_pow10(FhBig *a, int exp10) {
+    static const uint32_t p10[9] = {
+        1U, 10U, 100U, 1000U, 10000U, 100000U, 1000000U, 10000000U, 100000000U
+    };
+    while (exp10 >= 9) {
+        fh_big_mul_u32(a, 1000000000U);
+        exp10 -= 9;
+    }
+    if (exp10 > 0) fh_big_mul_u32(a, p10[exp10]);
+}
+
+static void fh_big_shl(FhBig *a, int bits) {
+    if (a->len == 0 || bits <= 0) return;
+    int ws = bits / 32;
+    int bs = bits % 32;
+    int nlen = a->len + ws + (bs > 0 ? 1 : 0);
+    if (nlen > FH_BIG_MAX) nlen = FH_BIG_MAX;
+    for (int i = nlen - 1; i >= 0; i--) {
+        uint32_t v = 0U;
+        int si = i - ws;
+        if (si >= 0 && si < a->len) {
+            v = a->d[si] << bs;
+            if (bs > 0 && si - 1 >= 0) {
+                v |= a->d[si - 1] >> (32 - bs);
+            }
+        } else if (bs > 0 && si - 1 >= 0 && si - 1 < a->len) {
+            v = a->d[si - 1] >> (32 - bs);
+        }
+        a->d[i] = v;
+    }
+    a->len = nlen;
+    fh_big_trim(a);
+}
+
+static int fh_big_test_bit(const FhBig *a, int bit) {
+    if (bit < 0) return 0;
+    int w = bit / 32;
+    if (w >= a->len) return 0;
+    return (int)((a->d[w] >> (bit % 32)) & 1U);
+}
+
+static void fh_big_shr(FhBig *a, int bits) {
+    if (a->len == 0 || bits <= 0) return;
+    int ws = bits / 32;
+    int bs = bits % 32;
+    if (ws >= a->len) { a->len = 0; return; }
+    int nlen = a->len - ws;
+    for (int i = 0; i < nlen; i++) {
+        uint32_t v = a->d[i + ws] >> bs;
+        if (bs > 0 && i + ws + 1 < a->len) {
+            v |= a->d[i + ws + 1] << (32 - bs);
+        }
+        a->d[i] = v;
+    }
+    a->len = nlen;
+    fh_big_trim(a);
+}
+
+static int fh_big_bitlen(const FhBig *a) {
+    if (a->len == 0) return 0;
+    uint32_t top = a->d[a->len - 1];
+    int b = 0;
+    while (top != 0U) { b++; top >>= 1; }
+    return (a->len - 1) * 32 + b;
+}
+
+/* Integer digit q = floor(num / den), replaces num with num % den (0 <= q <= 9). */
+static int fh_big_div_digit(FhBig *num, const FhBig *den) {
+    int q = 0;
+    while (fh_big_cmp(num, den) >= 0) {
+        fh_big_sub(num, den);
+        q++;
+        if (q == 9) break;
+    }
+    return q;
+}
+
+/* Divide FhBig by small divisor (<= 1e9), returns remainder. */
+static uint32_t fh_big_div_u32(FhBig *a, uint32_t d) {
+    uint64_t rem = 0ULL;
+    for (int i = a->len - 1; i >= 0; i--) {
+        uint64_t cur = (rem << 32) | (uint64_t)a->d[i];
+        a->d[i] = (uint32_t)(cur / (uint64_t)d);
+        rem = cur % (uint64_t)d;
+    }
+    fh_big_trim(a);
+    return (uint32_t)rem;
+}
+
+/* --- Exact Decimal/Hex String -> IEEE-754 double --- */
+
+static int fh_is_js_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static int fh_digit_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'z') return 10 + (int)(c - 'a');
+    if (c >= 'A' && c <= 'Z') return 10 + (int)(c - 'A');
+    return -1;
+}
+
+static double fh_f64_parse_cstr(const char *s, int js_mode) {
+    if (!s) return js_mode == 1 ? 0.0 : fh_f64_nan();
+    const char *p = s;
+    while (fh_is_js_ws((unsigned char)*p)) p++;
+    if (*p == '\0') return js_mode == 1 ? 0.0 : fh_f64_nan();
+
+    int neg = 0;
+    if (*p == '+') p++;
+    else if (*p == '-') { neg = 1; p++; }
+
+    if (strncmp(p, "Infinity", 8) == 0) {
+        p += 8;
+        if (js_mode != 2) {
+            while (fh_is_js_ws((unsigned char)*p)) p++;
+            if (*p != '\0') return fh_f64_nan();
+        }
+        return neg ? fh_f64_ninf() : fh_f64_inf();
+    }
+    if (strncmp(p, "NaN", 3) == 0) {
+        p += 3;
+        if (js_mode != 2) {
+            while (fh_is_js_ws((unsigned char)*p)) p++;
+            if (*p != '\0') return fh_f64_nan();
+        }
+        return fh_f64_nan();
+    }
+    if (js_mode != 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        if (fh_digit_val((unsigned char)*p) < 0 || fh_digit_val((unsigned char)*p) >= 16) {
+            return fh_f64_nan();
+        }
+        double val = 0.0;
+        while (*p != '\0') {
+            int dv = fh_digit_val((unsigned char)*p);
+            if (dv < 0 || dv >= 16) break;
+            val = val * 16.0 + (double)dv;
+            p++;
+        }
+        while (fh_is_js_ws((unsigned char)*p)) p++;
+        if (*p != '\0') return fh_f64_nan();
+        return neg ? fh_f64_neg(val) : val;
+    }
+
+    char digs[780];
+    int nsig = 0;
+    int seen_dot = 0;
+    int seen_any = 0;
+    int sticky = 0;
+    int64_t frac_digits = 0;
+    int64_t trailing_drop = 0;
+    const char *after_num = NULL;
+
+    while (*p != '\0') {
+        unsigned char c = (unsigned char)*p;
+        if (c >= '0' && c <= '9') {
+            seen_any = 1;
+            if (nsig == 0 && c == '0') {
+                if (seen_dot) frac_digits++;
+            } else if (nsig < 768) {
+                digs[nsig++] = (char)c;
+                if (seen_dot) frac_digits++;
+            } else {
+                if (c != '0') sticky = 1;
+                if (!seen_dot) trailing_drop++;
+            }
+            p++;
+        } else if (c == '.' && !seen_dot) {
+            seen_dot = 1;
+            p++;
+        } else {
+            break;
+        }
+    }
+    if (!seen_any) return fh_f64_nan();
+    after_num = p;
+
+    int64_t exp_part = 0;
+    if (*p == 'e' || *p == 'E') {
+        const char *ep = p + 1;
+        int eneg = 0;
+        if (*ep == '+') ep++;
+        else if (*ep == '-') { eneg = 1; ep++; }
+        if (*ep >= '0' && *ep <= '9') {
+            while (*ep >= '0' && *ep <= '9') {
+                if (exp_part < 1000000) exp_part = exp_part * 10 + (int64_t)(*ep - '0');
+                ep++;
+            }
+            if (eneg) exp_part = -exp_part;
+            after_num = ep;
+        }
+    }
+    p = after_num;
+    if (js_mode != 2) {
+        while (fh_is_js_ws((unsigned char)*p)) p++;
+        if (*p != '\0') return fh_f64_nan();
+    }
+    if (nsig == 0) return neg ? fh_f64_neg0() : 0.0;
+
+    while (nsig > 0 && digs[nsig - 1] == '0') {
+        nsig--;
+        trailing_drop++;
+    }
+    if (nsig == 0) return neg ? fh_f64_neg0() : 0.0;
+
+    int64_t dec_exp = exp_part - frac_digits + trailing_drop;
+    int64_t msb_exp = dec_exp + (int64_t)(nsig - 1);
+    if (msb_exp > 309) return neg ? fh_f64_ninf() : fh_f64_inf();
+    if (msb_exp < -326) return neg ? fh_f64_neg0() : 0.0;
+
+    /* Clinger exact fast path for <= 15 digits and |dec_exp| <= 22 */
+    if (nsig <= 15 && !sticky && dec_exp >= -22 && dec_exp <= 22) {
+        static const double exact_p10[23] = {
+            1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+            1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+        };
+        uint64_t uval = 0ULL;
+        for (int i = 0; i < nsig; i++) uval = uval * 10ULL + (uint64_t)(digs[i] - '0');
+        double dv = (double)uval;
+        if (dec_exp > 0) dv *= exact_p10[dec_exp];
+        else if (dec_exp < 0) dv /= exact_p10[-dec_exp];
+        return neg ? fh_f64_neg(dv) : dv;
+    }
+
+    /* Exact BigInt IEEE-754 round-to-nearest-even conversion */
+    FhBig num, den;
+    fh_big_zero(&num);
+    fh_big_zero(&den);
+    fh_big_set_u64(&den, 1ULL);
+    int i = 0;
+    while (i < nsig) {
+        int chunk = 0;
+        uint32_t cv = 0U;
+        uint32_t mul = 1U;
+        while (i < nsig && chunk < 9) {
+            cv = cv * 10U + (uint32_t)(digs[i] - '0');
+            mul *= 10U;
+            i++;
+            chunk++;
+        }
+        fh_big_mul_u32(&num, mul);
+        fh_big_add_u32(&num, cv);
+    }
+    if (sticky) {
+        fh_big_mul_u32(&num, 10U);
+        fh_big_add_u32(&num, 1U);
+        dec_exp--;
+    }
+    if (dec_exp > 0) fh_big_mul_pow10(&num, (int)dec_exp);
+    else if (dec_exp < 0) fh_big_mul_pow10(&den, (int)(-dec_exp));
+
+    /* Find binary exponent bexp such that 2^bexp <= num/den < 2^(bexp+1) */
+    int nb = fh_big_bitlen(&num);
+    int db = fh_big_bitlen(&den);
+    int bexp = nb - db;
+    FhBig snum, sden;
+    snum = num;
+    sden = den;
+    if (bexp >= 0) fh_big_shl(&sden, bexp);
+    else fh_big_shl(&snum, -bexp);
+    while (fh_big_cmp(&snum, &sden) < 0) {
+        bexp--;
+        fh_big_shl(&snum, 1);
+    }
+    while (1) {
+        FhBig twice = sden;
+        fh_big_shl(&twice, 1);
+        if (fh_big_cmp(&snum, &twice) >= 0) {
+            bexp++;
+            sden = twice;
+        } else {
+            break;
+        }
+    }
+    if (bexp > 1023) return neg ? fh_f64_ninf() : fh_f64_inf();
+    int shift_bits = 52;
+    if (bexp < -1022) {
+        /* Subnormal target: LSB is 2^(-1074) */
+        shift_bits = bexp + 1074;
+        if (shift_bits < -1) return neg ? fh_f64_neg0() : 0.0;
+        bexp = -1023;
+    }
+    /* Scale numerator/denominator for exact quotient bits */
+    snum = num;
+    sden = den;
+    int target_e = (bexp == -1023) ? -1074 : (bexp - 52);
+    if (target_e >= 0) fh_big_shl(&sden, target_e);
+    else fh_big_shl(&snum, -target_e);
+
+    uint64_t q = 0ULL;
+    for (int bit = 53; bit >= 0; bit--) {
+        FhBig sd = sden;
+        fh_big_shl(&sd, bit);
+        if (fh_big_cmp(&snum, &sd) >= 0) {
+            fh_big_sub(&snum, &sd);
+            q |= (1ULL << bit);
+        }
+    }
+    /* Round-to-nearest-even comparing 2 * remainder vs sden */
+    FhBig rem2 = snum;
+    fh_big_shl(&rem2, 1);
+    int cmp = fh_big_cmp(&rem2, &sden);
+    if (cmp > 0 || (cmp == 0 && (q & 1ULL) != 0ULL)) q++;
+    if (bexp == -1023) {
+        if (q >= (1ULL << 52)) {
+            bexp = -1022;
+        }
+    } else if (q >= (1ULL << 53)) {
+        q >>= 1;
+        bexp++;
+    }
+    if (bexp > 1023) return neg ? fh_f64_ninf() : fh_f64_inf();
+    uint64_t out_bits = (neg ? 0x8000000000000000ULL : 0ULL);
+    if (bexp == -1023) {
+        out_bits |= (q & 0x000FFFFFFFFFFFFFULL);
+    } else {
+        out_bits |= ((uint64_t)(bexp + 1023) << 52) | (q & 0x000FFFFFFFFFFFFFULL);
+    }
+    return fh_f64_from_bits(out_bits);
+}
+
+/* --- Exact ECMAScript Number::toString (Dragon4 shortest round-trip) --- */
+
+static size_t fh_append_str(char *out, size_t pos, size_t cap, const char *s) {
+    while (*s && pos + 1U < cap) out[pos++] = *s++;
+    return pos;
+}
+
+static size_t fh_append_u64(char *out, size_t pos, size_t cap, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0ULL) tmp[n++] = '0';
+    while (v > 0ULL) {
+        tmp[n++] = (char)('0' + (int)(v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0 && pos + 1U < cap) out[pos++] = tmp[--n];
+    return pos;
+}
+
+static void fh_f64_format_digits_js(char *out, size_t cap, int neg, const char *dig, int ndig, int n) {
+    size_t pos = 0U;
+    if (neg && pos + 1U < cap) out[pos++] = '-';
+    if (ndig <= n && n <= 21) {
+        for (int i = 0; i < ndig && pos + 1U < cap; i++) out[pos++] = dig[i];
+        for (int i = ndig; i < n && pos + 1U < cap; i++) out[pos++] = '0';
+    } else if (0 < n && n <= 21) {
+        for (int i = 0; i < n && pos + 1U < cap; i++) out[pos++] = dig[i];
+        if (pos + 1U < cap) out[pos++] = '.';
+        for (int i = n; i < ndig && pos + 1U < cap; i++) out[pos++] = dig[i];
+    } else if (-6 < n && n <= 0) {
+        pos = fh_append_str(out, pos, cap, "0.");
+        for (int i = 0; i < -n && pos + 1U < cap; i++) out[pos++] = '0';
+        for (int i = 0; i < ndig && pos + 1U < cap; i++) out[pos++] = dig[i];
+    } else {
+        if (pos + 1U < cap) out[pos++] = dig[0];
+        if (ndig > 1) {
+            if (pos + 1U < cap) out[pos++] = '.';
+            for (int i = 1; i < ndig && pos + 1U < cap; i++) out[pos++] = dig[i];
+        }
+        if (pos + 1U < cap) out[pos++] = 'e';
+        int e = n - 1;
+        if (e >= 0) {
+            if (pos + 1U < cap) out[pos++] = '+';
+            pos = fh_append_u64(out, pos, cap, (uint64_t)e);
+        } else {
+            if (pos + 1U < cap) out[pos++] = '-';
+            pos = fh_append_u64(out, pos, cap, (uint64_t)(0 - e));
+        }
+    }
+    out[pos] = '\0';
+}
+
+static void fh_f64_format_js(double x, char *out, size_t cap, int json_mode) {
+    if (fh_f64_is_nan(x) || fh_f64_is_inf(x)) {
+        size_t pos = 0U;
+        if (json_mode) pos = fh_append_str(out, 0U, cap, "null");
+        else if (fh_f64_is_nan(x)) pos = fh_append_str(out, 0U, cap, "NaN");
+        else pos = fh_append_str(out, 0U, cap, fh_f64_signbit(x) ? "-Infinity" : "Infinity");
+        if (cap > 0U) out[pos] = '\0';
+        return;
+    }
+    if (x == 0.0) {
+        out[0] = '0';
+        out[1] = '\0';
+        return;
+    }
+    int neg = fh_f64_signbit(x);
+    double ax = fh_f64_abs(x);
+
+    /* Fast path for exact integer values in [1, 2^53 - 1] */
+    uint64_t u = fh_f64_to_bits(ax);
+    int bexp = (int)((u >> 52) & 0x7FFU);
+    uint64_t frac = u & 0x000FFFFFFFFFFFFFULL;
+    if (bexp >= 1023 && bexp < 1075) {
+        int exp = bexp - 1023;
+        uint64_t frac_mask = (1ULL << (52 - exp)) - 1ULL;
+        if ((frac & frac_mask) == 0ULL) {
+            uint64_t iv = ((1ULL << 52) | frac) >> (52 - exp);
+            size_t pos = 0U;
+            if (neg) out[pos++] = '-';
+            pos = fh_append_u64(out, pos, cap, iv);
+            out[pos] = '\0';
+            return;
+        }
+    }
+
+    /* Dragon4 exact shortest round-trip decimal */
+    int unequal = (frac == 0ULL && bexp > 1);
+    uint64_t m = (bexp == 0) ? frac : ((1ULL << 52) | frac);
+    int e = (bexp == 0) ? -1074 : (bexp - 1075);
+    int even = ((m & 1ULL) == 0ULL);
+
+    FhBig r, s, mp, mm;
+    fh_big_set_u64(&r, m);
+    fh_big_set_u64(&s, 1ULL);
+    fh_big_set_u64(&mp, 1ULL);
+    fh_big_set_u64(&mm, 1ULL);
+    if (e >= 0) {
+        if (unequal) {
+            fh_big_shl(&r, e + 2);
+            fh_big_set_u64(&s, 4ULL);
+            fh_big_shl(&mp, e + 1);
+            fh_big_shl(&mm, e);
+        } else {
+            fh_big_shl(&r, e + 1);
+            fh_big_set_u64(&s, 2ULL);
+            fh_big_shl(&mp, e);
+            fh_big_shl(&mm, e);
+        }
+    } else {
+        if (unequal) {
+            fh_big_shl(&r, 2);
+            fh_big_shl(&s, 2 - e);
+            fh_big_set_u64(&mp, 2ULL);
+            fh_big_set_u64(&mm, 1ULL);
+        } else {
+            fh_big_shl(&r, 1);
+            fh_big_shl(&s, 1 - e);
+            fh_big_set_u64(&mp, 1ULL);
+            fh_big_set_u64(&mm, 1ULL);
+        }
+    }
+
+    /* Estimate k such that 0.1 <= r/s * 10^(-k) < 1 */
+    int msb_exp = e + (bexp == 0 ? (fh_big_bitlen(&r) - 2) : 52);
+    int k = (int)((msb_exp * 30103LL) / 100000LL);
+    if (k > 0) fh_big_mul_pow10(&s, k);
+    else if (k < 0) {
+        fh_big_mul_pow10(&r, -k);
+        fh_big_mul_pow10(&mp, -k);
+        fh_big_mul_pow10(&mm, -k);
+    }
+
+    for (;;) {
+        FhBig r10 = r;
+        fh_big_mul_u32(&r10, 10U);
+        if (fh_big_cmp(&r10, &s) < 0) {
+            k--;
+            r = r10;
+            fh_big_mul_u32(&mp, 10U);
+            fh_big_mul_u32(&mm, 10U);
+        } else {
+            break;
+        }
+    }
+    for (;;) {
+        FhBig rhi = r;
+        fh_big_add(&rhi, &mp);
+        int hc = fh_big_cmp(&rhi, &s);
+        if (even ? (hc >= 0) : (hc > 0)) {
+            k++;
+            fh_big_mul_u32(&s, 10U);
+        } else {
+            break;
+        }
+    }
+
+    char dig[32];
+    int ndig = 0;
+    while (ndig < 24) {
+        fh_big_mul_u32(&r, 10U);
+        int q = fh_big_div_digit(&r, &s);
+        fh_big_mul_u32(&mp, 10U);
+        fh_big_mul_u32(&mm, 10U);
+        int lc = fh_big_cmp(&r, &mm);
+        int low = even ? (lc <= 0) : (lc < 0);
+        FhBig rhi = r;
+        fh_big_add(&rhi, &mp);
+        int hc = fh_big_cmp(&rhi, &s);
+        int high = even ? (hc >= 0) : (hc > 0);
+        if (!low && !high) {
+            dig[ndig++] = (char)('0' + q);
+        } else if (low && !high) {
+            dig[ndig++] = (char)('0' + q);
+            break;
+        } else if (!low && high) {
+            q++;
+            if (q == 10) {
+                int idx = ndig - 1;
+                while (idx >= 0 && dig[idx] == '9') idx--;
+                if (idx < 0) { dig[0] = '1'; ndig = 1; k++; }
+                else { dig[idx]++; ndig = idx + 1; }
+            } else {
+                dig[ndig++] = (char)('0' + q);
+            }
+            break;
+        } else {
+            FhBig r2 = r;
+            fh_big_shl(&r2, 1);
+            int tc = fh_big_cmp(&r2, &s);
+            int inc = (tc > 0) || (tc == 0 && (q & 1) != 0);
+            if (inc) q++;
+            if (q == 10) {
+                int idx = ndig - 1;
+                while (idx >= 0 && dig[idx] == '9') idx--;
+                if (idx < 0) { dig[0] = '1'; ndig = 1; k++; }
+                else { dig[idx]++; ndig = idx + 1; }
+            } else {
+                dig[ndig++] = (char)('0' + q);
+            }
+            break;
+        }
+    }
+    fh_f64_format_digits_js(out, cap, neg, dig, ndig, k);
+}
+
+static void fh_f64_format_radix(double x, int radix, char *out, size_t cap) {
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    if (radix == 10) { fh_f64_format_js(x, out, cap, 0); return; }
+    if (!fh_f64_is_finite(x) || x == 0.0) { fh_f64_format_js(x, out, cap, 0); return; }
+    int neg = fh_f64_signbit(x);
+    double ax = fh_f64_abs(x);
+    double ip = fh_f64_floor(ax);
+    double fp = ax - ip;
+    char ibuf[1200];
+    int in = 0;
+    if (ip == 0.0) {
+        ibuf[in++] = '0';
+    } else {
+        double dr = (double)radix;
+        while (ip >= 1.0 && in < (int)sizeof(ibuf) - 1) {
+            double rem = fh_f64_fmod(ip, dr);
+            int di = (int)rem;
+            if (di < 0 || di >= radix) di = 0;
+            ibuf[in++] = digits[di];
+            ip = fh_f64_floor(ip / dr);
+        }
+    }
+    size_t pos = 0U;
+    if (neg && pos + 1U < cap) out[pos++] = '-';
+    while (in > 0 && pos + 1U < cap) out[pos++] = ibuf[--in];
+    if (fp > 0.0 && pos + 1U < cap) {
+        out[pos++] = '.';
+        int max_f = 54;
+        double dr = (double)radix;
+        while (fp > 0.0 && max_f-- > 0 && pos + 1U < cap) {
+            fp *= dr;
+            int di = (int)fh_f64_floor(fp);
+            if (di >= radix) di = radix - 1;
+            out[pos++] = digits[di];
+            fp -= (double)di;
+        }
+    }
+    out[pos] = '\0';
+}
+
+/* Exact ECMAScript Number.prototype.toFixed(digits) for 0 <= digits <= 100. */
+static void fh_f64_format_fixed(double x, int digits, char *out, size_t cap) {
+    if (fh_f64_is_nan(x)) { (void)fh_append_str(out, 0U, cap, "NaN"); out[3] = '\0'; return; }
+    if (fh_f64_is_inf(x)) {
+        const char *s = fh_f64_signbit(x) ? "-Infinity" : "Infinity";
+        size_t sl = strlen(s);
+        memcpy(out, s, sl + 1U);
+        return;
+    }
+    if (digits < 0) digits = 0;
+    if (digits > 100) digits = 100;
+    if (x == 0.0) {
+        size_t pos = 0U;
+        out[pos++] = '0';
+        if (digits > 0) {
+            out[pos++] = '.';
+            for (int i = 0; i < digits && pos + 1U < cap; i++) out[pos++] = '0';
+        }
+        out[pos] = '\0';
+        return;
+    }
+    if (fh_f64_abs(x) >= 1e21) {
+        fh_f64_format_js(x, out, cap, 0);
+        return;
+    }
+    int neg = fh_f64_signbit(x);
+    double ax = fh_f64_abs(x);
+    uint64_t m = 0ULL;
+    int e = 0;
+    (void)fh_f64_unpack_norm(ax, &m, &e);
+    FhBig num;
+    fh_big_set_u64(&num, m);
+    fh_big_mul_pow10(&num, digits);
+    if (e > 0) {
+        fh_big_shl(&num, e);
+    } else if (e < 0) {
+        int shift = -e;
+        int half_up = fh_big_test_bit(&num, shift - 1);
+        fh_big_shr(&num, shift);
+        if (half_up) fh_big_add_u32(&num, 1U);
+    }
+    char rbuf[256];
+    int rn = 0;
+    while (num.len > 0 && rn < (int)sizeof(rbuf) - 1) {
+        uint32_t rem = fh_big_div_u32(&num, 10U);
+        rbuf[rn++] = (char)('0' + (int)rem);
+    }
+    if (rn == 0) rbuf[rn++] = '0';
+    size_t pos = 0U;
+    if (neg && pos + 1U < cap) out[pos++] = '-';
+    if (digits == 0) {
+        for (int i = rn - 1; i >= 0 && pos + 1U < cap; i--) out[pos++] = rbuf[i];
+    } else if (rn <= digits) {
+        if (pos + 1U < cap) out[pos++] = '0';
+        if (pos + 1U < cap) out[pos++] = '.';
+        for (int i = 0; i < digits - rn && pos + 1U < cap; i++) out[pos++] = '0';
+        for (int i = rn - 1; i >= 0 && pos + 1U < cap; i--) out[pos++] = rbuf[i];
+    } else {
+        for (int i = rn - 1; i >= digits && pos + 1U < cap; i--) out[pos++] = rbuf[i];
+        if (pos + 1U < cap) out[pos++] = '.';
+        for (int i = digits - 1; i >= 0 && pos + 1U < cap; i--) out[pos++] = rbuf[i];
+    }
+    out[pos] = '\0';
+}
+
+/* --- Exported folio_f64_* Bridge API (all <= 8 int32_t params) --- */
+
+int32_t folio_f64_parse(int32_t pool_id, int32_t str_h, int32_t js_mode) {
+    char *s = fh_dup_cstr(str_h, NULL);
+    if (!s) return js_mode == 1 ? FH_F64_C_ZERO : FH_F64_C_NAN;
+    double d = fh_f64_parse_cstr(s, js_mode);
+    free(s);
+    return fh_f64_store(pool_id, d);
+}
+
+int32_t folio_f64_parse_int(int32_t pool_id, int32_t str_h, int32_t radix) {
+    char *s = fh_dup_cstr(str_h, NULL);
+    if (!s) return FH_F64_C_NAN;
+    const char *p = s;
+    while (fh_is_js_ws((unsigned char)*p)) p++;
+    int neg = 0;
+    if (*p == '+') p++;
+    else if (*p == '-') { neg = 1; p++; }
+    int r = radix;
+    if (r == 0) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { r = 16; p += 2; }
+        else r = 10;
+    } else if (r == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    } else if (r < 2 || r > 36) {
+        free(s);
+        return FH_F64_C_NAN;
+    }
+    int got = 0;
+    double acc = 0.0;
+    double dr = (double)r;
+    while (*p != '\0') {
+        int dv = fh_digit_val((unsigned char)*p);
+        if (dv < 0 || dv >= r) break;
+        acc = acc * dr + (double)dv;
+        got = 1;
+        p++;
+    }
+    free(s);
+    if (!got) return FH_F64_C_NAN;
+    return fh_f64_store(pool_id, neg ? fh_f64_neg(acc) : acc);
+}
+
+int32_t folio_f64_bin(int32_t pool_id, int32_t op,
+                      int32_t a_pool, int32_t a_tag, int32_t a_val,
+                      int32_t b_pool, int32_t b_tag, int32_t b_val) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    double b = fh_f64_load(b_pool, b_tag, b_val);
+    double r = 0.0;
+    switch (op) {
+        case 0: r = a + b; break;
+        case 1: r = a - b; break;
+        case 2: r = a * b; break;
+        case 3: r = a / b; break;
+        case 4: r = fh_f64_fmod(a, b); break;
+        case 5: r = fh_f64_pow(a, b); break;
+        case 6:
+            if (fh_f64_is_nan(a) || fh_f64_is_nan(b)) r = fh_f64_nan();
+            else if (a == 0.0 && b == 0.0) r = (fh_f64_signbit(a) || fh_f64_signbit(b)) ? fh_f64_neg0() : 0.0;
+            else r = (b < a) ? b : a;
+            break;
+        case 7:
+            if (fh_f64_is_nan(a) || fh_f64_is_nan(b)) r = fh_f64_nan();
+            else if (a == 0.0 && b == 0.0) r = (!fh_f64_signbit(a) || !fh_f64_signbit(b)) ? 0.0 : fh_f64_neg0();
+            else r = (b > a) ? b : a;
+            break;
+        default: r = fh_f64_nan(); break;
+    }
+    return fh_f64_store(pool_id, r);
+}
+
+int32_t folio_f64_unary(int32_t pool_id, int32_t op,
+                        int32_t a_pool, int32_t a_tag, int32_t a_val) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    double r = 0.0;
+    switch (op) {
+        case 0:  r = fh_f64_neg(a); break;
+        case 1:  r = fh_f64_abs(a); break;
+        case 2:  r = fh_f64_floor(a); break;
+        case 3:  r = fh_f64_ceil(a); break;
+        case 4:  r = fh_f64_round_js(a); break;
+        case 5:  r = fh_f64_trunc(a); break;
+        case 6:  r = fh_f64_sqrt(a); break;
+        case 7:  r = fh_f64_sin(a); break;
+        case 8:  r = fh_f64_cos(a); break;
+        case 9:  r = fh_f64_tan(a); break;
+        case 10: r = fh_f64_exp(a); break;
+        case 11: r = fh_f64_log(a); break;
+        case 12: r = fh_f64_sign_js(a); break;
+        default: r = fh_f64_nan(); break;
+    }
+    return fh_f64_store(pool_id, r);
+}
+
+int32_t folio_f64_cmp(int32_t a_pool, int32_t a_tag, int32_t a_val,
+                      int32_t b_pool, int32_t b_tag, int32_t b_val,
+                      int32_t mode) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    double b = fh_f64_load(b_pool, b_tag, b_val);
+    int na = fh_f64_is_nan(a);
+    int nb = fh_f64_is_nan(b);
+    switch (mode) {
+        case 0: /* === */
+            if (na || nb) return 0;
+            return a == b ? 1 : 0;
+        case 1: /* Object.is (SameValue) */
+            if (na && nb) return 1;
+            if (na || nb) return 0;
+            if (a == 0.0 && b == 0.0) return fh_f64_signbit(a) == fh_f64_signbit(b) ? 1 : 0;
+            return a == b ? 1 : 0;
+        case 2: /* SameValueZero (Map/Set/includes) */
+            if (na && nb) return 1;
+            if (na || nb) return 0;
+            return a == b ? 1 : 0;
+        case 3: return (!na && !nb && a < b) ? 1 : 0;
+        case 4: return (!na && !nb && a <= b) ? 1 : 0;
+        case 5: return (!na && !nb && a > b) ? 1 : 0;
+        case 6: return (!na && !nb && a >= b) ? 1 : 0;
+        default: return 0;
+    }
+}
+
+int32_t folio_f64_eq_str(int32_t a_pool, int32_t a_tag, int32_t a_val, int32_t str_h) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    char *s = fh_dup_cstr(str_h, NULL);
+    double b = s ? fh_f64_parse_cstr(s, 1) : 0.0;
+    free(s);
+    if (fh_f64_is_nan(a) || fh_f64_is_nan(b)) return 0;
+    return a == b ? 1 : 0;
+}
+
+int32_t folio_f64_pred(int32_t a_pool, int32_t a_tag, int32_t a_val, int32_t pred) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    switch (pred) {
+        case 0: return (!fh_f64_is_nan(a) && a != 0.0) ? 1 : 0;
+        case 1: return fh_f64_is_nan(a) ? 1 : 0;
+        case 2: return fh_f64_is_finite(a) ? 1 : 0;
+        case 3: return fh_f64_is_int(a) ? 1 : 0;
+        case 4:
+            if (!fh_f64_is_finite(a)) return 0;
+            if (a >= 2147483647.0) return 2147483647;
+            if (a <= -2147483648.0) return (-2147483647 - 1);
+            return (int32_t)fh_f64_trunc(a);
+        default: return 0;
+    }
+}
+
+int32_t folio_f64_to_str(int32_t a_pool, int32_t a_tag, int32_t a_val, int32_t mode) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    char buf[1280];
+    buf[0] = '\0';
+    if (mode == 1) {
+        fh_f64_format_js(a, buf, sizeof(buf), 1);
+    } else if (mode >= 2 && mode <= 36) {
+        fh_f64_format_radix(a, mode, buf, sizeof(buf));
+    } else {
+        fh_f64_format_js(a, buf, sizeof(buf), 0);
+    }
+    return fh_make_cstr_handle(buf);
+}
+
+int32_t folio_f64_to_fixed(int32_t a_pool, int32_t a_tag, int32_t a_val, int32_t digits) {
+    double a = fh_f64_load(a_pool, a_tag, a_val);
+    char buf[320];
+    buf[0] = '\0';
+    fh_f64_format_fixed(a, digits, buf, sizeof(buf));
+    return fh_make_cstr_handle(buf);
+}
+
+
 

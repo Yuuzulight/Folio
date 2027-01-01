@@ -99,52 +99,28 @@ const SIG_BRK: Int = 2
 const SIG_CONT: Int = 3
 const SIG_THROW: Int = 4
 
-// --- Safe Int32 Arithmetic (never traps on overflow/div0) ---
+// IEEE-754 f64 constant slots (match folio_host_bridge.c)
+const F64_C_NAN: Int = -1
+const F64_C_INF: Int = -2
+const F64_C_NINF: Int = -3
+const F64_C_NEG0: Int = -4
+const F64_C_PI: Int = -5
+const F64_C_E: Int = -6
+const F64_C_LN2: Int = -7
+const F64_C_LN10: Int = -8
+const F64_C_LOG2E: Int = -9
+const F64_C_LOG10E: Int = -10
+const F64_C_SQRT2: Int = -11
+const F64_C_SQRT1_2: Int = -12
+const F64_C_MAX_VAL: Int = -13
+const F64_C_MIN_VAL: Int = -14
+const F64_C_EPSILON: Int = -15
+const F64_C_MAX_SAFE: Int = -16
+const F64_C_MIN_SAFE: Int = -17
+const F64_C_ZERO: Int = -18
+const F64_C_ONE: Int = -19
 
-//@pure
-fn js_safe_add(a: Int, b: Int) -> Int {
-  let lo = (a & 65535) + (b & 65535)
-  let hi = (shr(a, 16) + shr(b, 16) + shr(lo, 16)) & 65535
-  return (hi << 16) | (lo & 65535)
-}
-
-//@pure
-fn js_safe_sub(a: Int, b: Int) -> Int {
-  return js_safe_add(a, js_safe_add(b ^ 0xffffffff, 1))
-}
-
-//@pure
-fn js_safe_mul(a: Int, b: Int) -> Int {
-  let a0 = a & 255
-  let a1 = shr(a, 8) & 255
-  let a2 = shr(a, 16) & 255
-  let a3 = shr(a, 24) & 255
-  let b0 = b & 255
-  let b1 = shr(b, 8) & 255
-  let b2 = shr(b, 16) & 255
-  let b3 = shr(b, 24) & 255
-  let c0 = a0 * b0
-  let c1 = a0 * b1 + a1 * b0 + shr(c0, 8)
-  let c2 = a0 * b2 + a1 * b1 + a2 * b0 + shr(c1, 8)
-  let c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + shr(c2, 8)
-  return (c0 & 255) | ((c1 & 255) << 8) | ((c2 & 255) << 16) | ((c3 & 255) << 24)
-}
-
-//@pure
-fn js_safe_div(a: Int, b: Int) -> Int {
-  if b == 0 { return 0 }
-  if a == (-2147483647 - 1) && b == -1 { return a }
-  return a / b
-}
-
-//@pure
-fn js_safe_mod(a: Int, b: Int) -> Int {
-  if b == 0 { return 0 }
-  if a == (-2147483647 - 1) && b == -1 { return 0 }
-  return a % b
-}
-
-// --- VM Handle Layout (128 bytes = 32 words) ---
+// --- VM Handle Layout (136 bytes = 34 words) ---
 //   [0]=doc, [1]=net, [2]=all_jvs_vec, [3]=all_envs_vec, [4]=kept_asts_vec,
 //   [5]=global_env_id, [6]=win_obj (JV_OBJ for user globals), [7]=steps_left,
 //   [8]=depth, [9]=err_msg_h (0 or owned), [10]=sig, [11]=sig_val,
@@ -153,7 +129,8 @@ fn js_safe_mod(a: Int, b: Int) -> Int {
 //   [14]=next_timer_id, [15]=jv_undef, [16]=jv_null, [17]=jv_true, [18]=jv_false,
 //   [19]=jv_win, [20]=jv_doc, [21]=jv_loc, [22]=jv_console, [23]=jv_local,
 //   [24]=jv_session, [25]=jv_json, [26]=jv_object, [27]=jv_array, [28]=jv_math,
-//   [29]=jv_mermaid, [30]=jv_date, [31]=pending_nav_h (0 or owned URL)
+//   [29]=jv_mermaid, [30]=jv_date, [31]=pending_nav_h (0 or owned URL),
+//   [32]=jv_promise, [33]=f64_pool_id (0 until lazily allocated)
 
 //@needs heap
 fn jv_alloc(vm: Int, kind: Int, d1: Int, d2: Int) -> Int {
@@ -168,6 +145,15 @@ fn jv_alloc(vm: Int, kind: Int, d1: Int, d2: Int) -> Int {
 }
 
 //@needs heap
+fn js_f64_pool(vm: Int) -> Int {
+  let p = r4_get32(vm, 33)
+  if p > 0 { return p }
+  let np = folio_f64_pool_new()
+  r4_set32(vm, 33, np)
+  return np
+}
+
+//@needs heap
 fn jv_undef(vm: Int) -> Int { return r4_get32(vm, 15) }
 //@needs heap
 fn jv_null(vm: Int) -> Int { return r4_get32(vm, 16) }
@@ -176,10 +162,31 @@ fn jv_bool(vm: Int, b: Int) -> Int {
   if b != 0 { return r4_get32(vm, 17) }
   return r4_get32(vm, 18)
 }
+// JV_NUM layout: [1]=i32 value (if [3]==0) or f64 slot (if [3]==1; <0=const, >0=pool),
+//                [2]=0 (if [3]==0 or const) or f64_pool_id (non-owning), [3]=is_f64
 //@needs heap
 fn jv_num(vm: Int, n: Int) -> Int { return jv_alloc(vm, JV_NUM, n, 0) }
 //@needs heap
-fn jv_num_raw(vm: Int, n: Int, raw_h: Int) -> Int { return jv_alloc(vm, JV_NUM, n, s_clone(raw_h)) }
+fn jv_num_const(vm: Int, cid: Int) -> Int {
+  let v = jv_alloc(vm, JV_NUM, cid, 0)
+  r4_set32(v, 3, 1)
+  return v
+}
+//@needs heap
+fn jv_num_f64(vm: Int, slot: Int) -> Int {
+  if slot == F64_C_ZERO { return jv_num(vm, 0) }
+  if slot == F64_C_ONE { return jv_num(vm, 1) }
+  if slot < 0 { return jv_num_const(vm, slot) }
+  if slot == 0 { return jv_num_const(vm, F64_C_NAN) }
+  let v = jv_alloc(vm, JV_NUM, slot, r4_get32(vm, 33))
+  r4_set32(v, 3, 1)
+  return v
+}
+//@needs heap
+fn jv_num_parse(vm: Int, raw_h: Int, js_mode: Int) -> Int {
+  let slot = folio_f64_parse(js_f64_pool(vm), raw_h, js_mode)
+  return jv_num_f64(vm, slot)
+}
 //@needs heap
 fn jv_str(vm: Int, s_owned: Int) -> Int { return jv_alloc(vm, JV_STR, s_owned, 0) }
 //@needs heap
@@ -409,7 +416,7 @@ fn jv_is_truthy(v: Int) -> Int {
   if k == JV_UNDEF || k == JV_NULL { return 0 }
   if k == JV_BOOL { return if r4_get32(v, 1) != 0 { 1 } else { 0 } }
   if k == JV_NUM {
-    if r4_get32(v, 2) > 0 { return if s_eq_lit(r4_get32(v, 2), "0") == 0 { 1 } else { 0 } }
+    if r4_get32(v, 3) != 0 { return folio_f64_pred(r4_get32(v, 2), 1, r4_get32(v, 1), 0) }
     return if r4_get32(v, 1) != 0 { 1 } else { 0 }
   }
   if k == JV_STR { return if r4_len(r4_get32(v, 1)) > 0 { 1 } else { 0 } }
@@ -419,10 +426,27 @@ fn jv_is_truthy(v: Int) -> Int {
 //@needs heap
 fn jv_to_i32(v: Int) -> Int {
   let k = r4_get32(v, 0)
-  if k == JV_NUM { return r4_get32(v, 1) }
+  if k == JV_NUM {
+    if r4_get32(v, 3) != 0 { return folio_f64_pred(r4_get32(v, 2), 1, r4_get32(v, 1), 4) }
+    return r4_get32(v, 1)
+  }
   if k == JV_BOOL { return if r4_get32(v, 1) != 0 { 1 } else { 0 } }
   if k == JV_STR { return s_parse_i32_prefix(r4_get32(v, 1), 0) }
   return 0
+}
+
+//@needs heap
+fn jv_to_num(vm: Int, v: Int) -> Int {
+  let k = r4_get32(v, 0)
+  if k == JV_NUM { return v }
+  if k == JV_BOOL { return jv_num(vm, if r4_get32(v, 1) != 0 { 1 } else { 0 }) }
+  if k == JV_NULL { return jv_num(vm, 0) }
+  if k == JV_UNDEF { return jv_num_const(vm, F64_C_NAN) }
+  if k == JV_STR { return jv_num_parse(vm, r4_get32(v, 1), 1) }
+  let s = jv_to_str(v)
+  let res = jv_num_parse(vm, s, 1)
+  r4_free(s)
+  return res
 }
 
 //@needs heap
@@ -432,8 +456,7 @@ fn jv_to_str(v: Int) -> Int {
   if k == JV_NULL { return "null" }
   if k == JV_BOOL { if r4_get32(v, 1) != 0 { return "true" } else { return "false" } }
   if k == JV_NUM {
-    let raw = r4_get32(v, 2)
-    if raw > 0 { return s_clone(raw) }
+    if r4_get32(v, 3) != 0 { return folio_f64_to_str(r4_get32(v, 2), 1, r4_get32(v, 1), 0) }
     return str_from_i32(r4_get32(v, 1))
   }
   if k == JV_STR { return s_clone(r4_get32(v, 1)) }
@@ -476,10 +499,11 @@ fn jv_eq_strict(a: Int, b: Int) -> Int {
   if ka == JV_UNDEF || ka == JV_NULL { return 1 }
   if ka == JV_BOOL { return if r4_get32(a, 1) == r4_get32(b, 1) { 1 } else { 0 } }
   if ka == JV_NUM {
-    let ra = r4_get32(a, 2); let rb = r4_get32(b, 2)
-    if ra > 0 && rb > 0 { return str_eq(ra, rb) }
-    if ra == 0 && rb == 0 { return if r4_get32(a, 1) == r4_get32(b, 1) { 1 } else { 0 } }
-    return 0
+    if r4_get32(a, 3) == 0 && r4_get32(b, 3) == 0 {
+      return if r4_get32(a, 1) == r4_get32(b, 1) { 1 } else { 0 }
+    }
+    return folio_f64_cmp(r4_get32(a, 2), r4_get32(a, 3), r4_get32(a, 1),
+                         r4_get32(b, 2), r4_get32(b, 3), r4_get32(b, 1), 0)
   }
   if ka == JV_STR { return str_eq(r4_get32(a, 1), r4_get32(b, 1)) }
   if ka == JV_ELEM {
@@ -488,14 +512,44 @@ fn jv_eq_strict(a: Int, b: Int) -> Int {
   return if a == b { 1 } else { 0 }
 }
 
+// mode: 0=StrictEqual (===), 1=SameValue (Object.is), 2=SameValueZero (Map/Set/includes)
+//@needs heap
+fn jv_eq_mode(a: Int, b: Int, mode: Int) -> Int {
+  let ka = r4_get32(a, 0)
+  let kb = r4_get32(b, 0)
+  if ka != kb { return 0 }
+  if ka == JV_NUM {
+    if r4_get32(a, 3) == 0 && r4_get32(b, 3) == 0 {
+      return if r4_get32(a, 1) == r4_get32(b, 1) { 1 } else { 0 }
+    }
+    return folio_f64_cmp(r4_get32(a, 2), r4_get32(a, 3), r4_get32(a, 1),
+                         r4_get32(b, 2), r4_get32(b, 3), r4_get32(b, 1), mode)
+  }
+  return jv_eq_strict(a, b)
+}
+
 //@needs heap
 fn jv_eq_loose(a: Int, b: Int) -> Int {
   let ka = r4_get32(a, 0)
   let kb = r4_get32(b, 0)
   if ka == kb { return jv_eq_strict(a, b) }
   if (ka == JV_NULL && kb == JV_UNDEF) || (ka == JV_UNDEF && kb == JV_NULL) { return 1 }
-  if ka == JV_NUM && kb == JV_STR { return if r4_get32(a, 1) == s_parse_i32_prefix(r4_get32(b, 1), -999999) { 1 } else { 0 } }
-  if ka == JV_STR && kb == JV_NUM { return if s_parse_i32_prefix(r4_get32(a, 1), -999999) == r4_get32(b, 1) { 1 } else { 0 } }
+  if ka == JV_NUM && kb == JV_STR {
+    return folio_f64_eq_str(r4_get32(a, 2), r4_get32(a, 3), r4_get32(a, 1), r4_get32(b, 1))
+  }
+  if ka == JV_STR && kb == JV_NUM {
+    return folio_f64_eq_str(r4_get32(b, 2), r4_get32(b, 3), r4_get32(b, 1), r4_get32(a, 1))
+  }
+  if ka == JV_NUM && kb == JV_BOOL {
+    let bv = if r4_get32(b, 1) != 0 { 1 } else { 0 }
+    if r4_get32(a, 3) == 0 { return if r4_get32(a, 1) == bv { 1 } else { 0 } }
+    return folio_f64_cmp(r4_get32(a, 2), 1, r4_get32(a, 1), 0, 0, bv, 0)
+  }
+  if ka == JV_BOOL && kb == JV_NUM {
+    let av = if r4_get32(a, 1) != 0 { 1 } else { 0 }
+    if r4_get32(b, 3) == 0 { return if r4_get32(b, 1) == av { 1 } else { 0 } }
+    return folio_f64_cmp(r4_get32(b, 2), 1, r4_get32(b, 1), 0, 0, av, 0)
+  }
   return 0
 }
 
@@ -510,8 +564,11 @@ fn jv_write_json(b: Int, v: Int, depth: Int) -> Int {
     return 0
   }
   if k == JV_NUM {
-    let raw = r4_get32(v, 2)
-    if raw > 0 { buf_push_str(b, raw) } else { buf_push_i32(b, r4_get32(v, 1)) }
+    if r4_get32(v, 3) != 0 {
+      bp_owned(b, folio_f64_to_str(r4_get32(v, 2), 1, r4_get32(v, 1), 1))
+    } else {
+      buf_push_i32(b, r4_get32(v, 1))
+    }
     return 0
   }
   if k == JV_STR {
@@ -562,8 +619,7 @@ fn jv_from_json(vm: Int, node: Int) -> Int {
   if k == JR_BOOL { return jv_bool(vm, r4_get32(node, 1)) }
   if k == JR_NUM {
     if r4_get32(node, 3) != 0 { return jv_num(vm, r4_get32(node, 2)) }
-    let raw = r4_get32(node, 1)
-    return jv_num_raw(vm, s_parse_i32_prefix(raw, 0), raw)
+    return jv_num_parse(vm, r4_get32(node, 1), 0)
   }
   if k == JR_STR { return jv_str_copy(vm, r4_get32(node, 1)) }
   if k == JR_ARR {
@@ -691,12 +747,31 @@ fn js_lex(src: Int) -> Int {
       if i < n { i = i + 1; col = col + 1 }
       js_push_tok(toks, if q == 96 { TK_TPL } else { TK_STR }, buf_to_str(b), sl, sc)
       buf_free(b)
-    } else if c >= 48 && c <= 57 {
+    } else if (c >= 48 && c <= 57) || (c == 46 && i + 1 < n && r4_get8(src, i + 1) >= 48 && r4_get8(src, i + 1) <= 57) {
       let s = i; let sl = line; let sc = col
-      while i < n && r4_get8(src, i) >= 48 && r4_get8(src, i) <= 57 { i = i + 1; col = col + 1 }
-      if i < n && r4_get8(src, i) == 46 {
-        i = i + 1; col = col + 1
+      if c == 48 && i + 1 < n && (r4_get8(src, i + 1) == 120 || r4_get8(src, i + 1) == 88) {
+        i = i + 2; col = col + 2
+        while i < n {
+          let hc = r4_get8(src, i)
+          if (hc >= 48 && hc <= 57) || (hc >= 65 && hc <= 70) || (hc >= 97 && hc <= 102) {
+            i = i + 1; col = col + 1
+          } else { break }
+        }
+      } else {
         while i < n && r4_get8(src, i) >= 48 && r4_get8(src, i) <= 57 { i = i + 1; col = col + 1 }
+        if i < n && r4_get8(src, i) == 46 {
+          i = i + 1; col = col + 1
+          while i < n && r4_get8(src, i) >= 48 && r4_get8(src, i) <= 57 { i = i + 1; col = col + 1 }
+        }
+        if i < n && (r4_get8(src, i) == 101 || r4_get8(src, i) == 69) {
+          let mut ei = i + 1
+          if ei < n && (r4_get8(src, ei) == 43 || r4_get8(src, ei) == 45) { ei = ei + 1 }
+          if ei < n && r4_get8(src, ei) >= 48 && r4_get8(src, ei) <= 57 {
+            while ei < n && r4_get8(src, ei) >= 48 && r4_get8(src, ei) <= 57 { ei = ei + 1 }
+            col = col + (ei - i)
+            i = ei
+          }
+        }
       }
       js_push_tok(toks, TK_NUM, s_slice(src, s, i), sl, sc)
     } else if s_is_ident_start(c) != 0 {
@@ -905,9 +980,21 @@ fn jp_parse_primary(p: Int) -> Int {
   if tk == TK_NUM {
     jp_adv(p)
     let raw = r4_get32(t, 1)
-    let is_flt = if s_find_byte_from(raw, 0, 46) >= 0 { 1 } else { 0 }
-    let n = jp_node(p, AK_LIT, 3, s_parse_i32_prefix(raw, 0), is_flt)
-    if is_flt != 0 { r4_set32(n, 5, s_clone(raw)) }
+    let rl = r4_len(raw)
+    let mut is_fast_i32 = if rl > 0 && rl <= 9 { 1 } else { 0 }
+    if is_fast_i32 != 0 {
+      let mut di = 0
+      while di < rl {
+        let dc = r4_get8(raw, di)
+        if dc < 48 || dc > 57 { is_fast_i32 = 0; break }
+        di = di + 1
+      }
+    }
+    if is_fast_i32 != 0 {
+      return jp_node(p, AK_LIT, 3, s_parse_i32_prefix(raw, 0), 0)
+    }
+    let n = jp_node(p, AK_LIT, 3, 0, 1)
+    r4_set32(n, 5, s_clone(raw))
     return n
   }
   if tk == TK_STR {
@@ -1720,6 +1807,24 @@ const BI_CL_TOGGLE: Int = 141
 const BI_CL_CONTAINS: Int = 142
 const BI_EL_INSERT_BEFORE: Int = 143
 const BI_EL_CLONE: Int = 144
+const BI_NUM_TOFIXED: Int = 145
+const BI_NUM_TOSTR: Int = 146
+const BI_NUM_VALUEOF: Int = 147
+const BI_NUM_ISNAN: Int = 148
+const BI_NUM_ISFINITE: Int = 149
+const BI_NUM_ISINT: Int = 150
+const BI_IS_NAN: Int = 151
+const BI_IS_FINITE: Int = 152
+const BI_PARSE_FLOAT: Int = 153
+const BI_PARSE_INT: Int = 154
+const BI_MATH_TRUNC: Int = 155
+const BI_MATH_SIN: Int = 156
+const BI_MATH_COS: Int = 157
+const BI_MATH_TAN: Int = 158
+const BI_MATH_EXP: Int = 159
+const BI_MATH_LOG: Int = 160
+const BI_MATH_SIGN: Int = 161
+const BI_OBJ_IS: Int = 162
 
 //@needs heap
 fn jv_builtin(vm: Int, bi_id: Int, extra: Int) -> Int {
@@ -1732,9 +1837,9 @@ fn jv_builtin(vm: Int, bi_id: Int, extra: Int) -> Int {
 
 //@needs heap
 fn js_new(doc: Int, net: Int) -> Int {
-  let vm = r4_alloc(132)
+  let vm = r4_alloc(136)
   let mut i = 0
-  while i < 33 { r4_set32(vm, i, 0); i = i + 1 }
+  while i < 34 { r4_set32(vm, i, 0); i = i + 1 }
   r4_set32(vm, 0, doc)
   r4_set32(vm, 1, net)
   r4_set32(vm, 2, vec_new())
@@ -1791,6 +1896,12 @@ fn js_new(doc: Int, net: Int) -> Int {
   let g20 = "clearInterval"; js_env_def(vm, ge, g20, jv_builtin(vm, BI_CLEAR_TIMER, 0)); r4_free(g20)
   let g21 = "fetch"; js_env_def(vm, ge, g21, jv_builtin(vm, BI_FETCH, 0)); r4_free(g21)
   let g22 = "atob"; js_env_def(vm, ge, g22, jv_builtin(vm, BI_ATOB, 0)); r4_free(g22)
+  let g23 = "NaN"; js_env_def(vm, ge, g23, jv_num_const(vm, F64_C_NAN)); r4_free(g23)
+  let g24 = "Infinity"; js_env_def(vm, ge, g24, jv_num_const(vm, F64_C_INF)); r4_free(g24)
+  let g25 = "isNaN"; js_env_def(vm, ge, g25, jv_builtin(vm, BI_IS_NAN, 0)); r4_free(g25)
+  let g26 = "isFinite"; js_env_def(vm, ge, g26, jv_builtin(vm, BI_IS_FINITE, 0)); r4_free(g26)
+  let g27 = "parseFloat"; js_env_def(vm, ge, g27, jv_builtin(vm, BI_PARSE_FLOAT, 0)); r4_free(g27)
+  let g28 = "parseInt"; js_env_def(vm, ge, g28, jv_builtin(vm, BI_PARSE_INT, 0)); r4_free(g28)
   return vm
 }
 
@@ -1803,7 +1914,6 @@ fn js_free(vm: Int) -> Int {
     let v = vec_get(jvs, i)
     let k = r4_get32(v, 0)
     if k == JV_STR { r4_free(r4_get32(v, 1)) }
-    else if k == JV_NUM && r4_get32(v, 2) > 0 { r4_free(r4_get32(v, 2)) }
     else if k == JV_ARR || k == JV_SET { vec_free(r4_get32(v, 1)) }
     else if k == JV_MAP {
       vec_free(r4_get32(v, 1)); vec_free(r4_get32(v, 2))
@@ -1858,6 +1968,7 @@ fn js_free(vm: Int) -> Int {
 
   let em = r4_get32(vm, 9); if em > 0 { r4_free(em) }
   let pn = r4_get32(vm, 31); if pn > 0 { r4_free(pn) }
+  let fp = r4_get32(vm, 33); if fp > 0 { folio_f64_pool_free(fp) }
   return r4_free(vm)
 }
 
@@ -2087,6 +2198,28 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
     }
     return jv_undef(vm)
   }
+  if k == JV_NUM {
+    if s_eq_lit(prop, "toFixed") != 0 { return jv_builtin(vm, BI_NUM_TOFIXED, obj) }
+    if s_eq_lit(prop, "toString") != 0 { return jv_builtin(vm, BI_NUM_TOSTR, obj) }
+    if s_eq_lit(prop, "valueOf") != 0 { return jv_builtin(vm, BI_NUM_VALUEOF, obj) }
+    return jv_undef(vm)
+  }
+  if k == JV_FN && r4_get32(obj, 4) == BI_NUM_FN {
+    if s_eq_lit(prop, "NaN") != 0 { return jv_num_const(vm, F64_C_NAN) }
+    if s_eq_lit(prop, "POSITIVE_INFINITY") != 0 { return jv_num_const(vm, F64_C_INF) }
+    if s_eq_lit(prop, "NEGATIVE_INFINITY") != 0 { return jv_num_const(vm, F64_C_NINF) }
+    if s_eq_lit(prop, "MAX_VALUE") != 0 { return jv_num_const(vm, F64_C_MAX_VAL) }
+    if s_eq_lit(prop, "MIN_VALUE") != 0 { return jv_num_const(vm, F64_C_MIN_VAL) }
+    if s_eq_lit(prop, "EPSILON") != 0 { return jv_num_const(vm, F64_C_EPSILON) }
+    if s_eq_lit(prop, "MAX_SAFE_INTEGER") != 0 { return jv_num_const(vm, F64_C_MAX_SAFE) }
+    if s_eq_lit(prop, "MIN_SAFE_INTEGER") != 0 { return jv_num_const(vm, F64_C_MIN_SAFE) }
+    if s_eq_lit(prop, "isNaN") != 0 { return jv_builtin(vm, BI_NUM_ISNAN, 0) }
+    if s_eq_lit(prop, "isFinite") != 0 { return jv_builtin(vm, BI_NUM_ISFINITE, 0) }
+    if s_eq_lit(prop, "isInteger") != 0 { return jv_builtin(vm, BI_NUM_ISINT, 0) }
+    if s_eq_lit(prop, "parseFloat") != 0 { return jv_builtin(vm, BI_PARSE_FLOAT, 0) }
+    if s_eq_lit(prop, "parseInt") != 0 { return jv_builtin(vm, BI_PARSE_INT, 0) }
+    return jv_undef(vm)
+  }
   if k == JV_STR {
     let s = r4_get32(obj, 1)
     if s_eq_lit(prop, "length") != 0 { return jv_num(vm, r4_len(s)) }
@@ -2259,23 +2392,33 @@ fn js_get_prop(vm: Int, obj: Int, prop: Int) -> Int {
       if s_eq_lit(prop, "entries") != 0 { return jv_builtin(vm, BI_OBJ_ENTRIES, 0) }
       if s_eq_lit(prop, "fromEntries") != 0 { return jv_builtin(vm, BI_OBJ_FROM_ENTRIES, 0) }
       if s_eq_lit(prop, "assign") != 0 { return jv_builtin(vm, BI_OBJ_ASSIGN, 0) }
+      if s_eq_lit(prop, "is") != 0 { return jv_builtin(vm, BI_OBJ_IS, 0) }
       return jv_undef(vm)
     }
     if sk == SP_MATH {
-      if s_eq_lit(prop, "PI") != 0 {
-        let pi_s = "3.141592653589793"
-        let pv = jv_num_raw(vm, 3, pi_s)
-        r4_free(pi_s)
-        return pv
-      }
+      if s_eq_lit(prop, "PI") != 0 { return jv_num_const(vm, F64_C_PI) }
+      if s_eq_lit(prop, "E") != 0 { return jv_num_const(vm, F64_C_E) }
+      if s_eq_lit(prop, "LN2") != 0 { return jv_num_const(vm, F64_C_LN2) }
+      if s_eq_lit(prop, "LN10") != 0 { return jv_num_const(vm, F64_C_LN10) }
+      if s_eq_lit(prop, "LOG2E") != 0 { return jv_num_const(vm, F64_C_LOG2E) }
+      if s_eq_lit(prop, "LOG10E") != 0 { return jv_num_const(vm, F64_C_LOG10E) }
+      if s_eq_lit(prop, "SQRT2") != 0 { return jv_num_const(vm, F64_C_SQRT2) }
+      if s_eq_lit(prop, "SQRT1_2") != 0 { return jv_num_const(vm, F64_C_SQRT1_2) }
       if s_eq_lit(prop, "floor") != 0 { return jv_builtin(vm, BI_MATH_FLOOR, 0) }
       if s_eq_lit(prop, "ceil") != 0 { return jv_builtin(vm, BI_MATH_CEIL, 0) }
       if s_eq_lit(prop, "round") != 0 { return jv_builtin(vm, BI_MATH_ROUND, 0) }
+      if s_eq_lit(prop, "trunc") != 0 { return jv_builtin(vm, BI_MATH_TRUNC, 0) }
       if s_eq_lit(prop, "abs") != 0 { return jv_builtin(vm, BI_MATH_ABS, 0) }
       if s_eq_lit(prop, "min") != 0 { return jv_builtin(vm, BI_MATH_MIN, 0) }
       if s_eq_lit(prop, "max") != 0 { return jv_builtin(vm, BI_MATH_MAX, 0) }
       if s_eq_lit(prop, "sqrt") != 0 { return jv_builtin(vm, BI_MATH_SQRT, 0) }
       if s_eq_lit(prop, "pow") != 0 { return jv_builtin(vm, BI_MATH_POW, 0) }
+      if s_eq_lit(prop, "sin") != 0 { return jv_builtin(vm, BI_MATH_SIN, 0) }
+      if s_eq_lit(prop, "cos") != 0 { return jv_builtin(vm, BI_MATH_COS, 0) }
+      if s_eq_lit(prop, "tan") != 0 { return jv_builtin(vm, BI_MATH_TAN, 0) }
+      if s_eq_lit(prop, "exp") != 0 { return jv_builtin(vm, BI_MATH_EXP, 0) }
+      if s_eq_lit(prop, "log") != 0 { return jv_builtin(vm, BI_MATH_LOG, 0) }
+      if s_eq_lit(prop, "sign") != 0 { return jv_builtin(vm, BI_MATH_SIGN, 0) }
       return jv_undef(vm)
     }
     if sk == SP_PROMISE {
@@ -2682,7 +2825,62 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     return arr
   }
   if bi_id == BI_STR_FN { return jv_str(vm, jv_to_str(a0)) }
-  if bi_id == BI_NUM_FN { return jv_num(vm, jv_to_i32(a0)) }
+  if bi_id == BI_NUM_FN {
+    if n_args <= 0 { return jv_num(vm, 0) }
+    return jv_to_num(vm, a0)
+  }
+  if bi_id == BI_NUM_TOFIXED {
+    let digits = if n_args > 0 && r4_get32(a0, 0) != JV_UNDEF { jv_to_i32(a0) } else { 0 }
+    if digits < 0 || digits > 100 { return js_set_err_lit(vm, "toFixed() digits argument must be between 0 and 100") }
+    return jv_str(vm, folio_f64_to_fixed(r4_get32(extra, 2), r4_get32(extra, 3), r4_get32(extra, 1), digits))
+  }
+  if bi_id == BI_NUM_TOSTR {
+    let radix = if n_args > 0 && r4_get32(a0, 0) != JV_UNDEF { jv_to_i32(a0) } else { 10 }
+    if radix < 2 || radix > 36 { return js_set_err_lit(vm, "toString() radix argument must be between 2 and 36") }
+    if radix == 10 { return jv_str(vm, jv_to_str(extra)) }
+    return jv_str(vm, folio_f64_to_str(r4_get32(extra, 2), r4_get32(extra, 3), r4_get32(extra, 1), radix))
+  }
+  if bi_id == BI_NUM_VALUEOF { return extra }
+  if bi_id == BI_NUM_ISNAN {
+    if n_args <= 0 || r4_get32(a0, 0) != JV_NUM || r4_get32(a0, 3) == 0 { return jv_bool(vm, 0) }
+    return jv_bool(vm, folio_f64_pred(r4_get32(a0, 2), 1, r4_get32(a0, 1), 1))
+  }
+  if bi_id == BI_NUM_ISFINITE {
+    if n_args <= 0 || r4_get32(a0, 0) != JV_NUM { return jv_bool(vm, 0) }
+    if r4_get32(a0, 3) == 0 { return jv_bool(vm, 1) }
+    return jv_bool(vm, folio_f64_pred(r4_get32(a0, 2), 1, r4_get32(a0, 1), 2))
+  }
+  if bi_id == BI_NUM_ISINT {
+    if n_args <= 0 || r4_get32(a0, 0) != JV_NUM { return jv_bool(vm, 0) }
+    if r4_get32(a0, 3) == 0 { return jv_bool(vm, 1) }
+    return jv_bool(vm, folio_f64_pred(r4_get32(a0, 2), 1, r4_get32(a0, 1), 3))
+  }
+  if bi_id == BI_IS_NAN {
+    let nv = jv_to_num(vm, a0)
+    if r4_get32(nv, 3) == 0 { return jv_bool(vm, 0) }
+    return jv_bool(vm, folio_f64_pred(r4_get32(nv, 2), 1, r4_get32(nv, 1), 1))
+  }
+  if bi_id == BI_IS_FINITE {
+    let nv = jv_to_num(vm, a0)
+    if r4_get32(nv, 3) == 0 { return jv_bool(vm, 1) }
+    return jv_bool(vm, folio_f64_pred(r4_get32(nv, 2), 1, r4_get32(nv, 1), 2))
+  }
+  if bi_id == BI_PARSE_FLOAT {
+    let s = jv_to_str(a0)
+    let res = jv_num_parse(vm, s, 2)
+    r4_free(s)
+    return res
+  }
+  if bi_id == BI_PARSE_INT {
+    let s = jv_to_str(a0)
+    let radix = if n_args > 1 && r4_get32(a1, 0) != JV_UNDEF { jv_to_i32(a1) } else { 0 }
+    let slot = folio_f64_parse_int(js_f64_pool(vm), s, radix)
+    r4_free(s)
+    return jv_num_f64(vm, slot)
+  }
+  if bi_id == BI_OBJ_IS {
+    return jv_bool(vm, jv_eq_mode(a0, a1, 1))
+  }
   if bi_id == BI_BOOL_FN { return jv_bool(vm, jv_is_truthy(a0)) }
   if bi_id == BI_SET_TIMEOUT || bi_id == BI_SET_INTERVAL {
     if r4_get32(a0, 0) == JV_FN {
@@ -2886,8 +3084,9 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let mut i = if n_args > 1 { jv_to_i32(a1) } else { 0 }
     if i < 0 { i = u_max(0, vec_len(src) + i) }
     let mut found = -1
+    let cmp_mode = if bi_id == BI_ARR_INCLUDES { 2 } else { 0 }
     while i < vec_len(src) {
-      if jv_eq_strict(vec_get(src, i), a0) != 0 { found = i; break }
+      if jv_eq_mode(vec_get(src, i), a0, cmp_mode) != 0 { found = i; break }
       i = i + 1
     }
     if bi_id == BI_ARR_INCLUDES { return jv_bool(vm, if found >= 0 { 1 } else { 0 }) }
@@ -3154,79 +3353,56 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let out = buf_to_str(b); buf_free(b)
     return jv_str(vm, out)
   }
-  if bi_id == BI_MATH_FLOOR || bi_id == BI_MATH_CEIL || bi_id == BI_MATH_ROUND {
-    if n_args <= 0 { return jv_num(vm, 0) }
-    let raw = if r4_get32(a0, 0) == JV_NUM && r4_get32(a0, 2) > 0 { s_clone(r4_get32(a0, 2)) } else { jv_to_str(a0) }
-    let dot = s_find_byte_from(raw, 0, 46)
-    let mut res_n = jv_to_i32(a0)
-    if dot >= 0 {
-      let neg = if r4_len(raw) > 0 && r4_get8(raw, 0) == 45 { 1 } else { 0 }
-      let ip = s_parse_i32_prefix(raw, 0)
-      let frac = s_slice(raw, dot + 1, r4_len(raw))
-      let mut has_nz = 0
-      let mut fi = 0
-      while fi < r4_len(frac) {
-        if r4_get8(frac, fi) >= 49 && r4_get8(frac, fi) <= 57 { has_nz = 1; break }
-        fi = fi + 1
-      }
-      let first_d = if r4_len(frac) > 0 && r4_get8(frac, 0) >= 48 && r4_get8(frac, 0) <= 57 { r4_get8(frac, 0) - 48 } else { 0 }
-      r4_free(frac)
-      if bi_id == BI_MATH_FLOOR {
-        res_n = if neg != 0 && has_nz != 0 { ip - 1 } else { ip }
-      } else if bi_id == BI_MATH_CEIL {
-        res_n = if neg == 0 && has_nz != 0 { ip + 1 } else { ip }
-      } else {
-        if first_d >= 5 { res_n = if neg != 0 { ip - 1 } else { ip + 1 } }
-        else { res_n = ip }
-      }
-    }
-    r4_free(raw)
-    return jv_num(vm, res_n)
-  }
-  if bi_id == BI_MATH_ABS {
-    return jv_num(vm, u_abs(jv_to_i32(a0)))
+  if bi_id == BI_MATH_FLOOR || bi_id == BI_MATH_CEIL || bi_id == BI_MATH_ROUND || bi_id == BI_MATH_TRUNC ||
+     bi_id == BI_MATH_ABS || bi_id == BI_MATH_SQRT || bi_id == BI_MATH_SIN || bi_id == BI_MATH_COS ||
+     bi_id == BI_MATH_TAN || bi_id == BI_MATH_EXP || bi_id == BI_MATH_LOG || bi_id == BI_MATH_SIGN {
+    if n_args <= 0 { return jv_num_const(vm, F64_C_NAN) }
+    let nv = jv_to_num(vm, a0)
+    let op = if bi_id == BI_MATH_ABS { 1 }
+      else if bi_id == BI_MATH_FLOOR { 2 }
+      else if bi_id == BI_MATH_CEIL { 3 }
+      else if bi_id == BI_MATH_ROUND { 4 }
+      else if bi_id == BI_MATH_TRUNC { 5 }
+      else if bi_id == BI_MATH_SQRT { 6 }
+      else if bi_id == BI_MATH_SIN { 7 }
+      else if bi_id == BI_MATH_COS { 8 }
+      else if bi_id == BI_MATH_TAN { 9 }
+      else if bi_id == BI_MATH_EXP { 10 }
+      else if bi_id == BI_MATH_LOG { 11 }
+      else { 12 }
+    return jv_num_f64(vm, folio_f64_unary(js_f64_pool(vm), op, r4_get32(nv, 2), r4_get32(nv, 3), r4_get32(nv, 1)))
   }
   if bi_id == BI_MATH_MIN || bi_id == BI_MATH_MAX {
-    if n_args <= 0 { return jv_num(vm, 0) }
-    let mut best = jv_to_i32(a0)
+    if n_args <= 0 {
+      return jv_num_const(vm, if bi_id == BI_MATH_MIN { F64_C_INF } else { F64_C_NINF })
+    }
+    let op = if bi_id == BI_MATH_MIN { 6 } else { 7 }
+    let mut best = jv_to_num(vm, a0)
     let mut i = 1
     while i < n_args {
-      let v = jv_to_i32(vec_get(args, i))
-      if bi_id == BI_MATH_MIN { if v < best { best = v } }
-      else { if v > best { best = v } }
+      let cur = jv_to_num(vm, vec_get(args, i))
+      let slot = folio_f64_bin(js_f64_pool(vm), op,
+                               r4_get32(best, 2), r4_get32(best, 3), r4_get32(best, 1),
+                               r4_get32(cur, 2), r4_get32(cur, 3), r4_get32(cur, 1))
+      best = jv_num_f64(vm, slot)
       i = i + 1
     }
-    return jv_num(vm, best)
-  }
-  if bi_id == BI_MATH_SQRT {
-    let x = jv_to_i32(a0)
-    if x <= 0 { return jv_num(vm, 0) }
-    let mut r = 1
-    while r <= x / r {
-      let nxt = r + 1
-      if nxt > x / nxt { break }
-      r = nxt
-    }
-    return jv_num(vm, r)
+    return best
   }
   if bi_id == BI_MATH_POW {
-    let mut base = jv_to_i32(a0)
-    let mut exp = jv_to_i32(a1)
-    if exp < 0 { return jv_num(vm, 0) }
-    let mut acc = 1
-    while exp > 0 {
-      if (exp & 1) != 0 { acc = js_safe_mul(acc, base) }
-      base = js_safe_mul(base, base)
-      exp = shr(exp, 1)
-    }
-    return jv_num(vm, acc)
+    let bv = jv_to_num(vm, a0)
+    let ev = jv_to_num(vm, a1)
+    let slot = folio_f64_bin(js_f64_pool(vm), 5,
+                             r4_get32(bv, 2), r4_get32(bv, 3), r4_get32(bv, 1),
+                             r4_get32(ev, 2), r4_get32(ev, 3), r4_get32(ev, 1))
+    return jv_num_f64(vm, slot)
   }
   if bi_id == BI_MAP_GET || bi_id == BI_MAP_HAS {
     let ks = r4_get32(extra, 1)
     let vs = r4_get32(extra, 2)
     let mut i = 0
     while i < vec_len(ks) {
-      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+      if jv_eq_mode(vec_get(ks, i), a0, 2) != 0 {
         return if bi_id == BI_MAP_HAS { jv_bool(vm, 1) } else { vec_get(vs, i) }
       }
       i = i + 1
@@ -3238,7 +3414,7 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let vs = r4_get32(extra, 2)
     let mut i = 0
     while i < vec_len(ks) {
-      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+      if jv_eq_mode(vec_get(ks, i), a0, 2) != 0 {
         vec_set(vs, i, a1)
         return extra
       }
@@ -3254,7 +3430,7 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let n = vec_len(ks)
     let mut i = 0
     while i < n {
-      if jv_eq_strict(vec_get(ks, i), a0) != 0 {
+      if jv_eq_mode(vec_get(ks, i), a0, 2) != 0 {
         let mut j = i
         while j + 1 < n {
           vec_set(ks, j, vec_get(ks, j + 1))
@@ -3277,7 +3453,7 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let items = r4_get32(extra, 1)
     let mut i = 0
     while i < vec_len(items) {
-      if jv_eq_strict(vec_get(items, i), a0) != 0 { return extra }
+      if jv_eq_mode(vec_get(items, i), a0, 2) != 0 { return extra }
       i = i + 1
     }
     vec_push(items, a0)
@@ -3287,7 +3463,7 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let items = r4_get32(extra, 1)
     let mut i = 0
     while i < vec_len(items) {
-      if jv_eq_strict(vec_get(items, i), a0) != 0 { return jv_bool(vm, 1) }
+      if jv_eq_mode(vec_get(items, i), a0, 2) != 0 { return jv_bool(vm, 1) }
       i = i + 1
     }
     return jv_bool(vm, 0)
@@ -3297,7 +3473,7 @@ fn js_call_builtin(vm: Int, bi_id: Int, extra: Int, args: Int) -> Int {
     let n = vec_len(items)
     let mut i = 0
     while i < n {
-      if jv_eq_strict(vec_get(items, i), a0) != 0 {
+      if jv_eq_mode(vec_get(items, i), a0, 2) != 0 {
         let mut j = i
         while j + 1 < n { vec_set(items, j, vec_get(items, j + 1)); j = j + 1 }
         r4_set32(items, 1, n - 1)
@@ -3823,18 +3999,48 @@ fn js_eval_bin(vm: Int, op: Int, lv: Int, rv: Int) -> Int {
       let c = s_cat_free_both(a, b)
       return jv_str(vm, c)
     }
-    return jv_num(vm, js_safe_add(jv_to_i32(lv), jv_to_i32(rv)))
+    let ln = jv_to_num(vm, lv)
+    let rn = jv_to_num(vm, rv)
+    if r4_get32(ln, 3) == 0 && r4_get32(rn, 3) == 0 {
+      let a = r4_get32(ln, 1); let b = r4_get32(rn, 1)
+      if a >= -1000000000 && a <= 1000000000 && b >= -1000000000 && b <= 1000000000 {
+        return jv_num(vm, a + b)
+      }
+    }
+    return jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 0,
+                                        r4_get32(ln, 2), r4_get32(ln, 3), r4_get32(ln, 1),
+                                        r4_get32(rn, 2), r4_get32(rn, 3), r4_get32(rn, 1)))
   }
-  let a = jv_to_i32(lv)
-  let b = jv_to_i32(rv)
-  if s_eq_lit(op, "-") != 0 { return jv_num(vm, js_safe_sub(a, b)) }
-  if s_eq_lit(op, "*") != 0 { return jv_num(vm, js_safe_mul(a, b)) }
-  if s_eq_lit(op, "/") != 0 { return jv_num(vm, js_safe_div(a, b)) }
-  if s_eq_lit(op, "%") != 0 { return jv_num(vm, js_safe_mod(a, b)) }
-  if s_eq_lit(op, "<") != 0 { return jv_bool(vm, if a < b { 1 } else { 0 }) }
-  if s_eq_lit(op, "<=") != 0 { return jv_bool(vm, if a <= b { 1 } else { 0 }) }
-  if s_eq_lit(op, ">") != 0 { return jv_bool(vm, if a > b { 1 } else { 0 }) }
-  if s_eq_lit(op, ">=") != 0 { return jv_bool(vm, if a >= b { 1 } else { 0 }) }
+  let ln = jv_to_num(vm, lv)
+  let rn = jv_to_num(vm, rv)
+  let lt = r4_get32(ln, 3)
+  let rt = r4_get32(rn, 3)
+  let la = r4_get32(ln, 1)
+  let rb = r4_get32(rn, 1)
+  if lt == 0 && rt == 0 {
+    if s_eq_lit(op, "-") != 0 && la >= -1000000000 && la <= 1000000000 && rb >= -1000000000 && rb <= 1000000000 {
+      return jv_num(vm, la - rb)
+    }
+    if s_eq_lit(op, "*") != 0 && la >= -46340 && la <= 46340 && rb >= -46340 && rb <= 46340 {
+      if !(la == 0 && rb < 0) && !(rb == 0 && la < 0) {
+        return jv_num(vm, la * rb)
+      }
+    }
+    if s_eq_lit(op, "<") != 0 { return jv_bool(vm, if la < rb { 1 } else { 0 }) }
+    if s_eq_lit(op, "<=") != 0 { return jv_bool(vm, if la <= rb { 1 } else { 0 }) }
+    if s_eq_lit(op, ">") != 0 { return jv_bool(vm, if la > rb { 1 } else { 0 }) }
+    if s_eq_lit(op, ">=") != 0 { return jv_bool(vm, if la >= rb { 1 } else { 0 }) }
+  }
+  let lp = r4_get32(ln, 2)
+  let rp = r4_get32(rn, 2)
+  if s_eq_lit(op, "-") != 0 { return jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 1, lp, lt, la, rp, rt, rb)) }
+  if s_eq_lit(op, "*") != 0 { return jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 2, lp, lt, la, rp, rt, rb)) }
+  if s_eq_lit(op, "/") != 0 { return jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 3, lp, lt, la, rp, rt, rb)) }
+  if s_eq_lit(op, "%") != 0 { return jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 4, lp, lt, la, rp, rt, rb)) }
+  if s_eq_lit(op, "<") != 0 { return jv_bool(vm, folio_f64_cmp(lp, lt, la, rp, rt, rb, 3)) }
+  if s_eq_lit(op, "<=") != 0 { return jv_bool(vm, folio_f64_cmp(lp, lt, la, rp, rt, rb, 4)) }
+  if s_eq_lit(op, ">") != 0 { return jv_bool(vm, folio_f64_cmp(lp, lt, la, rp, rt, rb, 5)) }
+  if s_eq_lit(op, ">=") != 0 { return jv_bool(vm, folio_f64_cmp(lp, lt, la, rp, rt, rb, 6)) }
   return jv_undef(vm)
 }
 
@@ -3926,7 +4132,7 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
     if lk == 1 { return jv_null(vm) }
     if lk == 2 { return jv_bool(vm, r4_get32(n, 2)) }
     if lk == 3 {
-      if r4_get32(n, 3) != 0 { return jv_num_raw(vm, r4_get32(n, 2), r4_get32(n, 5)) }
+      if r4_get32(n, 3) != 0 { return jv_num_parse(vm, r4_get32(n, 5), 0) }
       return jv_num(vm, r4_get32(n, 2))
     }
     return jv_str_copy(vm, r4_get32(n, 5))
@@ -4042,7 +4248,7 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
               let mut dup = -1
               let mut mj = 0
               while mj < vec_len(ks) {
-                if jv_eq_strict(vec_get(ks, mj), mk) != 0 { dup = mj; break }
+                if jv_eq_mode(vec_get(ks, mj), mk, 2) != 0 { dup = mj; break }
                 mj = mj + 1
               }
               if dup >= 0 { vec_set(vs, dup, mv) } else { vec_push(ks, mk); vec_push(vs, mv) }
@@ -4062,7 +4268,7 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
             let mut found = 0
             let mut sj = 0
             while sj < vec_len(items) {
-              if jv_eq_strict(vec_get(items, sj), it) != 0 { found = 1; break }
+              if jv_eq_mode(vec_get(items, sj), it, 2) != 0 { found = 1; break }
               sj = sj + 1
             }
             if found == 0 { vec_push(items, it) }
@@ -4114,8 +4320,15 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
     let op = r4_get32(n, 5)
     let v = js_eval_node(vm, r4_get32(n, 1), env)
     if s_eq_lit(op, "!") != 0 { return jv_bool(vm, if jv_is_truthy(v) == 0 { 1 } else { 0 }) }
-    if s_eq_lit(op, "-") != 0 { return jv_num(vm, js_safe_sub(0, jv_to_i32(v))) }
-    if s_eq_lit(op, "+") != 0 { return jv_num(vm, jv_to_i32(v)) }
+    if s_eq_lit(op, "-") != 0 {
+      let nv = jv_to_num(vm, v)
+      if r4_get32(nv, 3) == 0 {
+        let x = r4_get32(nv, 1)
+        if x != 0 && x != (-2147483647 - 1) { return jv_num(vm, 0 - x) }
+      }
+      return jv_num_f64(vm, folio_f64_unary(js_f64_pool(vm), 0, r4_get32(nv, 2), r4_get32(nv, 3), r4_get32(nv, 1)))
+    }
+    if s_eq_lit(op, "+") != 0 { return jv_to_num(vm, v) }
     if s_eq_lit(op, "void") != 0 { return jv_undef(vm) }
     if s_eq_lit(op, "typeof") != 0 {
       let vk = r4_get32(v, 0)
@@ -4133,11 +4346,17 @@ fn js_eval_node(vm: Int, n: Int, env: Int) -> Int {
     let delta = r4_get32(n, 2)
     let is_pre = r4_get32(n, 3)
     let cur = js_eval_node(vm, lhs, env)
-    let cv = jv_to_i32(cur)
-    let nv = jv_num(vm, js_safe_add(cv, delta))
+    let cv = jv_to_num(vm, cur)
+    let nv = if r4_get32(cv, 3) == 0 && r4_get32(cv, 1) > -2147483647 && r4_get32(cv, 1) < 2147483647 {
+      jv_num(vm, r4_get32(cv, 1) + delta)
+    } else {
+      jv_num_f64(vm, folio_f64_bin(js_f64_pool(vm), 0,
+                                   r4_get32(cv, 2), r4_get32(cv, 3), r4_get32(cv, 1),
+                                   0, 0, delta))
+    }
     js_eval_lhs_write(vm, lhs, env, nv)
     if is_pre != 0 { return nv }
-    return jv_num(vm, cv)
+    return cv
   }
   if k == AK_BIN {
     let op = r4_get32(n, 5)
